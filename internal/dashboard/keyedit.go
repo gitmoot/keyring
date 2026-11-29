@@ -38,12 +38,16 @@ var keyEditErrors = map[string]string{
 	"bitcoin-key":          "{service} would use {value}, which is a Bitcoin key: it can only be used by a Bitcoin signing service. Nothing was saved.",
 	"bitcoin-incompatible": "{service} cannot sign with this new key (check network and key kind: extended key vs WIF, and mainnet/test-network separation). Nothing was saved.",
 	"seed-phrase":          "That looks like a Bitcoin seed phrase: add it under Add key with its Bitcoin network selected instead. Nothing was saved.",
-	"seed-checksum":        "checksum doesn't match: check the words and their order",
-	"seed-count":           "not a valid seed phrase (expected 12, 15, 18, 21 or 24 words)",
+	"seed-checksum":        bitcoin.ErrMnemonicChecksum.Error(),
+	"seed-count":           bitcoin.ErrMnemonicWordCount.Error(),
 	"seed-word":            "not a valid seed phrase (word {word} unknown)",
-	"seed-passphrase":      "a BIP39 passphrase applies only to a seed phrase, not a tprv/xprv or WIF key",
-	"seed-nonascii":        "BIP39 passphrase must use ASCII characters only (non-ASCII Unicode passphrases require NFKD normalization and are not supported)",
-	"seed-network":         "network must be mainnet, regtest, testnet or signet",
+	"seed-passphrase":      bitcoin.ErrPassphraseNotMnemonic.Error(),
+	"seed-nonascii":        bitcoin.ErrPassphraseNonASCII.Error(),
+	"seed-network":         bitcoin.ErrInvalidNetwork.Error(),
+	"seed-key-format":      bitcoin.ErrKeyFormat.Error(),
+	"seed-key-network":     bitcoin.ErrKeyNetwork.Error(),
+	"seed-key-depth":       bitcoin.ErrKeyDepth.Error(),
+	"seed-key-uncompr":     bitcoin.ErrKeyUncompr.Error(),
 	"seed-derive":          "could not derive master key from seed phrase",
 	"label":                fmt.Sprintf("A label is at most %d characters, on one line.", maxLabel),
 	"too-many":             fmt.Sprintf("A key has at most %d values. Remove one first.", maxParts),
@@ -97,6 +101,14 @@ func redirectSeedError(w http.ResponseWriter, r *http.Request, name string, err 
 		q.Set("error", "seed-nonascii")
 	case errors.Is(err, bitcoin.ErrInvalidNetwork):
 		q.Set("error", "seed-network")
+	case errors.Is(err, bitcoin.ErrKeyFormat):
+		q.Set("error", "seed-key-format")
+	case errors.Is(err, bitcoin.ErrKeyNetwork):
+		q.Set("error", "seed-key-network")
+	case errors.Is(err, bitcoin.ErrKeyDepth):
+		q.Set("error", "seed-key-depth")
+	case errors.Is(err, bitcoin.ErrKeyUncompr):
+		q.Set("error", "seed-key-uncompr")
 	default:
 		q.Set("error", "seed-derive")
 	}

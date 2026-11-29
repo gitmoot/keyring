@@ -1753,8 +1753,14 @@ func (b *Backend) renderKey(w http.ResponseWriter, r *http.Request, sid string, 
 		_, btcPart = store.SplitPart(soleVal)
 	}
 	btcReplace := info != nil || (never && name != b.Proxy.Config().NotifyTokenKey())
-	noticeFP := validHexFingerprint(r.URL.Query().Get("fp"))
-	if noticeFP == "" && hasSole && info != nil {
+	noticeFP := ""
+	if part := r.URL.Query().Get("part"); part != "" {
+		if slices.ContainsFunc(row.Parts, func(p keyPart) bool { return p.Name == part }) {
+			if partInfo, ok := bitcoin.Inspect(values[name+"."+part]); ok {
+				noticeFP = partInfo.Fingerprint
+			}
+		}
+	} else if hasSole && info != nil {
 		noticeFP = info.Fingerprint
 	}
 	b.render(w, status, "key", sid, map[string]any{
@@ -1947,7 +1953,8 @@ func (b *Backend) replaceKey(w http.ResponseWriter, r *http.Request, sid string)
 	}
 	// A key with several values replaces one of them; Add a value adds one.
 	target := name
-	if part := strings.TrimSpace(r.PostFormValue("part")); part != "" || len(row.Parts) > 0 {
+	part := strings.TrimSpace(r.PostFormValue("part"))
+	if part != "" || len(row.Parts) > 0 {
 		if !slices.ContainsFunc(row.Parts, func(p keyPart) bool { return p.Name == part }) {
 			http.Redirect(w, r, "/keys/"+name+"?error=part", http.StatusSeeOther)
 			return
@@ -1992,6 +1999,10 @@ func (b *Backend) replaceKey(w http.ResponseWriter, r *http.Request, sid string)
 			redirectSeedError(w, r, name, seedErr)
 			return
 		}
+		if _, descErr := bitcoin.Describe(resolved, net); descErr != nil {
+			redirectSeedError(w, r, name, descErr)
+			return
+		}
 		value = resolved
 	} else if bitcoin.IsMnemonic(raw) {
 		http.Redirect(w, r, "/keys/"+name+"?error=seed-phrase", http.StatusSeeOther)
@@ -2032,8 +2043,8 @@ func (b *Backend) replaceKey(w http.ResponseWriter, r *http.Request, sid string)
 	}
 	b.Admin.Audit("key_replaced", sid, map[string]any{"key": target})
 	done := url.Values{"done": {"replaced"}}
-	if newInfo, ok := bitcoin.Inspect(value); ok && newInfo.Fingerprint != "" {
-		done.Set("fp", newInfo.Fingerprint)
+	if part != "" {
+		done.Set("part", part)
 	}
 	http.Redirect(w, r, "/keys/"+name+"?"+done.Encode(), http.StatusSeeOther)
 }

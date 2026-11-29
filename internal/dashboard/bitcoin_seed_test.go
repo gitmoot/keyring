@@ -160,8 +160,13 @@ func TestReplaceBitcoinKeyWithSeedPhrase(t *testing.T) {
 		"bitcoin_passphrase": {"TREZOR"},
 		"password":           {password},
 	})
-	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/keys/BTC_REPL?done=replaced&fp=b4e3f5ed" {
+	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/keys/BTC_REPL?done=replaced" {
 		t.Fatalf("replace: %d loc=%q", w.Code, w.Header().Get("Location"))
+	}
+	// Forged ?fp= query param cannot spoof the stored fingerprint.
+	spoofPage := e.request("GET", "/keys/BTC_REPL?done=replaced&fp=1234abcd", nil).Body.String()
+	if strings.Contains(spoofPage, "1234abcd") || !strings.Contains(spoofPage, "b4e3f5ed") {
+		t.Fatalf("confirmation trusted URL fp instead of stored fingerprint")
 	}
 	keys, _ := store.Load(e.backend.StorePath)
 	if keys["BTC_REPL"] != testSeedTrezorXprv {
@@ -262,7 +267,7 @@ func TestReplaceBitcoinKeyCompatibilityAndNotice(t *testing.T) {
 		"bitcoin_network": {"regtest"},
 		"password":        {password},
 	})
-	if w.Code != http.StatusSeeOther || !strings.Contains(w.Header().Get("Location"), "fp="+bitcointest.MasterFingerprint) {
+	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/keys/TWO?done=replaced&part=second" {
 		t.Fatalf("replace TWO.second: %d loc=%q", w.Code, w.Header().Get("Location"))
 	}
 	page := e.request("GET", w.Header().Get("Location"), nil).Body.String()
@@ -288,11 +293,29 @@ func TestReplaceBitcoinKeyCompatibilityAndNotice(t *testing.T) {
 		"bitcoin_network": {""},
 		"password":        {password},
 	})
-	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/keys/MIXED?done=replaced" {
+	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/keys/MIXED?done=replaced&part=other" {
 		t.Fatalf("replace MIXED.other: %d loc=%q", w.Code, w.Header().Get("Location"))
 	}
 	keys, _ = store.Load(e.backend.StorePath)
 	if keys["MIXED.other"] != "Basic dXNlcjpwYXNz" {
 		t.Fatalf("MIXED.other = %q, want Basic credential", keys["MIXED.other"])
+	}
+
+	// 5. Selecting a seed network on Replace rejects non-Bitcoin, header-unsafe,
+	// and whitespace-only values with a form error (never 500, never overwrites).
+	for _, bad := range []string{"bad\r\nheader", "   ", "not-a-bitcoin-key"} {
+		w = e.request("POST", "/keys/MIXED/replace", url.Values{
+			"part":            {"other"},
+			"value":           {bad},
+			"bitcoin_network": {"regtest"},
+			"password":        {password},
+		})
+		if w.Code != http.StatusSeeOther || !strings.Contains(w.Header().Get("Location"), "error=seed-") {
+			t.Fatalf("replace with network and bad value %q: %d loc=%q", bad, w.Code, w.Header().Get("Location"))
+		}
+		keys, _ = store.Load(e.backend.StorePath)
+		if keys["MIXED.other"] != "Basic dXNlcjpwYXNz" {
+			t.Fatalf("MIXED.other was overwritten by bad value %q", bad)
+		}
 	}
 }

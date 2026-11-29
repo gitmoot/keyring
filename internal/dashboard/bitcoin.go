@@ -286,21 +286,6 @@ func mainnetGrantFromForm(r *http.Request, service string) (policy.Access, strin
 	return acc, mainnetConfirmProblem(service, acc.BitcoinMaxSatsPerDay, r.PostFormValue("confirm_service."+service), r.PostFormValue("confirm_daily."+service))
 }
 
-// validHexFingerprint returns s when it is an 8-character lowercase hex master
-// key fingerprint (4 bytes), or "" otherwise.
-func validHexFingerprint(s string) string {
-	if len(s) != 8 {
-		return ""
-	}
-	for i := range len(s) {
-		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return ""
-		}
-	}
-	return s
-}
-
 // readBitcoinSeedRow reads a single Bitcoin seed phrase (or key) from the
 // add-key form when bitcoin_network or bitcoin_passphrase is set, converts a
 // BIP39 mnemonic on the spot to the master extended private key for network,
