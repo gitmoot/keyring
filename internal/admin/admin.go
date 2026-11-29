@@ -504,7 +504,7 @@ main.body{padding:18px 16px calc(40px + env(safe-area-inset-bottom))}
 h1{font-size:24px;line-height:1.25;margin:0}h2{font-size:17px;margin:0 0 12px}
 .head{display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px;margin:4px 0 16px}.head h1{margin-right:auto;word-break:break-all}
 .back{flex-basis:100%;font-size:14px;color:var(--mute);text-decoration:none}.back::before{content:"‹ "}
-.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:20px}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.92em}h1.mono{font-size:20px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:16px;margin-bottom:14px}
 label{display:block;font-size:14px;color:var(--mute);margin-bottom:14px}
 input::placeholder,textarea::placeholder{color:var(--mute);opacity:.6}
