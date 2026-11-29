@@ -285,3 +285,33 @@ func mainnetGrantFromForm(r *http.Request, service string) (policy.Access, strin
 	}
 	return acc, mainnetConfirmProblem(service, acc.BitcoinMaxSatsPerDay, r.PostFormValue("confirm_service."+service), r.PostFormValue("confirm_daily."+service))
 }
+
+// readBitcoinSeedRow reads a single Bitcoin seed phrase (or key) from the
+// add-key form when bitcoin_network or bitcoin_passphrase is set, converts a
+// BIP39 mnemonic on the spot to the master extended private key for network,
+// and validates that the resulting key fits network. Neither the phrase nor
+// the passphrase is ever stored or echoed in any error.
+func readBitcoinSeedRow(r *http.Request, network, passphrase string) ([]valueRow, string) {
+	if network == "" {
+		return nil, "Choose the Bitcoin network for this seed phrase."
+	}
+	rows, msg := parseRawRows(r)
+	if msg != "" {
+		return nil, msg
+	}
+	if len(rows) == 0 {
+		return nil, "Paste the Bitcoin seed phrase or key."
+	}
+	if len(rows) > 1 {
+		return nil, "A Bitcoin seed phrase can only be added as a single value."
+	}
+	resolved, err := bitcoin.ResolveImport(rows[0].Value, passphrase, network)
+	if err != nil {
+		return nil, err.Error()
+	}
+	if err := bitcoin.ValidateKey(resolved, network); err != nil {
+		return nil, err.Error()
+	}
+	rows[0].Value = resolved
+	return rows, ""
+}

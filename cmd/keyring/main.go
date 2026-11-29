@@ -54,8 +54,8 @@ const usage = `Usage:
   keyring minisign-keygen --store FILE NAME  make a new Ed25519 signing key in the store (never shown) and
                                              print its minisign public key
   keyring bitcoin-import --config FILE --store FILE --network mainnet|regtest|testnet|signet NAME
-                                             import a Bitcoin tprv/xprv or WIF key from stdin (never shown) and print
-                                             its fingerprint and first receive addresses
+                                             import a Bitcoin tprv/xprv, WIF or BIP39 seed phrase from stdin (never shown)
+                                             and print its fingerprint and first receive addresses
   keyring new-token                          make a role token and its hash for the rules file
   keyring request --upstream URL --role NAME --service S [--service S ...] [--project P ...] [--note TEXT] [--new TOKENS_DIR]
                                              ask the owner for full access to services (approved in the dashboard)
@@ -562,33 +562,57 @@ func readSecret(stdin io.Reader, stderr io.Writer, name string) (string, error) 
 	return readHidden(bufio.NewReader(stdin), stdin, stderr, "value for "+name+" (not shown): ")
 }
 
-// readHidden reads one line from in. When stdin is a terminal it prints
-// prompt and turns echo off for the read.
+// readHidden reads one non-empty line from in. When stdin is a terminal it
+// prints prompt and turns echo off for the read.
 func readHidden(in *bufio.Reader, stdin io.Reader, stderr io.Writer, prompt string) (string, error) {
-	if f, ok := stdin.(*os.File); ok {
-		if info, err := f.Stat(); err == nil && info.Mode()&os.ModeCharDevice != 0 {
-			fmt.Fprint(stderr, prompt)
-			off := exec.Command("stty", "-echo")
-			off.Stdin = f
-			if off.Run() == nil {
-				defer func() {
-					on := exec.Command("stty", "echo")
-					on.Stdin = f
-					_ = on.Run()
-					fmt.Fprintln(stderr)
-				}()
-			}
-		}
+	value, ok, err := readHiddenLine(in, stdin, stderr, prompt)
+	if err != nil {
+		return "", err
 	}
-	line, err := in.ReadString('\n')
-	if err != nil && !(errors.Is(err, io.EOF) && line != "") {
+	if !ok {
 		return "", errors.New("no value on stdin")
 	}
-	value := strings.TrimRight(line, "\r\n")
 	if value == "" {
 		return "", errors.New("empty value")
 	}
 	return value, nil
+}
+
+// readHiddenOptional reads an optional line from in (e.g. a BIP39 passphrase).
+// Empty input or EOF without a second line returns "", nil.
+func readHiddenOptional(in *bufio.Reader, stdin io.Reader, stderr io.Writer, prompt string) (string, error) {
+	value, _, err := readHiddenLine(in, stdin, stderr, prompt)
+	return value, err
+}
+
+func readHiddenLine(in *bufio.Reader, stdin io.Reader, stderr io.Writer, prompt string) (string, bool, error) {
+	if f, ok := stdin.(*os.File); ok {
+		if info, err := f.Stat(); err == nil && info.Mode()&os.ModeCharDevice != 0 {
+			off := exec.Command("stty", "-echo")
+			off.Stdin = f
+			if err := off.Run(); err != nil {
+				return "", false, errors.New("cannot disable terminal echo (stty -echo failed); pipe input on stdin instead")
+			}
+			defer func() {
+				on := exec.Command("stty", "echo")
+				on.Stdin = f
+				_ = on.Run()
+				fmt.Fprintln(stderr)
+			}()
+			fmt.Fprint(stderr, prompt)
+		}
+	}
+	line, err := in.ReadString('\n')
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			if line == "" {
+				return "", false, nil
+			}
+			return strings.TrimRight(line, "\r\n"), true, nil
+		}
+		return "", false, err
+	}
+	return strings.TrimRight(line, "\r\n"), true, nil
 }
 
 // stringList is a flag that may be given more than once.

@@ -111,11 +111,12 @@ var (
 
 // Key errors. They never include the value.
 var (
-	ErrKeyFormat  = errors.New("the value is not a BIP32 extended private key (tprv/xprv) or a WIF private key")
-	ErrKeyNetwork = errors.New("the key is for another network than the service's")
-	ErrKeyDepth   = errors.New("the extended key is not a master key (depth 0); import the master tprv or xprv")
-	ErrKeyKind    = errors.New("the key does not fit the service: an extended key needs paths, a WIF key needs script and no paths")
-	ErrKeyUncompr = errors.New("the WIF key is for an uncompressed public key; segwit needs a compressed one")
+	ErrKeyFormat      = errors.New("the value is not a BIP32 extended private key (tprv/xprv) or a WIF private key")
+	ErrKeyNetwork     = errors.New("the key is for another network than the service's")
+	ErrKeyDepth       = errors.New("the extended key is not a master key (depth 0); import the master tprv or xprv")
+	ErrKeyKind        = errors.New("the key does not fit the service: an extended key needs paths, a WIF key needs script and no paths")
+	ErrKeyUncompr     = errors.New("the WIF key is for an uncompressed public key; segwit needs a compressed one")
+	ErrInvalidNetwork = errors.New("network must be mainnet, regtest, testnet or signet")
 )
 
 func params(network string) (*chaincfg.Params, error) {
@@ -129,7 +130,7 @@ func params(network string) (*chaincfg.Params, error) {
 	case Mainnet:
 		return &chaincfg.MainNetParams, nil
 	}
-	return nil, errors.New("network must be mainnet, regtest, testnet or signet")
+	return nil, ErrInvalidNetwork
 }
 
 // Path is one allowed derivation path: fixed components and, with a
@@ -485,12 +486,12 @@ func recognise(value string) (*hdkeychain.ExtendedKey, *btcutil.WIF) {
 	return nil, wif
 }
 
-// IsKey reports whether value is a bitcoin private key (any network),
-// without deriving what Inspect shows. It is the check that keeps a Bitcoin
-// key from every service but a Bitcoin signing one.
+// IsKey reports whether value is a bitcoin private key (any network) or a
+// valid BIP39 seed phrase, without deriving what Inspect shows. It is the
+// check that keeps a Bitcoin key from every service but a Bitcoin signing one.
 func IsKey(value string) bool {
 	ext, wif := recognise(value)
-	return ext != nil || wif != nil
+	return ext != nil || wif != nil || IsMnemonic(value)
 }
 
 // SameKey reports whether a and b are both bitcoin private keys holding the
@@ -550,6 +551,17 @@ type Description struct {
 	Kind        string
 	Network     string
 	Addresses   []Address
+}
+
+// ValidateKey checks that value is a valid Bitcoin private key (master
+// extended key or compressed WIF) for network without deriving addresses.
+func ValidateKey(value, network string) error {
+	p, err := params(network)
+	if err != nil {
+		return err
+	}
+	_, err = parseKey(value, p)
+	return err
 }
 
 // Describe checks value as a key for network and lists its first receive
