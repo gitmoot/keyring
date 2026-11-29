@@ -38,19 +38,34 @@ var keyEditErrors = map[string]string{
 	"bitcoin-key":          "{service} would use {value}, which is a Bitcoin key: it can only be used by a Bitcoin signing service. Nothing was saved.",
 	"bitcoin-incompatible": "{service} cannot sign with this new key (check network and key kind: extended key vs WIF, and mainnet/test-network separation). Nothing was saved.",
 	"seed-phrase":          "That looks like a Bitcoin seed phrase: add it under Add key with its Bitcoin network selected instead. Nothing was saved.",
-	"seed-checksum":        bitcoin.ErrMnemonicChecksum.Error(),
-	"seed-count":           bitcoin.ErrMnemonicWordCount.Error(),
 	"seed-word":            "not a valid seed phrase (word {word} unknown)",
-	"seed-passphrase":      bitcoin.ErrPassphraseNotMnemonic.Error(),
-	"seed-nonascii":        bitcoin.ErrPassphraseNonASCII.Error(),
-	"seed-network":         bitcoin.ErrInvalidNetwork.Error(),
-	"seed-key-format":      bitcoin.ErrKeyFormat.Error(),
-	"seed-key-network":     bitcoin.ErrKeyNetwork.Error(),
-	"seed-key-depth":       bitcoin.ErrKeyDepth.Error(),
-	"seed-key-uncompr":     bitcoin.ErrKeyUncompr.Error(),
 	"seed-derive":          "could not derive master key from seed phrase",
 	"label":                fmt.Sprintf("A label is at most %d characters, on one line.", maxLabel),
 	"too-many":             fmt.Sprintf("A key has at most %d values. Remove one first.", maxParts),
+}
+
+// bitcoinErrorCodes maps each sentinel error from internal/bitcoin to its
+// redirect error code in one place, so keyEditErrors and redirectSeedError
+// cannot drift.
+var bitcoinErrorCodes = []struct {
+	code string
+	err  error
+}{
+	{"seed-checksum", bitcoin.ErrMnemonicChecksum},
+	{"seed-count", bitcoin.ErrMnemonicWordCount},
+	{"seed-passphrase", bitcoin.ErrPassphraseNotMnemonic},
+	{"seed-nonascii", bitcoin.ErrPassphraseNonASCII},
+	{"seed-network", bitcoin.ErrInvalidNetwork},
+	{"seed-key-format", bitcoin.ErrKeyFormat},
+	{"seed-key-network", bitcoin.ErrKeyNetwork},
+	{"seed-key-depth", bitcoin.ErrKeyDepth},
+	{"seed-key-uncompr", bitcoin.ErrKeyUncompr},
+}
+
+func init() {
+	for _, entry := range bitcoinErrorCodes {
+		keyEditErrors[entry.code] = entry.err.Error()
+	}
 }
 
 // keyEditError is the message for an error code of these forms, or "".
@@ -83,35 +98,24 @@ func (b *Backend) keyEditError(q url.Values) string {
 }
 
 // redirectSeedError sends the browser back to key name's page with a safe
-// error code for a bitcoin.ResolveImport failure, never echoing any word or secret.
+// error code for a bitcoin import/validation failure, never echoing any word or secret.
 func redirectSeedError(w http.ResponseWriter, r *http.Request, name string, err error) {
 	q := url.Values{}
 	var unknownWord *bitcoin.UnknownMnemonicWordError
-	switch {
-	case errors.As(err, &unknownWord):
+	if errors.As(err, &unknownWord) {
 		q.Set("error", "seed-word")
 		q.Set("word", strconv.Itoa(unknownWord.Position))
-	case errors.Is(err, bitcoin.ErrMnemonicChecksum):
-		q.Set("error", "seed-checksum")
-	case errors.Is(err, bitcoin.ErrMnemonicWordCount):
-		q.Set("error", "seed-count")
-	case errors.Is(err, bitcoin.ErrPassphraseNotMnemonic):
-		q.Set("error", "seed-passphrase")
-	case errors.Is(err, bitcoin.ErrPassphraseNonASCII):
-		q.Set("error", "seed-nonascii")
-	case errors.Is(err, bitcoin.ErrInvalidNetwork):
-		q.Set("error", "seed-network")
-	case errors.Is(err, bitcoin.ErrKeyFormat):
-		q.Set("error", "seed-key-format")
-	case errors.Is(err, bitcoin.ErrKeyNetwork):
-		q.Set("error", "seed-key-network")
-	case errors.Is(err, bitcoin.ErrKeyDepth):
-		q.Set("error", "seed-key-depth")
-	case errors.Is(err, bitcoin.ErrKeyUncompr):
-		q.Set("error", "seed-key-uncompr")
-	default:
-		q.Set("error", "seed-derive")
+		http.Redirect(w, r, "/keys/"+name+"?"+q.Encode(), http.StatusSeeOther)
+		return
 	}
+	for _, entry := range bitcoinErrorCodes {
+		if errors.Is(err, entry.err) {
+			q.Set("error", entry.code)
+			http.Redirect(w, r, "/keys/"+name+"?"+q.Encode(), http.StatusSeeOther)
+			return
+		}
+	}
+	q.Set("error", "seed-derive")
 	http.Redirect(w, r, "/keys/"+name+"?"+q.Encode(), http.StatusSeeOther)
 }
 

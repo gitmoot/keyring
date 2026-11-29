@@ -553,6 +553,17 @@ type Description struct {
 	Addresses   []Address
 }
 
+// ValidateKey checks that value is a valid Bitcoin private key (master
+// extended key or compressed WIF) for network without deriving addresses.
+func ValidateKey(value, network string) error {
+	p, err := params(network)
+	if err != nil {
+		return err
+	}
+	_, err = parseKey(value, p)
+	return err
+}
+
 // Describe checks value as a key for network and lists its first receive
 // addresses: m/86'/C'/0'/0/0 and m/84'/C'/0'/0/0 for an extended key (coin
 // type C 0 on mainnet, 1 on the test networks), the key's own taproot and

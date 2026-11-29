@@ -1999,8 +1999,8 @@ func (b *Backend) replaceKey(w http.ResponseWriter, r *http.Request, sid string)
 			redirectSeedError(w, r, name, seedErr)
 			return
 		}
-		if _, descErr := bitcoin.Describe(resolved, net); descErr != nil {
-			redirectSeedError(w, r, name, descErr)
+		if valErr := bitcoin.ValidateKey(resolved, net); valErr != nil {
+			redirectSeedError(w, r, name, valErr)
 			return
 		}
 		value = resolved
@@ -2043,7 +2043,7 @@ func (b *Backend) replaceKey(w http.ResponseWriter, r *http.Request, sid string)
 	}
 	b.Admin.Audit("key_replaced", sid, map[string]any{"key": target})
 	done := url.Values{"done": {"replaced"}}
-	if part != "" {
+	if part != "" && bitcoin.IsKey(value) {
 		done.Set("part", part)
 	}
 	http.Redirect(w, r, "/keys/"+name+"?"+done.Encode(), http.StatusSeeOther)

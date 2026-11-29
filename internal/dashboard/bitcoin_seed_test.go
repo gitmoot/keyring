@@ -293,7 +293,7 @@ func TestReplaceBitcoinKeyCompatibilityAndNotice(t *testing.T) {
 		"bitcoin_network": {""},
 		"password":        {password},
 	})
-	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/keys/MIXED?done=replaced&part=other" {
+	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/keys/MIXED?done=replaced" {
 		t.Fatalf("replace MIXED.other: %d loc=%q", w.Code, w.Header().Get("Location"))
 	}
 	keys, _ = store.Load(e.backend.StorePath)

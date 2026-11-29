@@ -309,7 +309,7 @@ func readBitcoinSeedRow(r *http.Request, network, passphrase string) ([]valueRow
 	if err != nil {
 		return nil, err.Error()
 	}
-	if _, err := bitcoin.Describe(resolved, network); err != nil {
+	if err := bitcoin.ValidateKey(resolved, network); err != nil {
 		return nil, err.Error()
 	}
 	rows[0].Value = resolved
