@@ -14,12 +14,20 @@ transactions. The caller (for example an inscription tool) does that.
 
 ## 1. Import the key
 
+> **Use a new wallet just for agents**, holding only what agents may spend.
+> Do not import your main personal wallet's seed phrase or master key.
+
 Keys are imported, never generated and never shown. Supported values:
 
-- a BIP32 **master** extended private key (`tprv…` for regtest, testnet and
-  signet; depth 0, so its fingerprint is the master fingerprint wallets write
-  into PSBTs), or
-- a single compressed **WIF** key (`c…` on test networks).
+- a BIP39 **English seed phrase** (12, 15, 18, 21 or 24 words) with an
+  optional BIP39 passphrase ("25th word"). Keyring validates the wordlist and
+  checksum, derives the BIP32 master extended key (`xprv…` on mainnet, `tprv…`
+  on test networks) on the spot, and stores **only** that master key — the
+  seed phrase and passphrase are never stored, logged, audited or shown.
+- a BIP32 **master** extended private key (`xprv…` for mainnet; `tprv…` for
+  regtest, testnet and signet; depth 0, so its fingerprint is the master
+  fingerprint wallets write into PSBTs), or
+- a single compressed **WIF** key (`K…`/`L…` on mainnet, `c…` on test networks).
 
 Read the key from stdin (it is refused as an argument, so it does not end up in
 shell history or process lists):
@@ -28,11 +36,14 @@ shell history or process lists):
 keyring bitcoin-import --config rules.json --store ~/.keyring/keys.json --network regtest BTC_ORD < /path/to/tprv.txt
 ```
 
-Without a redirect it prompts and reads the key without echo. It refuses an
+Without a redirect it prompts and reads the key without echo; for a seed
+phrase it prompts for an optional BIP39 passphrase on a second line (press
+Enter for none, or pass a second line on stdin — never in argv). It refuses an
 existing name, a key for another network (`xprv` on regtest, `tprv` on
-mainnet), a name a service other than a Bitcoin signing service would use
-(see below), and anything else that is not a key, with a fixed message that
-never contains the value. It prints what to check in your wallet:
+mainnet), an unknown word or bad seed-phrase checksum, a name a service other
+than a Bitcoin signing service would use (see below), and anything else that is
+not a key, with a fixed message that never contains the value. It prints what
+to check in your wallet:
 
 ```
 stored BTC_ORD
@@ -44,10 +55,16 @@ first receive addresses (check them in your wallet):
   m/84'/1'/0'/0/0   p2wpkh  bcrt1q…
 ```
 
-Pasting the key with **Add key** on the dashboard works too. Keyring recognises
-`tprv`/`xprv`/WIF values, and any key used by a `bitcoin-psbt-sign` service,
-and never offers **Show** for them: the key page shows the fingerprint and
-networks instead, and a reveal request is refused (`?error=never-shown`).
+Pasting a `tprv`/`xprv`, WIF, or BIP39 seed phrase with **Add key** on the
+dashboard works too (for a seed phrase, open **Bitcoin seed phrase (network &
+passphrase)** to pick `mainnet` or a test network and add an optional
+passphrase; replacing an existing Bitcoin key accepts a seed phrase the same
+way). After import, the key page shows the **master key fingerprint** so you
+can compare it with your wallet. Keyring recognises `tprv`/`xprv`/WIF values
+(and refuses to store a raw BIP39 seed phrase without converting it), and any
+key used by a `bitcoin-psbt-sign` service, and never offers **Show** for them:
+the key page shows the fingerprint and networks instead, and a reveal request
+is refused (`?error=never-shown`).
 
 **A Bitcoin key is only ever used by a `bitcoin-psbt-sign` service.** Any
 other service would send its key upstream as a credential, so keyring refuses

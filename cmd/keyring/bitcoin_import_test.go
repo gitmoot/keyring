@@ -230,6 +230,87 @@ func TestBitcoinKeyOfAProxyServiceIsWarnedAtLoad(t *testing.T) {
 	assertNoCLIBitcoinKey(t, out.String()+rec.Body.String()+audit.String())
 }
 
+func TestBitcoinImportSeedPhrase(t *testing.T) {
+	rules, storePath := bitcoinRules(t)
+	phrase := "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+
+	// 1. Mainnet, no passphrase (single line on stdin).
+	var out, errOut bytes.Buffer
+	code := run([]string{"bitcoin-import", "--config", rules, "--store", storePath, "--network", "mainnet", "BTC_MAIN"}, strings.NewReader(phrase+"\n"), &out, &errOut)
+	if code != 0 {
+		t.Fatalf("mainnet seed import failed (%d): %s", code, errOut.String())
+	}
+	keys, err := store.Load(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if keys["BTC_MAIN"] != bitcointest.MasterMainnet {
+		t.Fatalf("stored key = %q, want %q", keys["BTC_MAIN"], bitcointest.MasterMainnet)
+	}
+	for _, want := range []string{bitcointest.MasterFingerprint, "bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("stdout missing %q:\n%s", want, out.String())
+		}
+	}
+	if strings.Contains(out.String()+errOut.String(), "abandon") || strings.Contains(out.String()+errOut.String(), bitcointest.MasterMainnet[:20]) {
+		t.Fatalf("phrase or xprv leaked in CLI output")
+	}
+
+	// 2. Mainnet with BIP39 passphrase on second stdin line (official BIP39 vector 0).
+	out.Reset()
+	errOut.Reset()
+	code = run([]string{"bitcoin-import", "--config", rules, "--store", storePath, "--network", "mainnet", "BTC_PASS"}, strings.NewReader(phrase+"\nTREZOR\n"), &out, &errOut)
+	if code != 0 {
+		t.Fatalf("seed+passphrase import failed (%d): %s", code, errOut.String())
+	}
+	keys, _ = store.Load(storePath)
+	wantXprv := "xprv9s21ZrQH143K3h3fDYiay8mocZ3afhfULfb5GX8kCBdno77K4HiA15Tg23wpbeF1pLfs1c5SPmYHrEpTuuRhxMwvKDwqdKiGJS9XFKzUsAF"
+	if keys["BTC_PASS"] != wantXprv {
+		t.Fatalf("stored key = %q, want %q", keys["BTC_PASS"], wantXprv)
+	}
+	if strings.Contains(out.String()+errOut.String(), "TREZOR") || strings.Contains(out.String()+errOut.String(), "abandon") {
+		t.Fatalf("phrase or passphrase leaked in CLI output")
+	}
+
+	// 3. Unknown word and bad checksum give clear errors without echoing words.
+	for _, tc := range []struct {
+		name, in, want string
+	}{
+		{"unknown word", "abandon notaword abandon abandon abandon abandon abandon abandon abandon abandon abandon about\n", "not a valid seed phrase (word 2 unknown)"},
+		{"bad checksum", "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon\n", "checksum doesn't match: check the words and their order"},
+	} {
+		out.Reset()
+		errOut.Reset()
+		code = run([]string{"bitcoin-import", "--config", rules, "--store", storePath, "--network", "mainnet", "BTC_BAD"}, strings.NewReader(tc.in), &out, &errOut)
+		if code == 0 || !strings.Contains(errOut.String(), tc.want) {
+			t.Fatalf("%s: code=%d stderr=%q, want %q", tc.name, code, errOut.String(), tc.want)
+		}
+		if strings.Contains(errOut.String(), "notaword") || strings.Contains(errOut.String(), "abandon") {
+			t.Fatalf("%s: stderr leaked phrase: %q", tc.name, errOut.String())
+		}
+	}
+
+	// 4. Proxy service key name is refused even when imported from a seed phrase.
+	out.Reset()
+	errOut.Reset()
+	code = run([]string{"bitcoin-import", "--config", rules, "--store", storePath, "--network", "mainnet", "API_KEY"}, strings.NewReader(phrase+"\n"), &out, &errOut)
+	if code == 0 {
+		t.Fatalf("expected refusal for proxy service key API_KEY")
+	}
+
+	// 5. keyring set never stores a raw BIP39 seed phrase.
+	out.Reset()
+	errOut.Reset()
+	code = run([]string{"set", "--config", rules, "--store", storePath, "RAW_SEED"}, strings.NewReader(phrase+"\n"), &out, &errOut)
+	if code == 0 {
+		t.Fatalf("expected keyring set to refuse raw BIP39 seed phrase")
+	}
+	keys, _ = store.Load(storePath)
+	if _, ok := keys["RAW_SEED"]; ok {
+		t.Fatalf("keyring set stored a raw seed phrase")
+	}
+}
+
 func assertNoCLIBitcoinKey(t *testing.T, output string) {
 	t.Helper()
 	for _, secret := range []string{bitcointest.Master[:20], bitcointest.WIF[:20]} {

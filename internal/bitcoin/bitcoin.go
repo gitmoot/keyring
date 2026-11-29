@@ -485,12 +485,12 @@ func recognise(value string) (*hdkeychain.ExtendedKey, *btcutil.WIF) {
 	return nil, wif
 }
 
-// IsKey reports whether value is a bitcoin private key (any network),
-// without deriving what Inspect shows. It is the check that keeps a Bitcoin
-// key from every service but a Bitcoin signing one.
+// IsKey reports whether value is a bitcoin private key (any network) or a
+// valid BIP39 seed phrase, without deriving what Inspect shows. It is the
+// check that keeps a Bitcoin key from every service but a Bitcoin signing one.
 func IsKey(value string) bool {
 	ext, wif := recognise(value)
-	return ext != nil || wif != nil
+	return ext != nil || wif != nil || IsMnemonic(value)
 }
 
 // SameKey reports whether a and b are both bitcoin private keys holding the

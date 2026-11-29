@@ -1003,7 +1003,11 @@ func (b *Backend) renderNewKeyUpload(w http.ResponseWriter, sid string, status i
 }
 
 func (b *Backend) renderNewKey(w http.ResponseWriter, sid string, status int, name, msg string) {
-	b.render(w, status, "newkey", sid, map[string]any{"Name": name, "Error": msg, "MaxParts": maxParts})
+	b.renderNewKeyBitcoin(w, sid, status, name, "", false, msg)
+}
+
+func (b *Backend) renderNewKeyBitcoin(w http.ResponseWriter, sid string, status int, name, network string, open bool, msg string) {
+	b.render(w, status, "newkey", sid, map[string]any{"Name": name, "Error": msg, "MaxParts": maxParts, "BitcoinNetwork": network, "BitcoinOpen": open})
 }
 
 // errValueControl: the value has a line break or control character inside it.
@@ -1143,10 +1147,28 @@ func (b *Backend) addKey(w http.ResponseWriter, r *http.Request, sid string) {
 		b.renderNewKey(w, sid, http.StatusBadRequest, name, "The name must be letters, digits and _, not starting with a digit.")
 		return
 	}
-	rows, msg := readRows(r)
-	if msg != "" {
-		b.renderNewKey(w, sid, http.StatusBadRequest, name, msg)
-		return
+	btcNet := strings.TrimSpace(r.PostFormValue("bitcoin_network"))
+	btcPass := r.PostFormValue("bitcoin_passphrase")
+	var rows []valueRow
+	var msg string
+	if btcNet != "" || btcPass != "" {
+		rows, msg = readBitcoinSeedRow(r, btcNet, btcPass)
+		if msg != "" {
+			b.renderNewKeyBitcoin(w, sid, http.StatusBadRequest, name, btcNet, true, msg)
+			return
+		}
+	} else {
+		for _, raw := range r.PostForm["value"] {
+			if bitcoin.IsMnemonic(raw) {
+				b.renderNewKeyBitcoin(w, sid, http.StatusBadRequest, name, "", true, "This looks like a Bitcoin seed phrase: choose its Bitcoin network below (mainnet or a test network) and paste it again. Nothing was saved.")
+				return
+			}
+		}
+		rows, msg = readRows(r)
+		if msg != "" {
+			b.renderNewKey(w, sid, http.StatusBadRequest, name, msg)
+			return
+		}
 	}
 	values := map[string]string{}
 	var notes []ValueNote
@@ -1721,10 +1743,23 @@ func (b *Backend) renderKey(w http.ResponseWriter, r *http.Request, sid string, 
 		btc = bitcoinFormOf(f.Bitcoin, info.WIF, info.Networks == bitcoin.Mainnet)
 		_, btcPart = store.SplitPart(sole)
 	}
+	btcReplace := info != nil || (never && name != b.Proxy.Config().NotifyTokenKey())
+	btcReplaceNet := bitcoin.Regtest
+	if info != nil && info.Networks == bitcoin.Mainnet {
+		btcReplaceNet = bitcoin.Mainnet
+	} else if btcReplace {
+		for _, svc := range b.Proxy.Config().Services {
+			if base, _ := store.SplitPart(svc.Key); base == name && svc.Auth == policy.AuthBitcoinPSBTSign && svc.Bitcoin != nil {
+				btcReplaceNet = svc.Bitcoin.Network
+				break
+			}
+		}
+	}
 	b.render(w, status, "key", sid, map[string]any{
 		"Row": row, "Meta": meta[name], "Testable": b.testService(b.Proxy.Config(), name) != "",
 		"Notice": r.URL.Query().Get("done"), "Error": r.URL.Query().Get("error"), "EditError": b.keyEditError(r.URL.Query()), "ConnectError": msg,
-		"Connect": f, "Presets": presetOptions(), "Bitcoin": info, "NeverShown": never, "NoticeToken": name == b.Proxy.Config().NotifyTokenKey(), "BitcoinForm": btc, "BitcoinKeyPart": btcPart,
+		"Connect": f, "Presets": presetOptions(), "Bitcoin": info, "NeverShown": never, "NoticeToken": name == b.Proxy.Config().NotifyTokenKey(),
+		"BitcoinForm": btc, "BitcoinKeyPart": btcPart, "BitcoinReplace": btcReplace, "BitcoinReplaceNet": btcReplaceNet,
 	})
 }
 
@@ -1898,15 +1933,9 @@ func (b *Backend) replaceKey(w http.ResponseWriter, r *http.Request, sid string)
 		http.Redirect(w, r, "/keys/"+name+"?error=password", http.StatusSeeOther)
 		return
 	}
-	value, err := readValue(r)
-	if err != nil {
-		code := "value"
-		if errors.Is(err, errValueControl) {
-			code = "value-control"
-		}
-		http.Redirect(w, r, "/keys/"+name+"?error="+code, http.StatusSeeOther)
-		return
-	}
+	raw := r.PostFormValue("value")
+	btcNet := strings.TrimSpace(r.PostFormValue("bitcoin_network"))
+	btcPass := r.PostFormValue("bitcoin_passphrase")
 	b.Mu.Lock()
 	defer b.Mu.Unlock()
 	row, ok, err := b.row(name)
@@ -1927,6 +1956,50 @@ func (b *Backend) replaceKey(w http.ResponseWriter, r *http.Request, sid string)
 	if err != nil {
 		b.fail(w, sid, err)
 		return
+	}
+	existingInfo, isExistingBitcoin := bitcoin.Inspect(keys[target])
+	isBitcoinSvc := false
+	svcNet := ""
+	for _, svc := range b.Proxy.Config().Services {
+		if base, _ := store.SplitPart(svc.Key); base == name && svc.Auth == policy.AuthBitcoinPSBTSign {
+			isBitcoinSvc = true
+			if svc.Bitcoin != nil && svcNet == "" {
+				svcNet = svc.Bitcoin.Network
+			}
+		}
+	}
+	var value string
+	if (isExistingBitcoin || isBitcoinSvc || btcNet != "" || btcPass != "") && (bitcoin.LooksLikeMnemonic(raw) || btcPass != "") {
+		net := btcNet
+		if net == "" {
+			if isExistingBitcoin && existingInfo.Networks == bitcoin.Mainnet {
+				net = bitcoin.Mainnet
+			} else if svcNet != "" {
+				net = svcNet
+			} else {
+				net = bitcoin.Regtest
+			}
+		}
+		resolved, seedErr := bitcoin.ResolveImport(raw, btcPass, net)
+		if seedErr != nil {
+			redirectSeedError(w, r, name, seedErr)
+			return
+		}
+		value = resolved
+	} else if bitcoin.IsMnemonic(raw) {
+		http.Redirect(w, r, "/keys/"+name+"?error=seed-phrase", http.StatusSeeOther)
+		return
+	} else {
+		v, valErr := checkValue(raw)
+		if valErr != nil {
+			code := "value"
+			if errors.Is(valErr, errValueControl) {
+				code = "value-control"
+			}
+			http.Redirect(w, r, "/keys/"+name+"?error="+code, http.StatusSeeOther)
+			return
+		}
+		value = v
 	}
 	keys[target] = value
 	if refusedBitcoinKey(w, r, name, b.Proxy.CheckBitcoinChange(b.Proxy.Config().AccessList, keys)) {

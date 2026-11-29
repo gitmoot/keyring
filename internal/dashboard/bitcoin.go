@@ -285,3 +285,52 @@ func mainnetGrantFromForm(r *http.Request, service string) (policy.Access, strin
 	}
 	return acc, mainnetConfirmProblem(service, acc.BitcoinMaxSatsPerDay, r.PostFormValue("confirm_service."+service), r.PostFormValue("confirm_daily."+service))
 }
+
+// readBitcoinSeedRow reads a single Bitcoin seed phrase (or key) from the
+// add-key form when bitcoin_network or bitcoin_passphrase is set, converts a
+// BIP39 mnemonic on the spot to the master extended private key for network,
+// and validates that the resulting key fits network. Neither the phrase nor
+// the passphrase is ever stored or echoed in any error.
+func readBitcoinSeedRow(r *http.Request, network, passphrase string) ([]valueRow, string) {
+	if network == "" {
+		return nil, "Choose the Bitcoin network for this seed phrase."
+	}
+	values, names, labels := r.PostForm["value"], r.PostForm["part"], r.PostForm["label"]
+	at := func(list []string, i int) string {
+		if i < len(list) {
+			return list[i]
+		}
+		return ""
+	}
+	var rows []valueRow
+	for i := range max(len(values), len(names), len(labels)) {
+		raw, rawLabel := at(values, i), at(labels, i)
+		part := strings.ToLower(strings.TrimSpace(at(names, i)))
+		if strings.TrimSpace(raw) == "" && part == "" && strings.TrimSpace(rawLabel) == "" {
+			continue
+		}
+		if part != "" && !store.ValidPart(part) {
+			return nil, "Name a value with lowercase letters, digits or _ (e.g. id), or leave the name empty."
+		}
+		label, msg := checkLabel(rawLabel)
+		if msg != "" {
+			return nil, msg
+		}
+		rows = append(rows, valueRow{Name: part, Value: raw, Label: label})
+	}
+	if len(rows) == 0 {
+		return nil, "Paste the Bitcoin seed phrase or key."
+	}
+	if len(rows) > 1 {
+		return nil, "A Bitcoin seed phrase can only be added as a single value."
+	}
+	resolved, err := bitcoin.ResolveImport(rows[0].Value, passphrase, network)
+	if err != nil {
+		return nil, err.Error()
+	}
+	if _, err := bitcoin.Describe(resolved, network); err != nil {
+		return nil, err.Error()
+	}
+	rows[0].Value = resolved
+	return rows, ""
+}
