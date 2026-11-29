@@ -27,24 +27,26 @@ import (
 // {service} is replaced by the service named in ?service=, {value} by the
 // store name in ?value=.
 var keyEditErrors = map[string]string{
-	"name":            "The new name must be letters, digits and _, not starting with a digit.",
-	"name-taken":      "A key with that name exists already. Pick another name.",
-	"value-name":      "Name the value with lowercase letters, digits or _ (at most 32), or leave the name empty.",
-	"value-taken":     "This key has a value with that name already. Pick another name.",
-	"value-unknown":   "This key has no value with that name.",
-	"value-plain":     "This key has one value without a name. Add a second value to give both numbers.",
-	"value-only":      "This is the key's only value. To remove it, use Delete below.",
-	"value-used":      "{service} sends this value. Change or remove that service first, then remove the value.",
-	"bitcoin-key":     "{service} would use {value}, which is a Bitcoin key: it can only be used by a Bitcoin signing service. Nothing was saved.",
-	"seed-phrase":     "That looks like a Bitcoin seed phrase: add it under Add key with its Bitcoin network selected instead. Nothing was saved.",
-	"seed-checksum":   "checksum doesn't match: check the words and their order",
-	"seed-count":      "not a valid seed phrase (expected 12, 15, 18, 21 or 24 words)",
-	"seed-word":       "not a valid seed phrase (word {word} unknown)",
-	"seed-passphrase": "a BIP39 passphrase applies only to a seed phrase, not a tprv/xprv or WIF key",
-	"seed-network":    "network must be mainnet, regtest, testnet or signet",
-	"seed-derive":     "could not derive master key from seed phrase",
-	"label":           fmt.Sprintf("A label is at most %d characters, on one line.", maxLabel),
-	"too-many":        fmt.Sprintf("A key has at most %d values. Remove one first.", maxParts),
+	"name":                 "The new name must be letters, digits and _, not starting with a digit.",
+	"name-taken":           "A key with that name exists already. Pick another name.",
+	"value-name":           "Name the value with lowercase letters, digits or _ (at most 32), or leave the name empty.",
+	"value-taken":          "This key has a value with that name already. Pick another name.",
+	"value-unknown":        "This key has no value with that name.",
+	"value-plain":          "This key has one value without a name. Add a second value to give both numbers.",
+	"value-only":           "This is the key's only value. To remove it, use Delete below.",
+	"value-used":           "{service} sends this value. Change or remove that service first, then remove the value.",
+	"bitcoin-key":          "{service} would use {value}, which is a Bitcoin key: it can only be used by a Bitcoin signing service. Nothing was saved.",
+	"bitcoin-incompatible": "{service} cannot sign with this new key (check network and key kind: extended key vs WIF, and mainnet/test-network separation). Nothing was saved.",
+	"seed-phrase":          "That looks like a Bitcoin seed phrase: add it under Add key with its Bitcoin network selected instead. Nothing was saved.",
+	"seed-checksum":        "checksum doesn't match: check the words and their order",
+	"seed-count":           "not a valid seed phrase (expected 12, 15, 18, 21 or 24 words)",
+	"seed-word":            "not a valid seed phrase (word {word} unknown)",
+	"seed-passphrase":      "a BIP39 passphrase applies only to a seed phrase, not a tprv/xprv or WIF key",
+	"seed-nonascii":        "BIP39 passphrase must use ASCII characters only (non-ASCII Unicode passphrases require NFKD normalization and are not supported)",
+	"seed-network":         "network must be mainnet, regtest, testnet or signet",
+	"seed-derive":          "could not derive master key from seed phrase",
+	"label":                fmt.Sprintf("A label is at most %d characters, on one line.", maxLabel),
+	"too-many":             fmt.Sprintf("A key has at most %d values. Remove one first.", maxParts),
 }
 
 // keyEditError is the message for an error code of these forms, or "".
@@ -80,30 +82,23 @@ func (b *Backend) keyEditError(q url.Values) string {
 // error code for a bitcoin.ResolveImport failure, never echoing any word or secret.
 func redirectSeedError(w http.ResponseWriter, r *http.Request, name string, err error) {
 	q := url.Values{}
+	var unknownWord *bitcoin.UnknownMnemonicWordError
 	switch {
+	case errors.As(err, &unknownWord):
+		q.Set("error", "seed-word")
+		q.Set("word", strconv.Itoa(unknownWord.Position))
 	case errors.Is(err, bitcoin.ErrMnemonicChecksum):
 		q.Set("error", "seed-checksum")
 	case errors.Is(err, bitcoin.ErrMnemonicWordCount):
 		q.Set("error", "seed-count")
 	case errors.Is(err, bitcoin.ErrPassphraseNotMnemonic):
 		q.Set("error", "seed-passphrase")
+	case errors.Is(err, bitcoin.ErrPassphraseNonASCII):
+		q.Set("error", "seed-nonascii")
+	case errors.Is(err, bitcoin.ErrInvalidNetwork):
+		q.Set("error", "seed-network")
 	default:
-		msg := err.Error()
-		if after, ok := strings.CutPrefix(msg, "not a valid seed phrase (word "); ok {
-			if numStr, ok := strings.CutSuffix(after, " unknown)"); ok {
-				if n, convErr := strconv.Atoi(numStr); convErr == nil && n >= 1 && n <= 24 {
-					q.Set("error", "seed-word")
-					q.Set("word", strconv.Itoa(n))
-					http.Redirect(w, r, "/keys/"+name+"?"+q.Encode(), http.StatusSeeOther)
-					return
-				}
-			}
-		}
-		if strings.Contains(msg, "network must be") {
-			q.Set("error", "seed-network")
-		} else {
-			q.Set("error", "seed-derive")
-		}
+		q.Set("error", "seed-derive")
 	}
 	http.Redirect(w, r, "/keys/"+name+"?"+q.Encode(), http.StatusSeeOther)
 }

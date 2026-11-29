@@ -588,17 +588,18 @@ func readHiddenOptional(in *bufio.Reader, stdin io.Reader, stderr io.Writer, pro
 func readHiddenLine(in *bufio.Reader, stdin io.Reader, stderr io.Writer, prompt string) (string, bool, error) {
 	if f, ok := stdin.(*os.File); ok {
 		if info, err := f.Stat(); err == nil && info.Mode()&os.ModeCharDevice != 0 {
-			fmt.Fprint(stderr, prompt)
 			off := exec.Command("stty", "-echo")
 			off.Stdin = f
-			if off.Run() == nil {
-				defer func() {
-					on := exec.Command("stty", "echo")
-					on.Stdin = f
-					_ = on.Run()
-					fmt.Fprintln(stderr)
-				}()
+			if err := off.Run(); err != nil {
+				return "", false, errors.New("cannot disable terminal echo (stty -echo failed); pipe input on stdin instead")
 			}
+			defer func() {
+				on := exec.Command("stty", "echo")
+				on.Stdin = f
+				_ = on.Run()
+				fmt.Fprintln(stderr)
+			}()
+			fmt.Fprint(stderr, prompt)
 		}
 	}
 	line, err := in.ReadString('\n')

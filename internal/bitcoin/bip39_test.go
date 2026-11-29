@@ -115,14 +115,24 @@ func TestBIP39NormalisationAndErrors(t *testing.T) {
 		t.Fatalf("normalised xprv = %s, want %s", xprv, bitcointest.MasterMainnet)
 	}
 
-	// Unknown word at position 3: error names position, never the word.
+	// Unknown word at position 3: typed error names position, never the word.
 	badWord := "abandon abandon notaword abandon abandon abandon abandon abandon abandon abandon abandon about"
 	_, err = MnemonicToMasterKey(badWord, "", Mainnet)
-	if err == nil || err.Error() != "not a valid seed phrase (word 3 unknown)" {
-		t.Fatalf("bad word err = %v, want word 3 unknown", err)
+	var unknownWord *UnknownMnemonicWordError
+	if !errors.As(err, &unknownWord) || unknownWord.Position != 3 || err.Error() != "not a valid seed phrase (word 3 unknown)" {
+		t.Fatalf("bad word err = %v, want UnknownMnemonicWordError(3)", err)
 	}
 	if strings.Contains(err.Error(), "notaword") {
 		t.Fatalf("error echoed word: %v", err)
+	}
+
+	// Non-ASCII Unicode passphrases (composed and decomposed) are both refused
+	// so equivalent spellings can never silently derive different wallets.
+	for _, pass := range []string{"caf\u00e9", "cafe\u0301"} {
+		_, err = MnemonicToMasterKey("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about", pass, Mainnet)
+		if !errors.Is(err, ErrPassphraseNonASCII) {
+			t.Fatalf("non-ASCII passphrase %q: err = %v, want ErrPassphraseNonASCII", pass, err)
+		}
 	}
 
 	// Valid words, bad checksum.
@@ -151,6 +161,14 @@ func TestBIP39NormalisationAndErrors(t *testing.T) {
 	}
 }
 
+var testBIP39Words = func() [2048]string {
+	var out [2048]string
+	for i, line := range strings.Split(strings.TrimSpace(bip39WordlistRaw), "\n") {
+		out[i] = strings.TrimSpace(line)
+	}
+	return out
+}()
+
 // buildValidMnemonic encodes entropy (16/20/24/28/32 bytes) into a valid BIP39 mnemonic.
 func buildValidMnemonic(entropy []byte) []string {
 	entBits := len(entropy) * 8
@@ -170,7 +188,7 @@ func buildValidMnemonic(entropy []byte) []string {
 			}
 			bitPos++
 		}
-		words[i] = bip39Words[idx]
+		words[i] = testBIP39Words[idx]
 	}
 	return words
 }
@@ -245,7 +263,7 @@ func TestBIP39PropertyPass(t *testing.T) {
 
 		case 1: // corrupted checksum: flip bit 0 of the last word (always a checksum bit since csBits >= 4)
 			lastIdx := bip39WordIndex[words[len(words)-1]]
-			words[len(words)-1] = bip39Words[lastIdx^1]
+			words[len(words)-1] = testBIP39Words[lastIdx^1]
 			phrase := strings.Join(words, " ")
 			if IsMnemonic(phrase) {
 				t.Fatalf("case %d: corrupted checksum accepted by IsMnemonic", i)

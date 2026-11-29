@@ -7,7 +7,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gitmoot/keyring/internal/bitcoin"
 	"github.com/gitmoot/keyring/internal/bitcoin/bitcointest"
+	"github.com/gitmoot/keyring/internal/policy"
 	"github.com/gitmoot/keyring/internal/store"
 )
 
@@ -158,7 +160,7 @@ func TestReplaceBitcoinKeyWithSeedPhrase(t *testing.T) {
 		"bitcoin_passphrase": {"TREZOR"},
 		"password":           {password},
 	})
-	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/keys/BTC_REPL?done=replaced" {
+	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/keys/BTC_REPL?done=replaced&fp=b4e3f5ed" {
 		t.Fatalf("replace: %d loc=%q", w.Code, w.Header().Get("Location"))
 	}
 	keys, _ := store.Load(e.backend.StorePath)
@@ -190,5 +192,107 @@ func TestReplaceBitcoinKeyWithSeedPhrase(t *testing.T) {
 	keys, _ = store.Load(e.backend.StorePath)
 	if keys["API_PLAIN"] != "sk-plain-123" {
 		t.Fatalf("non-bitcoin key was overwritten with seed phrase")
+	}
+}
+
+func TestReplaceBitcoinKeyCompatibilityAndNotice(t *testing.T) {
+	e := newEnv(t)
+
+	// 1. Attached regtest service refuses replacement with a mainnet seed key.
+	if err := store.Set(e.backend.StorePath, "BTC_BOUND", bitcointest.Master); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Set(e.backend.StorePath, "BTC_WIF", bitcointest.WIF); err != nil {
+		t.Fatal(err)
+	}
+	cfg := e.proxy.Config()
+	access := cfg.AccessList
+	access.Services["btc-reg"] = policy.Service{Key: "BTC_BOUND", Auth: policy.AuthBitcoinPSBTSign,
+		Bitcoin: &policy.Bitcoin{Network: bitcoin.Regtest, Paths: bitcoin.TestPresets.Taproot}}
+	access.Services["btc-wif"] = policy.Service{Key: "BTC_WIF", Auth: policy.AuthBitcoinPSBTSign,
+		Bitcoin: &policy.Bitcoin{Network: bitcoin.Regtest, Script: bitcoin.ScriptP2TR}}
+	next, err := policy.SaveAccess(cfg.Rules, access)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys, _ := store.Load(e.backend.StorePath)
+	e.proxy.Swap(next, keys)
+
+	w := e.request("POST", "/keys/BTC_BOUND/replace", url.Values{
+		"value":           {testSeedPhrase},
+		"bitcoin_network": {"mainnet"},
+		"password":        {password},
+	})
+	if w.Code != http.StatusSeeOther || !strings.Contains(w.Header().Get("Location"), "error=bitcoin-incompatible") {
+		t.Fatalf("mainnet seed into regtest service: %d loc=%q", w.Code, w.Header().Get("Location"))
+	}
+	keys, _ = store.Load(e.backend.StorePath)
+	if keys["BTC_BOUND"] != bitcointest.Master {
+		t.Fatalf("regtest service key was overwritten by incompatible mainnet key")
+	}
+
+	// 2. Attached WIF-only service refuses replacement with a seed-derived extended key.
+	w = e.request("POST", "/keys/BTC_WIF/replace", url.Values{
+		"value":           {testSeedPhrase},
+		"bitcoin_network": {"regtest"},
+		"password":        {password},
+	})
+	if w.Code != http.StatusSeeOther || !strings.Contains(w.Header().Get("Location"), "error=bitcoin-incompatible") {
+		t.Fatalf("seed extended key into WIF service: %d loc=%q", w.Code, w.Header().Get("Location"))
+	}
+	keys, _ = store.Load(e.backend.StorePath)
+	if keys["BTC_WIF"] != bitcointest.WIF {
+		t.Fatalf("WIF service key was overwritten by extended key")
+	}
+
+	// 3. Multi-value Bitcoin key: replacing TWO.second shows TWO.second's fingerprint,
+	// not TWO.first's.
+	w = e.request("POST", "/keys", url.Values{
+		"name":     {"TWO"},
+		"value":    {bitcointest.Foreign, bitcointest.Foreign},
+		"part":     {"first", "second"},
+		"password": {password},
+	})
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("add TWO: %d", w.Code)
+	}
+	w = e.request("POST", "/keys/TWO/replace", url.Values{
+		"part":            {"second"},
+		"value":           {testSeedPhrase},
+		"bitcoin_network": {"regtest"},
+		"password":        {password},
+	})
+	if w.Code != http.StatusSeeOther || !strings.Contains(w.Header().Get("Location"), "fp="+bitcointest.MasterFingerprint) {
+		t.Fatalf("replace TWO.second: %d loc=%q", w.Code, w.Header().Get("Location"))
+	}
+	page := e.request("GET", w.Header().Get("Location"), nil).Body.String()
+	wantNotice := "Key replaced · master key fingerprint <code>" + bitcointest.MasterFingerprint + "</code>"
+	if !strings.Contains(page, wantNotice) {
+		t.Fatalf("replacement notice missing %q", wantNotice)
+	}
+
+	// 4. Mixed key (Bitcoin part + ordinary API part): replacing the ordinary part
+	// with a space-containing Basic credential succeeds when bitcoin_network is empty.
+	w = e.request("POST", "/keys", url.Values{
+		"name":     {"MIXED"},
+		"value":    {bitcointest.Foreign, "old-token"},
+		"part":     {"btc", "other"},
+		"password": {password},
+	})
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("add MIXED: %d", w.Code)
+	}
+	w = e.request("POST", "/keys/MIXED/replace", url.Values{
+		"part":            {"other"},
+		"value":           {"Basic dXNlcjpwYXNz"},
+		"bitcoin_network": {""},
+		"password":        {password},
+	})
+	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/keys/MIXED?done=replaced" {
+		t.Fatalf("replace MIXED.other: %d loc=%q", w.Code, w.Header().Get("Location"))
+	}
+	keys, _ = store.Load(e.backend.StorePath)
+	if keys["MIXED.other"] != "Basic dXNlcjpwYXNz" {
+		t.Fatalf("MIXED.other = %q, want Basic credential", keys["MIXED.other"])
 	}
 }

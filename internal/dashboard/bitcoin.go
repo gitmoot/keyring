@@ -286,6 +286,21 @@ func mainnetGrantFromForm(r *http.Request, service string) (policy.Access, strin
 	return acc, mainnetConfirmProblem(service, acc.BitcoinMaxSatsPerDay, r.PostFormValue("confirm_service."+service), r.PostFormValue("confirm_daily."+service))
 }
 
+// validHexFingerprint returns s when it is an 8-character lowercase hex master
+// key fingerprint (4 bytes), or "" otherwise.
+func validHexFingerprint(s string) string {
+	if len(s) != 8 {
+		return ""
+	}
+	for i := range len(s) {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return ""
+		}
+	}
+	return s
+}
+
 // readBitcoinSeedRow reads a single Bitcoin seed phrase (or key) from the
 // add-key form when bitcoin_network or bitcoin_passphrase is set, converts a
 // BIP39 mnemonic on the spot to the master extended private key for network,
@@ -295,28 +310,9 @@ func readBitcoinSeedRow(r *http.Request, network, passphrase string) ([]valueRow
 	if network == "" {
 		return nil, "Choose the Bitcoin network for this seed phrase."
 	}
-	values, names, labels := r.PostForm["value"], r.PostForm["part"], r.PostForm["label"]
-	at := func(list []string, i int) string {
-		if i < len(list) {
-			return list[i]
-		}
-		return ""
-	}
-	var rows []valueRow
-	for i := range max(len(values), len(names), len(labels)) {
-		raw, rawLabel := at(values, i), at(labels, i)
-		part := strings.ToLower(strings.TrimSpace(at(names, i)))
-		if strings.TrimSpace(raw) == "" && part == "" && strings.TrimSpace(rawLabel) == "" {
-			continue
-		}
-		if part != "" && !store.ValidPart(part) {
-			return nil, "Name a value with lowercase letters, digits or _ (e.g. id), or leave the name empty."
-		}
-		label, msg := checkLabel(rawLabel)
-		if msg != "" {
-			return nil, msg
-		}
-		rows = append(rows, valueRow{Name: part, Value: raw, Label: label})
+	rows, msg := parseRawRows(r)
+	if msg != "" {
+		return nil, msg
 	}
 	if len(rows) == 0 {
 		return nil, "Paste the Bitcoin seed phrase or key."

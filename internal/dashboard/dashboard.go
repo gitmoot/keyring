@@ -1015,13 +1015,8 @@ func (b *Backend) renderNewKeyBitcoin(w http.ResponseWriter, sid string, status 
 // call fail (#109).
 var errValueControl = errors.New("the value has a line break or control character")
 
-// readValue takes the posted value. Whitespace around it (a stray space, tab or
-// line break from copying) is removed; a value with a line break or control
-// character inside is refused.
-func readValue(r *http.Request) (string, error) {
-	return checkValue(r.PostFormValue("value"))
-}
-
+// checkValue trims whitespace around a pasted value and refuses a value with
+// a line break or control character inside it (#109).
 func checkValue(raw string) (string, error) {
 	v := strings.Trim(raw, " \t\r\n")
 	if v == "" {
@@ -1054,10 +1049,10 @@ func checkLabel(raw string) (string, string) {
 // value name and label.
 type valueRow struct{ Name, Value, Label string }
 
-// readRows reads the rows of the add-key form ("value", "part" and "label"
-// fields, one of each per row); empty rows are skipped. It returns the
-// message to show if a row is wrong.
-func readRows(r *http.Request) ([]valueRow, string) {
+// parseRawRows reads the rows of the add-key form ("value", "part" and "label"
+// fields, one of each per row), skipping empty rows and validating part names
+// and labels without yet validating the raw Value text.
+func parseRawRows(r *http.Request) ([]valueRow, string) {
 	values, names, labels := r.PostForm["value"], r.PostForm["part"], r.PostForm["label"]
 	at := func(list []string, i int) string {
 		if i < len(list) {
@@ -1084,18 +1079,31 @@ func readRows(r *http.Request) ([]valueRow, string) {
 		if msg != "" {
 			return nil, msg
 		}
-		v, err := checkValue(raw)
+		rows = append(rows, valueRow{Name: part, Value: raw, Label: label})
+	}
+	return rows, ""
+}
+
+// readRows reads the rows of the add-key form and validates every value as a
+// single-line header-safe credential.
+func readRows(r *http.Request) ([]valueRow, string) {
+	rows, msg := parseRawRows(r)
+	if msg != "" {
+		return nil, msg
+	}
+	for i := range rows {
+		v, err := checkValue(rows[i].Value)
 		if err != nil {
 			what := "the value"
-			if part != "" {
-				what = "the value for " + part
+			if rows[i].Name != "" {
+				what = "the value for " + rows[i].Name
 			}
 			if errors.Is(err, errValueControl) {
 				return nil, "The" + strings.TrimPrefix(what, "the") + " has a line break or control character inside it. Paste only the key itself."
 			}
 			return nil, "Paste " + what + ", on one line."
 		}
-		rows = append(rows, valueRow{Name: part, Value: v, Label: label})
+		rows[i].Value = v
 	}
 	if len(rows) == 0 {
 		return nil, "Paste the value, on one line."
@@ -1739,27 +1747,21 @@ func (b *Backend) renderKey(w http.ResponseWriter, r *http.Request, sid string, 
 	// info describes it.
 	var btc *bitcoinForm
 	btcPart := ""
-	if sole, ok := row.soleValue(); ok && info != nil {
+	soleVal, hasSole := row.soleValue()
+	if hasSole && info != nil {
 		btc = bitcoinFormOf(f.Bitcoin, info.WIF, info.Networks == bitcoin.Mainnet)
-		_, btcPart = store.SplitPart(sole)
+		_, btcPart = store.SplitPart(soleVal)
 	}
 	btcReplace := info != nil || (never && name != b.Proxy.Config().NotifyTokenKey())
-	btcReplaceNet := bitcoin.Regtest
-	if info != nil && info.Networks == bitcoin.Mainnet {
-		btcReplaceNet = bitcoin.Mainnet
-	} else if btcReplace {
-		for _, svc := range b.Proxy.Config().Services {
-			if base, _ := store.SplitPart(svc.Key); base == name && svc.Auth == policy.AuthBitcoinPSBTSign && svc.Bitcoin != nil {
-				btcReplaceNet = svc.Bitcoin.Network
-				break
-			}
-		}
+	noticeFP := validHexFingerprint(r.URL.Query().Get("fp"))
+	if noticeFP == "" && hasSole && info != nil {
+		noticeFP = info.Fingerprint
 	}
 	b.render(w, status, "key", sid, map[string]any{
 		"Row": row, "Meta": meta[name], "Testable": b.testService(b.Proxy.Config(), name) != "",
-		"Notice": r.URL.Query().Get("done"), "Error": r.URL.Query().Get("error"), "EditError": b.keyEditError(r.URL.Query()), "ConnectError": msg,
+		"Notice": r.URL.Query().Get("done"), "NoticeFingerprint": noticeFP, "Error": r.URL.Query().Get("error"), "EditError": b.keyEditError(r.URL.Query()), "ConnectError": msg,
 		"Connect": f, "Presets": presetOptions(), "Bitcoin": info, "NeverShown": never, "NoticeToken": name == b.Proxy.Config().NotifyTokenKey(),
-		"BitcoinForm": btc, "BitcoinKeyPart": btcPart, "BitcoinReplace": btcReplace, "BitcoinReplaceNet": btcReplaceNet,
+		"BitcoinForm": btc, "BitcoinKeyPart": btcPart, "BitcoinReplace": btcReplace,
 	})
 }
 
@@ -1958,18 +1960,23 @@ func (b *Backend) replaceKey(w http.ResponseWriter, r *http.Request, sid string)
 		return
 	}
 	existingInfo, isExistingBitcoin := bitcoin.Inspect(keys[target])
-	isBitcoinSvc := false
+	isTargetBitcoinSvc := false
 	svcNet := ""
-	for _, svc := range b.Proxy.Config().Services {
-		if base, _ := store.SplitPart(svc.Key); base == name && svc.Auth == policy.AuthBitcoinPSBTSign {
-			isBitcoinSvc = true
+	var targetBitcoinSvcs []string
+	cfg := b.Proxy.Config()
+	for svcName, svc := range cfg.Services {
+		if svc.Key == target && svc.Auth == policy.AuthBitcoinPSBTSign {
+			isTargetBitcoinSvc = true
+			targetBitcoinSvcs = append(targetBitcoinSvcs, svcName)
 			if svc.Bitcoin != nil && svcNet == "" {
 				svcNet = svc.Bitcoin.Network
 			}
 		}
 	}
+	sort.Strings(targetBitcoinSvcs)
 	var value string
-	if (isExistingBitcoin || isBitcoinSvc || btcNet != "" || btcPass != "") && (bitcoin.LooksLikeMnemonic(raw) || btcPass != "") {
+	seedMode := btcNet != "" || btcPass != "" || ((isExistingBitcoin || isTargetBitcoinSvc) && bitcoin.LooksLikeMnemonic(raw))
+	if seedMode {
 		net := btcNet
 		if net == "" {
 			if isExistingBitcoin && existingInfo.Networks == bitcoin.Mainnet {
@@ -2002,8 +2009,14 @@ func (b *Backend) replaceKey(w http.ResponseWriter, r *http.Request, sid string)
 		value = v
 	}
 	keys[target] = value
-	if refusedBitcoinKey(w, r, name, b.Proxy.CheckBitcoinChange(b.Proxy.Config().AccessList, keys)) {
+	if refusedBitcoinKey(w, r, name, b.Proxy.CheckBitcoinChange(cfg.AccessList, keys)) {
 		return
+	}
+	for _, svcName := range targetBitcoinSvcs {
+		if bitcoinKeyProblem(cfg.AccessList, svcName, keys) != "" {
+			http.Redirect(w, r, "/keys/"+name+"?"+url.Values{"error": {"bitcoin-incompatible"}, "service": {svcName}}.Encode(), http.StatusSeeOther)
+			return
+		}
 	}
 	if err := store.Set(b.StorePath, target, value); err != nil {
 		b.fail(w, sid, err)
@@ -2011,14 +2024,18 @@ func (b *Backend) replaceKey(w http.ResponseWriter, r *http.Request, sid string)
 	}
 	// Live at once with the running config, as upload does: nothing can fail
 	// after the value is stored, so the store and the keyring agree (#128).
-	b.Proxy.Swap(b.Proxy.Config(), keys)
+	b.Proxy.Swap(cfg, keys)
 	if meta, err := b.loadMeta(); err == nil {
 		now := b.Now().UTC()
 		meta[name] = meta[name].renewed(now) // new value: not tested, no longer leaked
 		_ = b.saveMeta(meta)
 	}
 	b.Admin.Audit("key_replaced", sid, map[string]any{"key": target})
-	http.Redirect(w, r, "/keys/"+name+"?done=replaced", http.StatusSeeOther)
+	done := url.Values{"done": {"replaced"}}
+	if newInfo, ok := bitcoin.Inspect(value); ok && newInfo.Fingerprint != "" {
+		done.Set("fp", newInfo.Fingerprint)
+	}
+	http.Redirect(w, r, "/keys/"+name+"?"+done.Encode(), http.StatusSeeOther)
 }
 
 func (b *Backend) markLeaked(w http.ResponseWriter, r *http.Request, sid string) {

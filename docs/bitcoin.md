@@ -20,7 +20,7 @@ transactions. The caller (for example an inscription tool) does that.
 Keys are imported, never generated and never shown. Supported values:
 
 - a BIP39 **English seed phrase** (12, 15, 18, 21 or 24 words) with an
-  optional BIP39 passphrase ("25th word"). Keyring validates the wordlist and
+  optional ASCII BIP39 passphrase ("25th word"). Keyring validates the wordlist and
   checksum, derives the BIP32 master extended key (`xprv…` on mainnet, `tprv…`
   on test networks) on the spot, and stores **only** that master key — the
   seed phrase and passphrase are never stored, logged, audited or shown.

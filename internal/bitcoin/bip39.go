@@ -16,10 +16,7 @@ import (
 //go:embed bip39_english.txt
 var bip39WordlistRaw string
 
-var (
-	bip39Words     [2048]string
-	bip39WordIndex map[string]uint16
-)
+var bip39WordIndex map[string]uint16
 
 func init() {
 	lines := strings.Split(strings.TrimSpace(bip39WordlistRaw), "\n")
@@ -29,9 +26,18 @@ func init() {
 	bip39WordIndex = make(map[string]uint16, 2048)
 	for i, line := range lines {
 		w := strings.TrimSpace(line)
-		bip39Words[i] = w
 		bip39WordIndex[w] = uint16(i)
 	}
+}
+
+// UnknownMnemonicWordError reports a word not in the BIP39 English wordlist by
+// its 1-based position, never including the word itself.
+type UnknownMnemonicWordError struct {
+	Position int
+}
+
+func (e *UnknownMnemonicWordError) Error() string {
+	return fmt.Sprintf("not a valid seed phrase (word %d unknown)", e.Position)
 }
 
 // BIP39 mnemonic errors. They never include any word, phrase or passphrase.
@@ -39,6 +45,7 @@ var (
 	ErrMnemonicWordCount     = errors.New("not a valid seed phrase (expected 12, 15, 18, 21 or 24 words)")
 	ErrMnemonicChecksum      = errors.New("checksum doesn't match: check the words and their order")
 	ErrPassphraseNotMnemonic = errors.New("a BIP39 passphrase applies only to a seed phrase, not a tprv/xprv or WIF key")
+	ErrPassphraseNonASCII    = errors.New("BIP39 passphrase must use ASCII characters only (non-ASCII Unicode passphrases require NFKD normalization and are not supported)")
 )
 
 // LooksLikeMnemonic reports whether s has whitespace separating multiple
@@ -73,7 +80,7 @@ func validateMnemonic(phrase string) (string, error) {
 		w = strings.ToLower(w)
 		idx, ok := bip39WordIndex[w]
 		if !ok {
-			return "", fmt.Errorf("not a valid seed phrase (word %d unknown)", i+1)
+			return "", &UnknownMnemonicWordError{Position: i + 1}
 		}
 		lowered[i] = w
 		for b := 10; b >= 0; b-- {
@@ -108,11 +115,18 @@ func IsMnemonic(value string) bool {
 
 // MnemonicToSeed validates phrase as a BIP39 English mnemonic and derives the
 // 64-byte BIP39 seed via PBKDF2-HMAC-SHA512 (2048 rounds, salt "mnemonic"+passphrase).
+// Passphrases must be ASCII (where NFKD is identity) so equivalent Unicode
+// spellings can never silently derive different wallets.
 // Callers should clear the returned slice when done.
 func MnemonicToSeed(phrase, passphrase string) ([]byte, error) {
 	norm, err := validateMnemonic(phrase)
 	if err != nil {
 		return nil, err
+	}
+	for i := 0; i < len(passphrase); i++ {
+		if passphrase[i] >= 0x80 {
+			return nil, ErrPassphraseNonASCII
+		}
 	}
 	salt := make([]byte, len("mnemonic")+len(passphrase))
 	copy(salt, "mnemonic")

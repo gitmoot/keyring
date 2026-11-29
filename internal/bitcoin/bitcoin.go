@@ -111,11 +111,12 @@ var (
 
 // Key errors. They never include the value.
 var (
-	ErrKeyFormat  = errors.New("the value is not a BIP32 extended private key (tprv/xprv) or a WIF private key")
-	ErrKeyNetwork = errors.New("the key is for another network than the service's")
-	ErrKeyDepth   = errors.New("the extended key is not a master key (depth 0); import the master tprv or xprv")
-	ErrKeyKind    = errors.New("the key does not fit the service: an extended key needs paths, a WIF key needs script and no paths")
-	ErrKeyUncompr = errors.New("the WIF key is for an uncompressed public key; segwit needs a compressed one")
+	ErrKeyFormat      = errors.New("the value is not a BIP32 extended private key (tprv/xprv) or a WIF private key")
+	ErrKeyNetwork     = errors.New("the key is for another network than the service's")
+	ErrKeyDepth       = errors.New("the extended key is not a master key (depth 0); import the master tprv or xprv")
+	ErrKeyKind        = errors.New("the key does not fit the service: an extended key needs paths, a WIF key needs script and no paths")
+	ErrKeyUncompr     = errors.New("the WIF key is for an uncompressed public key; segwit needs a compressed one")
+	ErrInvalidNetwork = errors.New("network must be mainnet, regtest, testnet or signet")
 )
 
 func params(network string) (*chaincfg.Params, error) {
@@ -129,7 +130,7 @@ func params(network string) (*chaincfg.Params, error) {
 	case Mainnet:
 		return &chaincfg.MainNetParams, nil
 	}
-	return nil, errors.New("network must be mainnet, regtest, testnet or signet")
+	return nil, ErrInvalidNetwork
 }
 
 // Path is one allowed derivation path: fixed components and, with a
