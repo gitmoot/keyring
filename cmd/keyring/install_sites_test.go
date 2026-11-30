@@ -155,29 +155,45 @@ func TestInstallKeepsOtherCaddySites(t *testing.T) {
 		t.Fatal(err)
 	}
 	imp := func(p string) string { return `import "` + p + `"` }
-	writeFile(t, filepath.Join(web, "Caddyfile"), "{\n}\nhttps://keyring.example.com {\n}\n\n"+
-		"  "+imp(llm)+"  # the local LLM API\n"+
-		"\t"+imp(other)+"\n"+
-		"# disabled by keyring install.sh (Caddy refused it): "+imp(other)+"\n"+
-		imp(web+"/link.caddy")+"\n"+
-		imp(web+"/../outside.caddy")+"\n"+
-		imp(web+"/missing.caddy")+"\n"+
-		imp(web+"/extra?.caddy")+"\n"+
-		imp(web+"/{$HOME}.caddy")+"\n"+
-		imp(tight)+"#comment right after the quote\n"+
-		imp(crlf)+"\r\n"+
-		imp(hash)+"\n"+
-		imp(args)+"   arg.example.com  # the host\n"+
-		imp(quoted)+` "hello #world" # a comment`+"\n"+
-		"import `"+tick+"` `hello #world` # a comment\n"+
-		imp(bare)+" lit` # a quote inside a word is literal\n"+
-		imp(llm)+" << hello\n"+
-		imp(quoted)+" <<EOF # a comment ended the word\n"+
-		imp(tick)+" << \n")
-	// A last <<word that a space ended is written quoted: unquoted at the
-	// end of the line it would start a heredoc.
-	want := []string{imp(llm), imp(other), imp(tight), imp(crlf), imp(hash), imp(args) + " arg.example.com", imp(quoted) + ` "hello #world"`, imp(tick) + " `hello #world`", imp(bare) + " lit`", imp(llm) + " << hello", imp(quoted) + " `<<EOF`", imp(tick) + " `<<`"}
-	wantOn := []string{imp(llm), imp(tight), imp(crlf), imp(hash), imp(args) + " arg.example.com", imp(quoted) + ` "hello #world"`, imp(tick) + " `hello #world`", imp(bare) + " lit`", imp(llm) + " << hello", imp(quoted) + " `<<EOF`", imp(tick) + " `<<`"}
+	// Each import line and what the upgrade makes of it ("" = dropped): the
+	// rest of the line after the path is kept byte for byte, so Caddy reads
+	// the same arguments; only indentation and a CR go.
+	lines := []struct{ in, want string }{
+		{"  " + imp(llm) + "  # the local LLM API", imp(llm) + "  # the local LLM API"},
+		{"\t" + imp(other), imp(other)},
+		{"# disabled by keyring install.sh (Caddy refused it): " + imp(other), ""},
+		{imp(web + "/link.caddy"), ""},
+		{imp(web + "/../outside.caddy"), ""},
+		{imp(web + "/missing.caddy"), ""},
+		{imp(web + "/extra?.caddy"), ""},
+		{imp(web + "/{$HOME}.caddy"), ""},
+		{imp(tight) + "#comment right after the quote", imp(tight) + "#comment right after the quote"},
+		{imp(crlf) + "\r", imp(crlf)},
+		{imp(hash) + "\t# a tab before the comment\t", imp(hash) + "\t# a tab before the comment\t"},
+		// Unquoted, the path ends at the space in "keyring web", as for Caddy.
+		{"import " + bare + "\tbare-path", ""},
+		{imp(args) + "   arg.example.com  # the host", imp(args) + "   arg.example.com  # the host"},
+		{imp(quoted) + ` "hello #world" # a comment`, imp(quoted) + ` "hello #world" # a comment`},
+		{"import `" + tick + "` `hello #world` # a comment", imp(tick) + " `hello #world` # a comment"},
+		{imp(bare) + " lit` # a quote inside a word is literal", imp(bare) + " lit` # a quote inside a word is literal"},
+		{imp(llm) + " << hello", imp(llm) + " << hello"},
+		{imp(quoted) + " <<EOF # a space ended the word", imp(quoted) + " <<EOF # a space ended the word"},
+		{imp(tick) + " << ", imp(tick) + " << "},
+		{imp(tick) + " <<EOF\t#tag # note", imp(tick) + " <<EOF\t#tag # note"},
+		{imp(args) + " <<a`\" # note", imp(args) + " <<a`\" # note"},
+	}
+	caddyfile := "{\n}\nhttps://keyring.example.com {\n}\n\n"
+	var want, wantOn []string
+	for _, l := range lines {
+		caddyfile += l.in + "\n"
+		if l.want != "" {
+			want = append(want, l.want)
+			if l.want != imp(other) {
+				wantOn = append(wantOn, l.want)
+			}
+		}
+	}
+	writeFile(t, filepath.Join(web, "Caddyfile"), caddyfile)
 	for round := 1; round <= 2; round++ {
 		out, err := runCaddyfileBlock(t, web, "ok")
 		if err != nil {

@@ -371,70 +371,56 @@ if [ -n "$WANT_WEB" ]; then
 	SITES=
 	if [ -f "$WEB/Caddyfile" ]; then
 		# Each import line, active or disabled, as the quoted path, a tab
-		# and its arguments: a CR, outer spaces and a comment removed. As in
-		# Caddy, a quote ("…" or `…`) or a # comment only starts at the
-		# start of a word. A `…` path is written back as "…". An import whose
-		# quote or heredoc runs past its line can't be kept line by line, so
-		# the install stops then and leaves the Caddyfile alone.
+		# and the rest of the line exactly as written (arguments, comment,
+		# spaces; only a CR removed), so Caddy reads the same tokens again.
+		# A `…` or bare path is written back as "…". An import whose quote
+		# or heredoc runs past its line can't be kept line by line, so the
+		# install stops then and leaves the Caddyfile alone.
 		SITES=$(awk -v m="$DISABLED" '
-		function nocomment(r,   i, c, q, out, start) {
+		# runs_on: whether a quote or a heredoc in r continues on the next
+		# line. A quote, # comment or heredoc starts a word only; a word
+		# starting with << and no space up to the end of the line counts as
+		# a heredoc (when unsure the install stops, never rewrites).
+		function runs_on(r,   i, c, q, start) {
 			start = 1
 			for (i = 1; i <= length(r); i++) {
 				c = substr(r, i, 1)
 				if (q != "") {
-					out = out c
-					if (q == "\"" && c == "\\") { i++; out = out substr(r, i, 1) }
+					if (q == "\"" && c == "\\") i++
 					else if (c == q) q = ""
 					continue
 				}
-				if (c == " " || c == "\t") { start = 1; out = out c; continue }
-				if (start && c == "#") break
+				if (c == " " || c == "\t") { start = 1; continue }
+				if (start && c == "#") return 0
 				if (start && (c == "\"" || c == "`")) q = c
-				# A heredoc: a <<MARKER word that ends the line. Otherwise a
-				# word starting with << is a plain argument; lw marks where
-				# the last word starts if it is one.
-				if (start && substr(r, i) ~ /^<<[^ \t]*$/) open = 1
-				if (start) lw = substr(r, i, 2) == "<<" ? length(out) + 1 : 0
-				out = out c
+				if (start && substr(r, i) ~ /^<<[^ ]*$/) return 1
 				start = 0
 			}
-			if (q != "") open = 1
-			return out
+			return q != ""
 		}
 		{
 			s = $0; sub(/\r$/, "", s); sub(/^[ \t]+/, "", s)
 			if (index(s, m) == 1) s = substr(s, length(m) + 1)
 			if (s !~ /^import[ \t]/) next
 			sub(/^import[ \t]+/, "", s)
-			rest = ""
-			open = 0
 			q = substr(s, 1, 1)
 			if (q == "\"" || q == "`") {
 				e = index(substr(s, 2), q)
-				if (e > 0) { rest = substr(s, e + 2); s = "\"" substr(s, 2, e - 1) "\"" }
-				else open = 1
+				if (e == 0) open = 1
+				else { rest = substr(s, e + 2); s = "\"" substr(s, 2, e - 1) "\"" }
 			} else {
-				sub(/[ \t#].*$/, "", s)
+				e = match(s, /[ \t]/)
+				if (e > 0) { rest = substr(s, e); s = substr(s, 1, e - 1) } else rest = ""
+				s = "\"" s "\""
 			}
-			lw = 0
-			rest = nocomment(rest); sub(/[ \t]+$/, "", rest)
-			# The space that ended a last <<word goes with the trim, which
-			# would make it a heredoc: write it quoted instead, the same word.
-			if (lw) {
-				w = substr(rest, lw); rest = substr(rest, 1, lw - 1)
-				if (w !~ /`/) rest = rest "`" w "`"
-				else if (w !~ /["\\]/) rest = rest "\"" w "\""
-				else open = 1
-			}
-			sub(/^[ \t]+/, "", rest)
-			if (open) {
+			if (open || runs_on(rest)) {
 				print "ERROR: this import runs past its line; put it on one line in " FILENAME " and run the install again: " $0 > "/dev/stderr"
 				exit 1
 			}
 			print s "\t" rest
 		}' "$WEB/Caddyfile") || exit 1
 	fi
-	# KEEP: one "NAME<tab>ARGS" entry per line.
+	# KEEP: one "NAME<tab>REST" entry per line (REST as written, maybe empty).
 	KEEP=
 	while IFS= read -r entry; do
 		[ -n "$entry" ] || continue
@@ -484,12 +470,13 @@ https://$WEB_HOST {
 }
 EOF
 		# Called as "write_caddyfile … || exit 1", so set -e is off in here:
-		# every step is checked.
-		printf '%s' "$1" | while IFS="$TAB" read -r site args; do
-			printf '\nimport "%s/%s"%s\n' "$WEB" "$site" "${args:+ $args}" || exit 1
+		# every step is checked. REST is split off by hand, not by read,
+		# which would trim its spaces and tabs.
+		printf '%s' "$1" | while IFS= read -r entry; do
+			printf '\nimport "%s/%s"%s\n' "$WEB" "${entry%%"$TAB"*}" "${entry#*"$TAB"}" || exit 1
 		done >>"$CAND" || return 1
-		printf '%s' "$2" | while IFS="$TAB" read -r site args; do
-			printf '\n%simport "%s/%s"%s\n' "$DISABLED" "$WEB" "$site" "${args:+ $args}" || exit 1
+		printf '%s' "$2" | while IFS= read -r entry; do
+			printf '\n%simport "%s/%s"%s\n' "$DISABLED" "$WEB" "${entry%%"$TAB"*}" "${entry#*"$TAB"}" || exit 1
 		done >>"$CAND" || return 1
 		chown "root:$WEB_NAME" "$CAND" || return 1
 		chmod 640 "$CAND"

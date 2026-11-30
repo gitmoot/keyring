@@ -121,8 +121,8 @@ The installer rewrites `keyring-web/Caddyfile` on every install and upgrade.
 Another site on the same Caddy (for example `llm.themartian.app`) belongs in
 its own root-owned file in `/Library/Application Support/keyring-web/`,
 joined by a line `import "/Library/Application Support/keyring-web/NAME.caddy"`
-in the Caddyfile. The installer keeps such lines with their arguments
-(indentation and a trailing comment don't matter) and drops, with a warning,
+in the Caddyfile. The installer keeps such lines, with everything after the
+path (arguments, comment) exactly as written, and drops, with a warning,
 one whose file is missing, a link or not owned by root, or whose name has glob
 or placeholder characters (`* ? [ ] { } $`). A site Caddy refuses is kept as
 a disabled line (`# disabled by keyring install.sh …`), with a warning, and
