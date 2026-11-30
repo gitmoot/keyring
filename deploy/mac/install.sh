@@ -352,6 +352,7 @@ if [ -n "$WANT_WEB" ]; then
 		mv "$TOKEN_FILE.new" "$TOKEN_FILE"
 	fi
 	chown "root:$WEB_NAME" "$TOKEN_FILE"; chmod 640 "$TOKEN_FILE"
+	# BEGIN caddyfile (cmd/keyring/install_sites_test.go runs this block)
 	# Other sites on this Caddy (the owner's llm.themartian.app) live in their
 	# own root-owned file in $WEB, joined by an import line their installer
 	# appended. Rewriting the Caddyfile must keep those lines (#213).
@@ -412,6 +413,7 @@ EOF
 		write_caddyfile
 		validate_caddyfile
 	fi
+	# END caddyfile
 	cat >"$WEB_PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -443,6 +445,26 @@ EOF
 	chown root:wheel "$WEB_PLIST"; chmod 644 "$WEB_PLIST"
 	plutil -lint "$WEB_PLIST" >/dev/null
 	restart_daemon "$WEB_LABEL" "$WEB_PLIST"
+	# Every site kept above must still get its certificate: any HTTP answer
+	# means TLS works (a tailnet-only site answers 403 here) (#213).
+	awk -v p="import \"$WEB/" 'index($0, p) == 1' "$WEB/Caddyfile" | while IFS= read -r line; do
+		site=${line#import \"}
+		site=${site%\"}
+		host=$(sed -n 's|^https://\([A-Za-z0-9.-]*\).*|\1|p' "$site" | head -n 1)
+		[ -n "$host" ] || continue
+		code=000
+		n=0
+		while [ "$code" = 000 ] && [ $n -lt 12 ]; do
+			code=$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 10 \
+				--resolve "$host:443:127.0.0.1" "https://$host/") || code=000
+			[ "$code" != 000 ] || { n=$((n + 1)); sleep 5; }
+		done
+		if [ "$code" = 000 ]; then
+			echo "WARNING: https://$host does not answer over TLS; see $WEB_LOG" >&2
+		else
+			echo "site https://$host answers (HTTP $code)"
+		fi
+	done
 fi
 
 # 5. Check.
