@@ -352,7 +352,107 @@ if [ -n "$WANT_WEB" ]; then
 		mv "$TOKEN_FILE.new" "$TOKEN_FILE"
 	fi
 	chown "root:$WEB_NAME" "$TOKEN_FILE"; chmod 640 "$TOKEN_FILE"
-	cat >"$WEB/Caddyfile" <<EOF
+	# BEGIN caddyfile (cmd/keyring/install_sites_test.go runs this block)
+	# Other sites on this Caddy (the owner's llm.themartian.app) live in their
+	# own root-owned file in $WEB, joined by an import line their installer
+	# appended. Rewriting the Caddyfile keeps those lines with their
+	# arguments (#213); a site Caddy refuses stays listed as a disabled line,
+	# which the next run tries again. The new file is built and validated as
+	# a candidate and only then moved over the live one, so a refusal, an
+	# error or an interruption leaves the live Caddyfile as it was.
+	DISABLED='# disabled by keyring install.sh (Caddy refused it): '
+	NL='
+'
+	TAB='	'
+	# This run's files go however the run ends; another run's are left.
+	CAND= PROBE= PROBE_SITE= PROBE_EMPTY=
+	trap 'for f in "$CAND" "$PROBE" "$PROBE_SITE" "$PROBE_EMPTY"; do [ -z "$f" ] || rm -f -- "$f"; done' EXIT
+	trap 'exit 1' HUP INT TERM
+	CAND=$(mktemp "$WEB/Caddyfile.candidate.XXXXXX")
+	PROBE=$(mktemp "$WEB/Caddyfile.probe.XXXXXX")
+	PROBE_SITE=$(mktemp "$WEB/probe-site.XXXXXX")
+	PROBE_EMPTY=$(mktemp "$WEB/probe-empty.XXXXXX")
+	# A host only this run knows, so nothing else in Caddy's config matches.
+	PROBE_HOST=probe-$(printf '%s' "${PROBE_SITE##*.}" | tr 'A-Z' 'a-z').invalid
+	SITES=
+	if [ -f "$WEB/Caddyfile" ]; then
+		# Each import line, active or disabled, as the quoted path, a tab
+		# and the rest of the line exactly as written (arguments, comment,
+		# spaces; only a CR removed). A `…` or bare path is written back as
+		# "…". A path that is not plain (unclosed, a backslash, a quote or
+		# << in a bare one) stops the install, leaving the Caddyfile alone.
+		SITES=$(awk -v m="$DISABLED" '{
+			s = $0; sub(/\r$/, "", s); sub(/^[ \t]+/, "", s)
+			if (index(s, m) == 1) s = substr(s, length(m) + 1)
+			if (s !~ /^import[ \t]/) next
+			sub(/^import[ \t]+/, "", s)
+			q = substr(s, 1, 1)
+			bad = 0
+			if (q == "\"" || q == "`") {
+				e = index(substr(s, 2), q)
+				# A backslash in "…" could escape the closing quote.
+				if (e == 0 || substr(s, 2, e - 1) ~ /\\/) bad = 1
+				else { rest = substr(s, e + 2); s = "\"" substr(s, 2, e - 1) "\"" }
+			} else {
+				e = match(s, /[ \t]/)
+				if (e > 0) { rest = substr(s, e); s = substr(s, 1, e - 1) } else rest = ""
+				if (s ~ /["`\\]|<</) bad = 1
+				s = "\"" s "\""
+			}
+			if (bad) {
+				print "ERROR: install.sh cannot keep this import (write its path as \"…\" without a backslash), so it changed nothing; fix the line in " FILENAME " and run the install again: " $0 > "/dev/stderr"
+				exit 1
+			}
+			print s "\t" rest
+		}' "$WEB/Caddyfile") || exit 1
+	fi
+	# ends_on_line REST: whether Caddy reads an import line ending in REST
+	# as ending on that line, so that keeping that one line keeps all of
+	# it. Only a quote, backtick, backslash or << in REST can carry an
+	# import onto the next line; for those, Caddy itself is asked. The
+	# probe imports an empty file with REST (the site's own content and the
+	# other imports don't change where the line ends), then a probe site;
+	# that site's host must come out as a host matcher.
+	ends_on_line() {
+		case $1 in *[\"\\\`]* | *"<<"*) ;; *) return 0 ;; esac
+		printf 'https://%s {\n\trespond probe\n}\n' "$PROBE_HOST" >"$PROBE_SITE" &&
+			printf 'import "%s"%s\nimport "%s"\n' "$PROBE_EMPTY" "$1" "$PROBE_SITE" >"$PROBE" &&
+			chown "root:$WEB_NAME" "$PROBE" "$PROBE_SITE" "$PROBE_EMPTY" &&
+			chmod 640 "$PROBE" "$PROBE_SITE" "$PROBE_EMPTY" || return 1
+		sudo -u "$WEB_NAME" env HOME="$WEB/data" "$WEB_BIN" adapt --config "$PROBE" --adapter caddyfile 2>/dev/null |
+			grep -qF "\"host\":[\"$PROBE_HOST\"]"
+	}
+	# KEEP: one "NAME<tab>REST" entry per line (REST as written, maybe empty).
+	KEEP=
+	while IFS= read -r entry; do
+		[ -n "$entry" ] || continue
+		arg=${entry%%"$TAB"*}
+		args=${entry#*"$TAB"}
+		case $arg in
+		\""$WEB"/*.caddy\") site=${arg#\""$WEB"/}; site=${site%\"} ;;
+		*) echo "WARNING: dropped import $arg: not a .caddy file directly in $WEB" >&2; continue ;;
+		esac
+		# Caddy reads an import path as a glob and expands placeholders: a
+		# name with any of those could load files never checked here.
+		case $site in */* | .* | *[\"\\*?[{}\$]* | *]* | *"$TAB"*) echo "WARNING: dropped import $arg" >&2; continue ;; esac
+		case "$NL$KEEP" in *"$NL$site$TAB$args$NL"*) continue ;; esac
+		# A regular file (not a link) owned by root, directly in $WEB.
+		if [ -n "$(find "$WEB/$site" -prune -type f -user 0 2>/dev/null)" ]; then
+			if ! ends_on_line "$args"; then
+				echo "ERROR: Caddy did not confirm that this import ends on its line, so install.sh changed nothing; put it on one line in $WEB/Caddyfile and run the install again: import $arg$args" >&2
+				exit 1
+			fi
+			KEEP=$KEEP$site$TAB$args$NL
+		else
+			echo "WARNING: dropped import $arg: not a root-owned file" >&2
+		fi
+	done <<EOF
+$SITES
+EOF
+	# write_caddyfile ON OFF: the candidate with the dashboard, then an import
+	# line for each entry in ON and a disabled one for each in OFF.
+	write_caddyfile() {
+		cat >"$CAND" <<EOF || return 1
 {
 	admin off
 	persist_config off
@@ -375,10 +475,52 @@ https://$WEB_HOST {
 	}
 }
 EOF
-	chown "root:$WEB_NAME" "$WEB/Caddyfile"; chmod 640 "$WEB/Caddyfile"
+		# Called as "write_caddyfile … || exit 1", so set -e is off in here:
+		# every step is checked. REST is split off by hand, not by read,
+		# which would trim its spaces and tabs.
+		printf '%s' "$1" | while IFS= read -r entry; do
+			printf '\nimport "%s/%s"%s\n' "$WEB" "${entry%%"$TAB"*}" "${entry#*"$TAB"}" || exit 1
+		done >>"$CAND" || return 1
+		printf '%s' "$2" | while IFS= read -r entry; do
+			printf '\n%simport "%s/%s"%s\n' "$DISABLED" "$WEB" "${entry%%"$TAB"*}" "${entry#*"$TAB"}" || exit 1
+		done >>"$CAND" || return 1
+		chown "root:$WEB_NAME" "$CAND" || return 1
+		chmod 640 "$CAND"
+	}
+	validate_caddyfile() {
+		sudo -u "$WEB_NAME" env HOME="$WEB/data" "$WEB_BIN" validate --config "$CAND" --adapter caddyfile >/dev/null
+	}
 	WEB_LOG=$WEB/caddy.log
 	touch "$WEB_LOG"; chown "$WEB_NAME:$WEB_NAME" "$WEB_LOG"; chmod 600 "$WEB_LOG"
-	sudo -u "$WEB_NAME" env HOME="$WEB/data" "$WEB_BIN" validate --config "$WEB/Caddyfile" --adapter caddyfile >/dev/null
+	write_caddyfile "$KEEP" "" || exit 1
+	ACTIVE=$KEEP
+	if ! validate_caddyfile; then
+		[ -n "$KEEP" ] || exit 1
+		# The dashboard alone must pass (else the install stops); then the
+		# sites are added one by one.
+		write_caddyfile "" "" || exit 1
+		validate_caddyfile || exit 1
+		ON=
+		OFF=
+		while IFS= read -r entry; do
+			[ -n "$entry" ] || continue
+			write_caddyfile "$ON$entry$NL" "" || exit 1
+			if validate_caddyfile; then
+				ON=$ON$entry$NL
+			else
+				OFF=$OFF$entry$NL
+				echo "WARNING: Caddy refused $WEB/${entry%%"$TAB"*}; its import is kept disabled and tried again on the next upgrade" >&2
+			fi
+		done <<EOF
+$KEEP
+EOF
+		write_caddyfile "$ON" "$OFF" || exit 1
+		validate_caddyfile || exit 1
+		ACTIVE=$ON
+	fi
+	mv -f "$CAND" "$WEB/Caddyfile"
+	printf '%s' "$ACTIVE" | while IFS="$TAB" read -r site args; do echo "site file: $WEB/$site"; done
+	# END caddyfile
 	cat >"$WEB_PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
