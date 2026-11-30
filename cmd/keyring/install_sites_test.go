@@ -170,9 +170,10 @@ func TestInstallKeepsOtherCaddySites(t *testing.T) {
 		imp(args)+"   arg.example.com  # the host\n"+
 		imp(quoted)+` "hello #world" # a comment`+"\n"+
 		"import `"+tick+"` `hello #world` # a comment\n"+
-		imp(bare)+" lit` # a quote inside a word is literal\n")
-	want := []string{imp(llm), imp(other), imp(tight), imp(crlf), imp(hash), imp(args) + " arg.example.com", imp(quoted) + ` "hello #world"`, imp(tick) + " `hello #world`", imp(bare) + " lit`"}
-	wantOn := []string{imp(llm), imp(tight), imp(crlf), imp(hash), imp(args) + " arg.example.com", imp(quoted) + ` "hello #world"`, imp(tick) + " `hello #world`", imp(bare) + " lit`"}
+		imp(bare)+" lit` # a quote inside a word is literal\n"+
+		imp(llm)+" << hello\n")
+	want := []string{imp(llm), imp(other), imp(tight), imp(crlf), imp(hash), imp(args) + " arg.example.com", imp(quoted) + ` "hello #world"`, imp(tick) + " `hello #world`", imp(bare) + " lit`", imp(llm) + " << hello"}
+	wantOn := []string{imp(llm), imp(tight), imp(crlf), imp(hash), imp(args) + " arg.example.com", imp(quoted) + ` "hello #world"`, imp(tick) + " `hello #world`", imp(bare) + " lit`", imp(llm) + " << hello"}
 	for round := 1; round <= 2; round++ {
 		out, err := runCaddyfileBlock(t, web, "ok")
 		if err != nil {

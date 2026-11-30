@@ -390,7 +390,8 @@ if [ -n "$WANT_WEB" ]; then
 				if (c == " " || c == "\t") { start = 1; out = out c; continue }
 				if (start && c == "#") break
 				if (start && (c == "\"" || c == "`")) q = c
-				if (start && substr(r, i, 2) == "<<") open = 1
+				# A heredoc: a <<MARKER word that ends the line.
+				if (start && substr(r, i) ~ /^<<[^ \t]*$/) open = 1
 				out = out c
 				start = 0
 			}
