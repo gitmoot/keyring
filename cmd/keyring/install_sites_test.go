@@ -41,8 +41,8 @@ exit 0
 }
 
 // runCaddyfileBlock runs the block with web as $WEB and the given validator,
-// root replaced by the test's own uid.
-func runCaddyfileBlock(t *testing.T, web, validator string) (string, error) {
+// root replaced by the test's own uid, then the shell code in after.
+func runCaddyfileBlock(t *testing.T, web, validator string, after ...string) (string, error) {
 	t.Helper()
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "keyring-caddy")
@@ -59,7 +59,7 @@ WEB_BIN=` + shellQuote(bin) + `
 sudo() { shift 4; "$@"; }
 chown() { :; }
 find() { for a; do shift; [ "$a" = 0 ] && a=` + strconv.Itoa(os.Geteuid()) + `; set -- "$@" "$a"; done; command find "$@"; }
-` + caddyfileBlock(t)
+` + caddyfileBlock(t) + strings.Join(after, "\n")
 	path := filepath.Join(dir, "run.sh")
 	if err := os.WriteFile(path, []byte(script), 0o600); err != nil {
 		t.Fatal(err)
@@ -116,6 +116,12 @@ func TestInstallKeepsOtherCaddySites(t *testing.T) {
 	other := filepath.Join(web, "other.caddy")
 	writeFile(t, llm, "https://llm.themartian.app {\n}\n")
 	writeFile(t, other, "https://other.example.com {\n}\n")
+	// A root-owned file literally named extra?.caddy passes the file check,
+	// but Caddy globs the name and would also load the unchecked link.
+	writeFile(t, filepath.Join(web, "extra?.caddy"), "https://extra.example.com {\n}\n")
+	if err := os.Symlink(filepath.Join(t.TempDir(), "elsewhere.caddy"), filepath.Join(web, "extra1.caddy")); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Symlink(llm, filepath.Join(web, "link.caddy")); err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +132,9 @@ func TestInstallKeepsOtherCaddySites(t *testing.T) {
 		"# disabled by keyring install.sh (Caddy refused it): "+imp(other)+"\n"+
 		imp(web+"/link.caddy")+"\n"+
 		imp(web+"/../outside.caddy")+"\n"+
-		imp(web+"/missing.caddy")+"\n")
+		imp(web+"/missing.caddy")+"\n"+
+		imp(web+"/extra?.caddy")+"\n"+
+		imp(web+"/{$HOME}.caddy")+"\n")
 	want := []string{imp(llm), imp(other)}
 	for round := 1; round <= 2; round++ {
 		out, err := runCaddyfileBlock(t, web, "ok")
@@ -170,5 +178,49 @@ func TestInstallKeepsOtherCaddySites(t *testing.T) {
 	out, err = runCaddyfileBlock(t, web, "fail")
 	if err == nil || strings.Contains(out, "Caddy refused") {
 		t.Fatalf("refused dashboard without sites: err %v\n%s", err, out)
+	}
+}
+
+// The TLS check after an upgrade probes every HTTPS address of a kept site,
+// on its own port (#213).
+func TestInstallSiteAddresses(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	web := filepath.Join(t.TempDir(), "keyring web")
+	if err := os.MkdirAll(web, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	site := filepath.Join(web, "sites.caddy")
+	writeFile(t, site, `{
+	admin off
+}
+(common) {
+	header X-A 1
+}
+llm.themartian.app {
+	route {
+		respond 200
+	}
+}
+https://a.example.com, b.example.com {
+}
+  https://c.example.com:8443/v1 {  # comment
+}
+http://plain.example.com {
+}
+*.wild.example.com {
+}
+:9000 {
+}
+`)
+	out, err := runCaddyfileBlock(t, web, "ok", `echo ADDRESSES; site_addresses `+shellQuote(site))
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	_, got, _ := strings.Cut(out, "ADDRESSES\n")
+	want := "llm.themartian.app 443\na.example.com 443\nb.example.com 443\nc.example.com 8443\n"
+	if got != want {
+		t.Fatalf("site addresses:\n%s\nwant:\n%s", got, want)
 	}
 }

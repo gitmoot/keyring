@@ -379,7 +379,9 @@ if [ -n "$WANT_WEB" ]; then
 		\""$WEB"/*.caddy\") site=${arg#\""$WEB"/}; site=${site%\"} ;;
 		*) echo "WARNING: dropped import $arg: not a .caddy file directly in $WEB" >&2; continue ;;
 		esac
-		case $site in */* | .* | *\"* | *\\*) echo "WARNING: dropped import $arg" >&2; continue ;; esac
+		# Caddy reads an import path as a glob and expands placeholders: a
+		# name with any of those could load files never checked here.
+		case $site in */* | .* | *[\"\\*?[{}\$]* | *]*) echo "WARNING: dropped import $arg" >&2; continue ;; esac
 		case "$NL$KEEP" in *"$NL$site$NL"*) continue ;; esac
 		# A regular file (not a link) owned by root, directly in $WEB.
 		if [ -n "$(find "$WEB/$site" -prune -type f -user 0 2>/dev/null)" ]; then
@@ -426,6 +428,7 @@ EOF
 	WEB_LOG=$WEB/caddy.log
 	touch "$WEB_LOG"; chown "$WEB_NAME:$WEB_NAME" "$WEB_LOG"; chmod 600 "$WEB_LOG"
 	write_caddyfile "$KEEP" ""
+	ACTIVE=$KEEP
 	if ! validate_caddyfile; then
 		[ -n "$KEEP" ] || exit 1
 		# The dashboard alone must pass; then add the sites one by one.
@@ -451,8 +454,35 @@ $KEEP
 EOF
 		write_caddyfile "$ON" "$OFF"
 		validate_caddyfile
+		ACTIVE=$ON
 	fi
-	printf '%s' "$KEEP" | while IFS= read -r site; do echo "site file: $WEB/$site"; done
+	printf '%s' "$ACTIVE" | while IFS= read -r site; do echo "site file: $WEB/$site"; done
+	# site_addresses FILE: "host port" of each HTTPS site address in FILE,
+	# from every top-level block opener (snippets, globals, plain http://,
+	# wildcards and placeholders skipped).
+	site_addresses() {
+		awk '{
+			line = $0; sub(/#.*/, "", line)
+			if (depth == 0) {
+				t = line; gsub(/^[ \t]+|[ \t]+$/, "", t)
+				if (t ~ /\{$/ && t !~ /^\(/ && t != "{") {
+					sub(/[ \t]*\{$/, "", t)
+					n = split(t, a, /[ \t,]+/)
+					for (i = 1; i <= n; i++) if (a[i] != "") print a[i]
+				}
+			}
+			o = gsub(/\{/, "{", line); c = gsub(/\}/, "}", line); depth += o - c
+		}' "$1" | while IFS= read -r addr; do
+			case $addr in http://* | *[*{}\$]* | :*) continue ;; esac
+			a=${addr#https://}
+			a=${a%%/*}
+			host=${a%:*}
+			port=${a##*:}
+			[ "$host" != "$a" ] || port=443
+			case $port in '' | *[!0-9]*) continue ;; esac
+			[ -z "$host" ] || echo "$host $port"
+		done
+	}
 	# END caddyfile
 	cat >"$WEB_PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -485,25 +515,24 @@ EOF
 	chown root:wheel "$WEB_PLIST"; chmod 644 "$WEB_PLIST"
 	plutil -lint "$WEB_PLIST" >/dev/null
 	restart_daemon "$WEB_LABEL" "$WEB_PLIST"
-	# Every site kept above must still get its certificate: any HTTP answer
-	# means TLS works (a tailnet-only site answers 403 here) (#213).
-	awk -v p="import \"$WEB/" 'index($0, p) == 1' "$WEB/Caddyfile" | while IFS= read -r line; do
-		site=${line#import \"}
-		site=${site%\"}
-		host=$(sed -n 's|^https://\([A-Za-z0-9.-]*\).*|\1|p' "$site" | head -n 1)
-		[ -n "$host" ] || continue
-		code=000
-		n=0
-		while [ "$code" = 000 ] && [ $n -lt 12 ]; do
-			code=$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 10 \
-				--resolve "$host:443:127.0.0.1" "https://$host/") || code=000
-			[ "$code" != 000 ] || { n=$((n + 1)); sleep 5; }
+	# Every site kept on must still get its certificate: any HTTP answer
+	# means TLS works (a tailnet-only site answers 403 here). Up to about a
+	# minute per address (#213).
+	printf '%s' "$ACTIVE" | while IFS= read -r site; do
+		site_addresses "$WEB/$site" | while read -r host port; do
+			end=$(($(date +%s) + 60))
+			while :; do
+				code=$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 5 \
+					--resolve "$host:$port:127.0.0.1" "https://$host:$port/") || code=000
+				[ "$code" = 000 ] && [ "$(date +%s)" -lt "$end" ] || break
+				sleep 5
+			done
+			if [ "$code" = 000 ]; then
+				echo "WARNING: https://$host:$port ($site) does not answer over TLS; see $WEB_LOG" >&2
+			else
+				echo "site https://$host:$port answers (HTTP $code)"
+			fi
 		done
-		if [ "$code" = 000 ]; then
-			echo "WARNING: https://$host does not answer over TLS; see $WEB_LOG" >&2
-		else
-			echo "site https://$host answers (HTTP $code)"
-		fi
 	done
 fi
 

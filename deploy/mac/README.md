@@ -123,7 +123,8 @@ its own root-owned file in `/Library/Application Support/keyring-web/`,
 joined by a line `import "/Library/Application Support/keyring-web/NAME.caddy"`
 in the Caddyfile. The installer keeps such lines (indentation and a trailing
 comment don't matter) and drops, with a warning, one whose file is missing, a
-link or not owned by root. A site Caddy refuses is kept as a disabled line
+link or not owned by root, or whose name has glob or placeholder characters
+(`* ? [ ] { } $`). A site Caddy refuses is kept as a disabled line
 (`# disabled by keyring install.sh …`), with a warning, and tried again on the
 next upgrade; the others stay on. After restarting Caddy the installer checks
 that each kept site answers over TLS and warns if one does not.
