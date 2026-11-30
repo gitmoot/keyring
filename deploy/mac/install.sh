@@ -361,17 +361,32 @@ if [ -n "$WANT_WEB" ]; then
 	NL='
 '
 	SITES=
+	OLD=
 	if [ -f "$WEB/Caddyfile" ]; then
-		# The quoted path of every import line, active or disabled, with
-		# indentation, trailing space and a trailing comment removed.
+		# Put back exactly as it was if this install stops (restore_and_stop).
+		OLD=$(mktemp "$WEB/Caddyfile.before-install.XXXXXX")
+		cp -p "$WEB/Caddyfile" "$OLD"
+		# The quoted path of every import line, active or disabled: the
+		# first quoted string after import, whatever follows it (a comment,
+		# a CR).
 		SITES=$(awk -v m="$DISABLED" '{
 			s = $0; sub(/^[ \t]+/, "", s)
 			if (index(s, m) == 1) s = substr(s, length(m) + 1)
 			if (s !~ /^import[ \t]/) next
-			sub(/^import[ \t]+/, "", s); sub(/[ \t]+#.*$/, "", s); sub(/[ \t]+$/, "", s)
+			sub(/^import[ \t]+/, "", s)
+			if (substr(s, 1, 1) == "\"") {
+				e = index(substr(s, 2), "\"")
+				if (e > 0) s = substr(s, 1, e + 1)
+			} else {
+				sub(/[ \t#].*$/, "", s)
+			}
 			print s
 		}' "$WEB/Caddyfile")
 	fi
+	restore_and_stop() {
+		[ -z "$OLD" ] || mv "$OLD" "$WEB/Caddyfile"
+		exit 1
+	}
 	KEEP=
 	while IFS= read -r arg; do
 		[ -n "$arg" ] || continue
@@ -430,14 +445,11 @@ EOF
 	write_caddyfile "$KEEP" ""
 	ACTIVE=$KEEP
 	if ! validate_caddyfile; then
-		[ -n "$KEEP" ] || exit 1
-		# The dashboard alone must pass; then add the sites one by one.
+		[ -n "$KEEP" ] || restore_and_stop
+		# The dashboard alone must pass (else the old file goes back and the
+		# install stops); then the sites are added one by one.
 		write_caddyfile "" ""
-		if ! validate_caddyfile; then
-			# Not the sites' fault: keep their lines and stop, as without them.
-			write_caddyfile "$KEEP" ""
-			exit 1
-		fi
+		validate_caddyfile || restore_and_stop
 		ON=
 		OFF=
 		while IFS= read -r site; do
@@ -453,9 +465,10 @@ EOF
 $KEEP
 EOF
 		write_caddyfile "$ON" "$OFF"
-		validate_caddyfile
+		validate_caddyfile || restore_and_stop
 		ACTIVE=$ON
 	fi
+	[ -z "$OLD" ] || rm -f -- "$OLD"
 	printf '%s' "$ACTIVE" | while IFS= read -r site; do echo "site file: $WEB/$site"; done
 	# site_addresses FILE: "host port" of each HTTPS site address in FILE,
 	# from every top-level block opener (snippets, globals, plain http://,

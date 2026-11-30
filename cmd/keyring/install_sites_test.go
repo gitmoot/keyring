@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -98,7 +99,13 @@ func writeFile(t *testing.T, path, body string) {
 	}
 }
 
-func equalLines(a, b []string) bool { return strings.Join(a, "\n") == strings.Join(b, "\n") }
+// equalLines compares as sets: a re-enabled site comes back after the others.
+func equalLines(a, b []string) bool {
+	a, b = slices.Clone(a), slices.Clone(b)
+	slices.Sort(a)
+	slices.Sort(b)
+	return slices.Equal(a, b)
+}
 
 // An upgrade rewrites the Caddyfile but keeps the import line of each other
 // site whose file is a regular file directly in keyring-web, however the line
@@ -116,6 +123,12 @@ func TestInstallKeepsOtherCaddySites(t *testing.T) {
 	other := filepath.Join(web, "other.caddy")
 	writeFile(t, llm, "https://llm.themartian.app {\n}\n")
 	writeFile(t, other, "https://other.example.com {\n}\n")
+	tight := filepath.Join(web, "tight.caddy")
+	crlf := filepath.Join(web, "crlf.caddy")
+	hash := filepath.Join(web, "a #b.caddy")
+	for _, f := range []string{tight, crlf, hash} {
+		writeFile(t, f, "https://"+strings.TrimSuffix(filepath.Base(f), ".caddy")+".example.com {\n}\n")
+	}
 	// A root-owned file literally named extra?.caddy passes the file check,
 	// but Caddy globs the name and would also load the unchecked link.
 	writeFile(t, filepath.Join(web, "extra?.caddy"), "https://extra.example.com {\n}\n")
@@ -134,8 +147,12 @@ func TestInstallKeepsOtherCaddySites(t *testing.T) {
 		imp(web+"/../outside.caddy")+"\n"+
 		imp(web+"/missing.caddy")+"\n"+
 		imp(web+"/extra?.caddy")+"\n"+
-		imp(web+"/{$HOME}.caddy")+"\n")
-	want := []string{imp(llm), imp(other)}
+		imp(web+"/{$HOME}.caddy")+"\n"+
+		imp(tight)+"#comment right after the quote\n"+
+		imp(crlf)+"\r\n"+
+		imp(hash)+"\n")
+	want := []string{imp(llm), imp(other), imp(tight), imp(crlf), imp(hash)}
+	wantOn := []string{imp(llm), imp(tight), imp(crlf), imp(hash)}
 	for round := 1; round <= 2; round++ {
 		out, err := runCaddyfileBlock(t, web, "ok")
 		if err != nil {
@@ -152,9 +169,21 @@ func TestInstallKeepsOtherCaddySites(t *testing.T) {
 	if err != nil || !strings.Contains(out, "Caddy refused "+other) {
 		t.Fatalf("refused site: err %v\n%s", err, out)
 	}
-	if active, disabled := caddyImports(t, web); !equalLines(active, []string{imp(llm)}) || len(disabled) != 1 || !strings.HasSuffix(disabled[0], imp(other)) {
+	if active, disabled := caddyImports(t, web); !equalLines(active, wantOn) || len(disabled) != 1 || !strings.HasSuffix(disabled[0], imp(other)) {
 		t.Fatalf("after a refusal: imports %q, disabled %q", active, disabled)
 	}
+
+	// A refused dashboard stops the install and puts the old file back as it
+	// was: the refused site stays disabled.
+	before, _ := os.ReadFile(filepath.Join(web, "Caddyfile"))
+	out, err = runCaddyfileBlock(t, web, "fail")
+	if err == nil || strings.Contains(out, "Caddy refused") {
+		t.Fatalf("refused dashboard with sites: err %v\n%s", err, out)
+	}
+	if after, _ := os.ReadFile(filepath.Join(web, "Caddyfile")); string(after) != string(before) {
+		t.Fatalf("a refused dashboard changed the Caddyfile:\n%s\nwas:\n%s", after, before)
+	}
+
 	// Fixed, it comes back on the next run.
 	writeFile(t, other, "https://other.example.com {\n}\n")
 	if out, err := runCaddyfileBlock(t, web, "refuse-marked"); err != nil {
@@ -164,20 +193,17 @@ func TestInstallKeepsOtherCaddySites(t *testing.T) {
 		t.Fatalf("after the fix: imports %q, disabled %q; want %q", active, disabled, want)
 	}
 
-	// A refused dashboard stops the install and keeps the sites' lines.
-	out, err = runCaddyfileBlock(t, web, "fail")
-	if err == nil || strings.Contains(out, "Caddy refused") {
-		t.Fatalf("refused dashboard with sites: err %v\n%s", err, out)
-	}
-	if active, _ := caddyImports(t, web); !equalLines(active, want) {
-		t.Fatalf("a refused dashboard lost the sites: imports %q", active)
-	}
-
 	// With no site actually kept, a refused config stops without blaming one.
 	writeFile(t, filepath.Join(web, "Caddyfile"), imp(web+"/missing.caddy")+"\n")
 	out, err = runCaddyfileBlock(t, web, "fail")
 	if err == nil || strings.Contains(out, "Caddy refused") {
 		t.Fatalf("refused dashboard without sites: err %v\n%s", err, out)
+	}
+	if after, _ := os.ReadFile(filepath.Join(web, "Caddyfile")); string(after) != imp(web+"/missing.caddy")+"\n" {
+		t.Fatalf("a refused config changed the Caddyfile:\n%s", after)
+	}
+	if left, _ := filepath.Glob(filepath.Join(web, "Caddyfile.before-install.*")); len(left) != 0 {
+		t.Fatalf("backups left behind: %q", left)
 	}
 }
 
