@@ -28,14 +28,17 @@ func caddyfileBlock(t *testing.T) string {
 }
 
 // fakeAdapt answers "keyring-caddy adapt" for the installer's probe: the
-// probe site's host is in the output if the probe's second line still
-// imports that site and its first line has no RUNSON marker (which stands
-// for an import Caddy would carry onto the next line).
+// probe site's host is in the output as a host matcher if the probe's
+// second line still imports that site and its first line has no RUNSON
+// marker (which stands for an import Caddy would carry onto the next line;
+// the host then only shows up inside a response body, as when Caddy swallows
+// the probe line into an argument). TestInstallImportLinesRealCaddy asks the
+// real Caddy instead.
 const fakeAdapt = `if [ "$1" = adapt ]; then
 	for a; do case $a in */Caddyfile.probe.*) f=$a;; esac; done
-	sed -n 1p "$f" | grep -q RUNSON && exit 0
 	p=$(sed -n '2s/^import "\(.*\)"$/\1/p' "$f")
-	[ -n "$p" ] && printf '"host":["%s"]' "$(grep -o 'keyring-install-probe\.invalid' "$p")"
+	h=$(sed -n 's/^https:\/\/\(.*\) {$/\1/p' "$p")
+	if sed -n 1p "$f" | grep -q RUNSON; then printf '"body":"%s"' "$h"; else printf '"host":["%s"]' "$h"; fi
 	exit 0
 fi
 `
@@ -300,6 +303,23 @@ func TestInstallKeepsOtherCaddySites(t *testing.T) {
 	if left, _ := filepath.Glob(filepath.Join(web, "Caddyfile.candidate.*")); len(left) != 1 || left[0] != foreign {
 		t.Fatalf("candidates after the run: %q, want only %q", left, foreign)
 	}
+
+	// A temporary file that cannot be made stops the install and leaves
+	// none of this run's other temporary files behind.
+	for _, failing := range []string{"Caddyfile.probe", "probe-site", "probe-empty"} {
+		out, err = runCaddyfileBlockAfter(t, web, "ok", `mktemp() { case $1 in */`+failing+`.*) return 1 ;; esac; command mktemp "$@"; }`)
+		if err == nil {
+			t.Fatalf("mktemp %s failing did not stop the install:\n%s", failing, out)
+		}
+		for _, pattern := range []string{"Caddyfile.candidate.*", "Caddyfile.probe.*", "probe-site.*", "probe-empty.*"} {
+			left, _ := filepath.Glob(filepath.Join(web, pattern))
+			for _, f := range left {
+				if f != foreign {
+					t.Fatalf("mktemp %s failing left %s", failing, f)
+				}
+			}
+		}
+	}
 }
 
 // With the real keyring-caddy ($KEYRING_TEST_CADDY), an import line Caddy
@@ -319,6 +339,24 @@ func TestInstallImportLinesRealCaddy(t *testing.T) {
 	good := filepath.Join(web, "good.caddy")
 	writeFile(t, good, "https://good.example.com {\n\trespond ok\n}\n")
 	imp := func(p string) string { return `import "` + p + `"` }
+	// Where an import line ends doesn't depend on its site: one using a
+	// snippet from another kept file, and one Caddy refuses (disabled, not
+	// a stop), keep their quoted rest too.
+	snippets := filepath.Join(web, "snippets.caddy")
+	writeFile(t, snippets, "(common) {\n\trespond snippet\n}\n")
+	snipSite := filepath.Join(web, "snip.caddy")
+	writeFile(t, snipSite, "https://snip.example.com {\n\timport common\n}\n")
+	broken := filepath.Join(web, "broken.caddy")
+	writeFile(t, broken, "https://broken.example.com {\n\tnotadirective\n}\n")
+	writeFile(t, filepath.Join(web, "Caddyfile"), imp(snippets)+"\n"+imp(snipSite)+` # uses "common"`+"\n"+
+		imp(broken)+` "arg"`+"\n"+imp(good)+"\n")
+	if out, err := runCaddyfileBlock(t, web, "real"); err != nil || !strings.Contains(out, "Caddy refused "+broken) {
+		t.Fatalf("snippet and broken site: %v\n%s", err, out)
+	}
+	if active, disabled := caddyImports(t, web); !equalLines(active, []string{imp(snippets), imp(snipSite) + ` # uses "common"`, imp(good)}) ||
+		len(disabled) != 1 || !strings.HasSuffix(disabled[0], imp(broken)+` "arg"`) {
+		t.Fatalf("snippet and broken site: imports %q, disabled %q", active, disabled)
+	}
 	for _, rest := range []string{
 		` "hello world" x`,
 		` x # owner calls this "local LLM"`,

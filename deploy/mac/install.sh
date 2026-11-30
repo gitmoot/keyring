@@ -364,12 +364,16 @@ if [ -n "$WANT_WEB" ]; then
 	NL='
 '
 	TAB='	'
+	# This run's files go however the run ends; another run's are left.
+	CAND= PROBE= PROBE_SITE= PROBE_EMPTY=
+	trap 'for f in "$CAND" "$PROBE" "$PROBE_SITE" "$PROBE_EMPTY"; do [ -z "$f" ] || rm -f -- "$f"; done' EXIT
+	trap 'exit 1' HUP INT TERM
 	CAND=$(mktemp "$WEB/Caddyfile.candidate.XXXXXX")
 	PROBE=$(mktemp "$WEB/Caddyfile.probe.XXXXXX")
 	PROBE_SITE=$(mktemp "$WEB/probe-site.XXXXXX")
-	# This run's files go however the run ends; another run's are left.
-	trap 'rm -f -- "$CAND" "$PROBE" "$PROBE_SITE"' EXIT
-	trap 'exit 1' HUP INT TERM
+	PROBE_EMPTY=$(mktemp "$WEB/probe-empty.XXXXXX")
+	# A host only this run knows, so nothing else in Caddy's config matches.
+	PROBE_HOST=probe-$(printf '%s' "${PROBE_SITE##*.}" | tr 'A-Z' 'a-z').invalid
 	SITES=
 	if [ -f "$WEB/Caddyfile" ]; then
 		# Each import line, active or disabled, as the quoted path, a tab
@@ -402,18 +406,21 @@ if [ -n "$WANT_WEB" ]; then
 			print s "\t" rest
 		}' "$WEB/Caddyfile") || exit 1
 	fi
-	# ends_on_line NAME REST: whether Caddy reads the import of NAME with
-	# REST as ending on its line, so that keeping that one line keeps all of
+	# ends_on_line REST: whether Caddy reads an import line ending in REST
+	# as ending on that line, so that keeping that one line keeps all of
 	# it. Only a quote, backtick, backslash or << in REST can carry an
-	# import onto the next line; for those, Caddy itself is asked: the line
-	# followed by an import of a probe site must still give that site.
+	# import onto the next line; for those, Caddy itself is asked. The
+	# probe imports an empty file with REST (the site's own content and the
+	# other imports don't change where the line ends), then a probe site;
+	# that site's host must come out as a host matcher.
 	ends_on_line() {
-		case $2 in *[\"\\\`]* | *"<<"*) ;; *) return 0 ;; esac
-		printf 'https://keyring-install-probe.invalid {\n\trespond probe\n}\n' >"$PROBE_SITE" &&
-			printf 'import "%s/%s"%s\nimport "%s"\n' "$WEB" "$1" "$2" "$PROBE_SITE" >"$PROBE" &&
-			chown "root:$WEB_NAME" "$PROBE" "$PROBE_SITE" && chmod 640 "$PROBE" "$PROBE_SITE" || return 1
+		case $1 in *[\"\\\`]* | *"<<"*) ;; *) return 0 ;; esac
+		printf 'https://%s {\n\trespond probe\n}\n' "$PROBE_HOST" >"$PROBE_SITE" &&
+			printf 'import "%s"%s\nimport "%s"\n' "$PROBE_EMPTY" "$1" "$PROBE_SITE" >"$PROBE" &&
+			chown "root:$WEB_NAME" "$PROBE" "$PROBE_SITE" "$PROBE_EMPTY" &&
+			chmod 640 "$PROBE" "$PROBE_SITE" "$PROBE_EMPTY" || return 1
 		sudo -u "$WEB_NAME" env HOME="$WEB/data" "$WEB_BIN" adapt --config "$PROBE" --adapter caddyfile 2>/dev/null |
-			grep -q '"keyring-install-probe\.invalid"'
+			grep -qF "\"host\":[\"$PROBE_HOST\"]"
 	}
 	# KEEP: one "NAME<tab>REST" entry per line (REST as written, maybe empty).
 	KEEP=
@@ -431,8 +438,8 @@ if [ -n "$WANT_WEB" ]; then
 		case "$NL$KEEP" in *"$NL$site$TAB$args$NL"*) continue ;; esac
 		# A regular file (not a link) owned by root, directly in $WEB.
 		if [ -n "$(find "$WEB/$site" -prune -type f -user 0 2>/dev/null)" ]; then
-			if ! ends_on_line "$site" "$args"; then
-				echo "ERROR: Caddy did not confirm that this import ends on its line, so install.sh changed nothing; put it on one line (or fix its site) in $WEB/Caddyfile and run the install again: import $arg$args" >&2
+			if ! ends_on_line "$args"; then
+				echo "ERROR: Caddy did not confirm that this import ends on its line, so install.sh changed nothing; put it on one line in $WEB/Caddyfile and run the install again: import $arg$args" >&2
 				exit 1
 			fi
 			KEEP=$KEEP$site$TAB$args$NL

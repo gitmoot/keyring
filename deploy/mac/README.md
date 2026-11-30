@@ -130,8 +130,8 @@ tried again on the next upgrade; the others stay on. The new Caddyfile is
 validated before it replaces the old one, so an install that stops leaves the
 old one in place. The installer lists the site files it kept. An import line
 with a quote, backtick, backslash or `<<` after its path is kept only once
-Caddy confirms it ends on that line (`keyring-caddy adapt` on the line plus a
-probe site); one Caddy carries onto the next line, as with a heredoc, stops
+Caddy confirms it ends on that line (`keyring-caddy adapt` on the same
+arguments followed by a probe site); one Caddy carries onto the next line, as with a heredoc, stops
 the install, with the Caddyfile unchanged, until it is put on one line.
 
 - **Keys:** add, test, replace, mark as leaked or delete keys. A value is typed once and never shown again, not even in part.
