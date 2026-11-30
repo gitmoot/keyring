@@ -27,15 +27,29 @@ func caddyfileBlock(t *testing.T) string {
 	return s[start:end]
 }
 
+// fakeAdapt answers "keyring-caddy adapt" for the installer's probe: the
+// probe site's host is in the output if the probe's second line still
+// imports that site and its first line has no RUNSON marker (which stands
+// for an import Caddy would carry onto the next line).
+const fakeAdapt = `if [ "$1" = adapt ]; then
+	for a; do case $a in */Caddyfile.probe.*) f=$a;; esac; done
+	sed -n 1p "$f" | grep -q RUNSON && exit 0
+	p=$(sed -n '2s/^import "\(.*\)"$/\1/p' "$f")
+	[ -n "$p" ] && printf '"host":["%s"]' "$(grep -o 'keyring-install-probe\.invalid' "$p")"
+	exit 0
+fi
+`
+
 // The fake keyring-caddy: "ok" accepts, "fail" refuses everything,
 // "refuse-marked" refuses a config importing a file that contains REFUSE,
-// and "term" kills the installer while it validates.
+// and "term" kills the installer while it validates; "ok" and
+// "refuse-marked" answer the probe with fakeAdapt. "real" is the binary
+// named by $KEYRING_TEST_CADDY.
 var validators = map[string]string{
-	"ok":   "#!/bin/sh\nexit 0\n",
+	"ok":   "#!/bin/sh\n" + fakeAdapt + "exit 0\n",
 	"fail": "#!/bin/sh\nexit 1\n",
 	"term": "#!/bin/sh\nkill -TERM $PPID\nsleep 1\nexit 0\n",
-	"refuse-marked": `#!/bin/sh
-for a; do case $a in */Caddyfile*) f=$a;; esac; done
+	"refuse-marked": "#!/bin/sh\n" + fakeAdapt + `for a; do case $a in */Caddyfile*) f=$a;; esac; done
 sed -n 's/^import "\(.*\)"$/\1/p' "$f" | while IFS= read -r p; do
 	if grep -q REFUSE "$p"; then exit 1; fi
 done || exit 1
@@ -55,7 +69,11 @@ func runCaddyfileBlockAfter(t *testing.T, web, validator, before string, after .
 	t.Helper()
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "keyring-caddy")
-	if err := os.WriteFile(bin, []byte(validators[validator]), 0o700); err != nil {
+	if validator == "real" {
+		if err := os.Symlink(os.Getenv("KEYRING_TEST_CADDY"), bin); err != nil {
+			t.Fatal(err)
+		}
+	} else if err := os.WriteFile(bin, []byte(validators[validator]), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	script := `set -eu
@@ -172,6 +190,11 @@ func TestInstallKeepsOtherCaddySites(t *testing.T) {
 		{imp(hash) + "\t# a tab before the comment\t", imp(hash) + "\t# a tab before the comment\t"},
 		// Unquoted, the path ends at the space in "keyring web", as for Caddy.
 		{"import " + bare + "\tbare-path", ""},
+		// Quotes, backticks, backslashes or << that Caddy confirms end on the
+		// line are kept byte for byte too.
+		{imp(quoted) + ` "hello world" # owner calls this "local LLM"`, imp(quoted) + ` "hello world" # owner calls this "local LLM"`},
+		{imp(bare) + "  # marker is <<EXAMPLE", imp(bare) + "  # marker is <<EXAMPLE"},
+		{imp(tick) + " lit` <<a`\\\" # note", imp(tick) + " lit` <<a`\\\" # note"},
 		{imp(args) + "   arg.example.com  # the host", imp(args) + "   arg.example.com  # the host"},
 		{"import `" + tick + "` hello #world", imp(tick) + " hello #world"},
 	}
@@ -239,34 +262,26 @@ func TestInstallKeepsOtherCaddySites(t *testing.T) {
 		t.Fatalf("a failed write replaced the live Caddyfile:\n%s", after)
 	}
 
-	// Any quote, backtick, backslash or << after the path (or in a bare or
-	// quoted path's escape) stops the install with the Caddyfile untouched:
-	// such an import may run onto the next line, and half of it would be
-	// kept. A good import after it is not rewritten either.
-	for _, line := range []string{
-		imp(quoted) + ` "hello #world"`,
-		imp(quoted) + " `hello #world`",
-		imp(bare) + " lit`",
-		imp(args) + ` # the "host"`,
-		imp(tick) + " << hello",
-		imp(tick) + " <<EOF\nhello\nEOF",
-		imp(tick) + " <<EOF\t#fake <<MARKER\nhello\nMARKER",
-		imp(tick) + " \\ <<EOF\t\"hello world\nnext\"",
-		imp(tick) + " \\",
-		imp(tick) + " `hello\n #world`",
-		imp(tick) + " \"hello\n #world\"",
-		"import `" + tick + "\n`",
-		imp(web + `/a\`),
-		"import <<EOF\n" + tick + "\nEOF",
+	// A path that is not plain, or an import Caddy does not confirm ends on
+	// its line (RUNSON for the fake; adapt failing), stops the install with
+	// the Caddyfile untouched: half of the import would be kept otherwise.
+	// A good import after it is not rewritten either.
+	for _, c := range []struct{ line, validator, msg string }{
+		{"import `" + tick + "\n`", "ok", "cannot keep this import"},
+		{imp(web + `/a\`), "ok", "cannot keep this import"},
+		{"import <<EOF\n" + tick + "\nEOF", "ok", "cannot keep this import"},
+		{imp(tick) + " \"RUNSON\n world\"", "ok", "did not confirm"},
+		{imp(tick) + " <<RUNSON\nhello\nRUNSON", "ok", "did not confirm"},
+		{imp(tick) + " \"hello\"", "fail", "did not confirm"},
 	} {
-		caddyfile := line + "\n" + imp(llm) + "\n"
+		caddyfile := c.line + "\n" + imp(llm) + "\n"
 		writeFile(t, filepath.Join(web, "Caddyfile"), caddyfile)
-		out, err = runCaddyfileBlock(t, web, "ok")
-		if err == nil || !strings.Contains(out, "simplify this line") || strings.Contains(out, "Caddy refused") {
-			t.Fatalf("import %q: err %v\n%s", line, err, out)
+		out, err = runCaddyfileBlock(t, web, c.validator)
+		if err == nil || !strings.Contains(out, c.msg) || strings.Contains(out, "Caddy refused") {
+			t.Fatalf("import %q: err %v\n%s", c.line, err, out)
 		}
 		if after, _ := os.ReadFile(filepath.Join(web, "Caddyfile")); string(after) != caddyfile {
-			t.Fatalf("import %q changed the Caddyfile:\n%s", line, after)
+			t.Fatalf("import %q changed the Caddyfile:\n%s", c.line, after)
 		}
 	}
 
@@ -284,5 +299,59 @@ func TestInstallKeepsOtherCaddySites(t *testing.T) {
 	}
 	if left, _ := filepath.Glob(filepath.Join(web, "Caddyfile.candidate.*")); len(left) != 1 || left[0] != foreign {
 		t.Fatalf("candidates after the run: %q, want only %q", left, foreign)
+	}
+}
+
+// With the real keyring-caddy ($KEYRING_TEST_CADDY), an import line Caddy
+// reads as ending on its line is kept byte for byte, and one whose quote or
+// heredoc Caddy carries onto the next line stops the install unchanged.
+func TestInstallImportLinesRealCaddy(t *testing.T) {
+	if os.Getenv("KEYRING_TEST_CADDY") == "" {
+		t.Skip("KEYRING_TEST_CADDY not set")
+	}
+	web := filepath.Join(t.TempDir(), "keyring web")
+	if err := os.MkdirAll(web, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(web, "cloudflare.token"), strings.Repeat("abcdefghij", 4))
+	site := filepath.Join(web, "site.caddy")
+	writeFile(t, site, "https://site.example.com {\n\trespond \"{args[0]}|{args[1]}\"\n}\n")
+	good := filepath.Join(web, "good.caddy")
+	writeFile(t, good, "https://good.example.com {\n\trespond ok\n}\n")
+	imp := func(p string) string { return `import "` + p + `"` }
+	for _, rest := range []string{
+		` "hello world" x`,
+		` x # owner calls this "local LLM"`,
+		"  x # marker is <<EXAMPLE",
+		" <<EOF x",
+		" <<EOF\t#tag # note",
+		" lit` <<a`\\\" # note",
+		" \\ <<EOF\t# comment <<MARKER",
+	} {
+		line := imp(site) + rest
+		writeFile(t, filepath.Join(web, "Caddyfile"), line+"\n"+imp(good)+"\n")
+		if out, err := runCaddyfileBlock(t, web, "real"); err != nil {
+			t.Fatalf("kept %q: %v\n%s", line, err, out)
+		}
+		if active, _ := caddyImports(t, web); !equalLines(active, []string{line, imp(good)}) {
+			t.Fatalf("kept %q: imports %q", line, active)
+		}
+	}
+	for _, rest := range []string{
+		" <<EOF\nhello\nEOF",
+		" \"hello\nworld\"",
+		" `hello\nworld`",
+		" <<EOF\t#fake <<MARKER\nhello\nMARKER",
+		" \\ <<EOF\t\"hello world\nnext\"",
+	} {
+		caddyfile := imp(site) + rest + "\n" + imp(good) + "\n"
+		writeFile(t, filepath.Join(web, "Caddyfile"), caddyfile)
+		out, err := runCaddyfileBlock(t, web, "real")
+		if err == nil || !strings.Contains(out, "did not confirm") {
+			t.Fatalf("multi-line %q: err %v\n%s", rest, err, out)
+		}
+		if after, _ := os.ReadFile(filepath.Join(web, "Caddyfile")); string(after) != caddyfile {
+			t.Fatalf("multi-line %q changed the Caddyfile:\n%s", rest, after)
+		}
 	}
 }
