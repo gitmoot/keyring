@@ -390,8 +390,11 @@ if [ -n "$WANT_WEB" ]; then
 				if (c == " " || c == "\t") { start = 1; out = out c; continue }
 				if (start && c == "#") break
 				if (start && (c == "\"" || c == "`")) q = c
-				# A heredoc: a <<MARKER word that ends the line.
+				# A heredoc: a <<MARKER word that ends the line. Otherwise a
+				# word starting with << is a plain argument; lw marks where
+				# the last word starts if it is one.
 				if (start && substr(r, i) ~ /^<<[^ \t]*$/) open = 1
+				if (start) lw = substr(r, i, 2) == "<<" ? length(out) + 1 : 0
 				out = out c
 				start = 0
 			}
@@ -413,7 +416,17 @@ if [ -n "$WANT_WEB" ]; then
 			} else {
 				sub(/[ \t#].*$/, "", s)
 			}
-			rest = nocomment(rest); gsub(/^[ \t]+|[ \t]+$/, "", rest)
+			lw = 0
+			rest = nocomment(rest); sub(/[ \t]+$/, "", rest)
+			# The space that ended a last <<word goes with the trim, which
+			# would make it a heredoc: write it quoted instead, the same word.
+			if (lw) {
+				w = substr(rest, lw); rest = substr(rest, 1, lw - 1)
+				if (w !~ /`/) rest = rest "`" w "`"
+				else if (w !~ /["\\]/) rest = rest "\"" w "\""
+				else open = 1
+			}
+			sub(/^[ \t]+/, "", rest)
 			if (open) {
 				print "ERROR: this import runs past its line; put it on one line in " FILENAME " and run the install again: " $0 > "/dev/stderr"
 				exit 1

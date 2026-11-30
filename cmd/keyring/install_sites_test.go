@@ -171,9 +171,13 @@ func TestInstallKeepsOtherCaddySites(t *testing.T) {
 		imp(quoted)+` "hello #world" # a comment`+"\n"+
 		"import `"+tick+"` `hello #world` # a comment\n"+
 		imp(bare)+" lit` # a quote inside a word is literal\n"+
-		imp(llm)+" << hello\n")
-	want := []string{imp(llm), imp(other), imp(tight), imp(crlf), imp(hash), imp(args) + " arg.example.com", imp(quoted) + ` "hello #world"`, imp(tick) + " `hello #world`", imp(bare) + " lit`", imp(llm) + " << hello"}
-	wantOn := []string{imp(llm), imp(tight), imp(crlf), imp(hash), imp(args) + " arg.example.com", imp(quoted) + ` "hello #world"`, imp(tick) + " `hello #world`", imp(bare) + " lit`", imp(llm) + " << hello"}
+		imp(llm)+" << hello\n"+
+		imp(quoted)+" <<EOF # a comment ended the word\n"+
+		imp(tick)+" << \n")
+	// A last <<word that a space ended is written quoted: unquoted at the
+	// end of the line it would start a heredoc.
+	want := []string{imp(llm), imp(other), imp(tight), imp(crlf), imp(hash), imp(args) + " arg.example.com", imp(quoted) + ` "hello #world"`, imp(tick) + " `hello #world`", imp(bare) + " lit`", imp(llm) + " << hello", imp(quoted) + " `<<EOF`", imp(tick) + " `<<`"}
+	wantOn := []string{imp(llm), imp(tight), imp(crlf), imp(hash), imp(args) + " arg.example.com", imp(quoted) + ` "hello #world"`, imp(tick) + " `hello #world`", imp(bare) + " lit`", imp(llm) + " << hello", imp(quoted) + " `<<EOF`", imp(tick) + " `<<`"}
 	for round := 1; round <= 2; round++ {
 		out, err := runCaddyfileBlock(t, web, "ok")
 		if err != nil {
