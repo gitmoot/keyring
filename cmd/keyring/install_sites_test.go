@@ -173,14 +173,7 @@ func TestInstallKeepsOtherCaddySites(t *testing.T) {
 		// Unquoted, the path ends at the space in "keyring web", as for Caddy.
 		{"import " + bare + "\tbare-path", ""},
 		{imp(args) + "   arg.example.com  # the host", imp(args) + "   arg.example.com  # the host"},
-		{imp(quoted) + ` "hello #world" # a comment`, imp(quoted) + ` "hello #world" # a comment`},
-		{"import `" + tick + "` `hello #world` # a comment", imp(tick) + " `hello #world` # a comment"},
-		{imp(bare) + " lit` # a quote inside a word is literal", imp(bare) + " lit` # a quote inside a word is literal"},
-		{imp(llm) + " << hello", imp(llm) + " << hello"},
-		{imp(quoted) + " <<EOF # a space ended the word", imp(quoted) + " <<EOF # a space ended the word"},
-		{imp(tick) + " << ", imp(tick) + " << "},
-		{imp(tick) + " <<EOF\t#tag # note", imp(tick) + " <<EOF\t#tag # note"},
-		{imp(args) + " <<a`\" # note", imp(args) + " <<a`\" # note"},
+		{"import `" + tick + "` hello #world", imp(tick) + " hello #world"},
 	}
 	caddyfile := "{\n}\nhttps://keyring.example.com {\n}\n\n"
 	var want, wantOn []string
@@ -246,24 +239,34 @@ func TestInstallKeepsOtherCaddySites(t *testing.T) {
 		t.Fatalf("a failed write replaced the live Caddyfile:\n%s", after)
 	}
 
-	// An import whose quote or heredoc runs onto the next line stops the
-	// install with the Caddyfile untouched, rather than keeping half of it.
-	for _, multi := range []string{
-		imp(tick) + " `hello\n #world`\n" + imp(llm) + "\n",
-		imp(tick) + " \"hello\n #world\"\n",
-		imp(tick) + " <<EOF\nhello\nEOF\n",
-		// A tab is part of a << word, so #fake is no comment and <<MARKER
-		// opens a heredoc.
-		imp(tick) + " <<EOF\t#fake <<MARKER\nhello\nMARKER\n",
-		"import `" + tick + "\n`\n",
+	// Any quote, backtick, backslash or << after the path (or in a bare or
+	// quoted path's escape) stops the install with the Caddyfile untouched:
+	// such an import may run onto the next line, and half of it would be
+	// kept. A good import after it is not rewritten either.
+	for _, line := range []string{
+		imp(quoted) + ` "hello #world"`,
+		imp(quoted) + " `hello #world`",
+		imp(bare) + " lit`",
+		imp(args) + ` # the "host"`,
+		imp(tick) + " << hello",
+		imp(tick) + " <<EOF\nhello\nEOF",
+		imp(tick) + " <<EOF\t#fake <<MARKER\nhello\nMARKER",
+		imp(tick) + " \\ <<EOF\t\"hello world\nnext\"",
+		imp(tick) + " \\",
+		imp(tick) + " `hello\n #world`",
+		imp(tick) + " \"hello\n #world\"",
+		"import `" + tick + "\n`",
+		imp(web + `/a\`),
+		"import <<EOF\n" + tick + "\nEOF",
 	} {
-		writeFile(t, filepath.Join(web, "Caddyfile"), multi)
+		caddyfile := line + "\n" + imp(llm) + "\n"
+		writeFile(t, filepath.Join(web, "Caddyfile"), caddyfile)
 		out, err = runCaddyfileBlock(t, web, "ok")
-		if err == nil || !strings.Contains(out, "runs past its line") || strings.Contains(out, "Caddy refused") {
-			t.Fatalf("multi-line import %q: err %v\n%s", multi, err, out)
+		if err == nil || !strings.Contains(out, "simplify this line") || strings.Contains(out, "Caddy refused") {
+			t.Fatalf("import %q: err %v\n%s", line, err, out)
 		}
-		if after, _ := os.ReadFile(filepath.Join(web, "Caddyfile")); string(after) != multi {
-			t.Fatalf("multi-line import %q changed the Caddyfile:\n%s", multi, after)
+		if after, _ := os.ReadFile(filepath.Join(web, "Caddyfile")); string(after) != caddyfile {
+			t.Fatalf("import %q changed the Caddyfile:\n%s", line, after)
 		}
 	}
 

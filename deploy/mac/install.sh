@@ -372,55 +372,31 @@ if [ -n "$WANT_WEB" ]; then
 	if [ -f "$WEB/Caddyfile" ]; then
 		# Each import line, active or disabled, as the quoted path, a tab
 		# and the rest of the line exactly as written (arguments, comment,
-		# spaces; only a CR removed), so Caddy reads the same tokens again.
-		# A `…` or bare path is written back as "…". An import whose quote
-		# or heredoc runs past its line can't be kept line by line, so the
-		# install stops then and leaves the Caddyfile alone.
-		SITES=$(awk -v m="$DISABLED" '
-		# runs_on: whether a quote or a heredoc in r continues on the next
-		# line. A quote, # comment or heredoc starts a word only. As in
-		# Caddy, a word starting with << ends only at a space (a tab is part
-		# of it); one reaching the end of the line is a heredoc (when unsure
-		# the install stops, never rewrites).
-		function runs_on(r,   i, c, q, start, e) {
-			start = 1
-			for (i = 1; i <= length(r); i++) {
-				c = substr(r, i, 1)
-				if (q != "") {
-					if (q == "\"" && c == "\\") i++
-					else if (c == q) q = ""
-					continue
-				}
-				if (c == " " || c == "\t") { start = 1; continue }
-				if (start && c == "#") return 0
-				if (start && (c == "\"" || c == "`")) q = c
-				if (start && substr(r, i, 2) == "<<") {
-					e = index(substr(r, i), " ")
-					if (e == 0) return 1
-					i += e - 1
-					continue
-				}
-				start = 0
-			}
-			return q != ""
-		}
-		{
+		# spaces; only a CR removed). A `…` or bare path is written back as
+		# "…". The rest is kept only if it holds no quote, backtick,
+		# backslash or <<: with none of those Caddy cannot carry the import
+		# onto the next line, so the kept line means the same to it. Any
+		# other import stops the install and leaves the Caddyfile alone.
+		SITES=$(awk -v m="$DISABLED" '{
 			s = $0; sub(/\r$/, "", s); sub(/^[ \t]+/, "", s)
 			if (index(s, m) == 1) s = substr(s, length(m) + 1)
 			if (s !~ /^import[ \t]/) next
 			sub(/^import[ \t]+/, "", s)
 			q = substr(s, 1, 1)
+			bad = 0
 			if (q == "\"" || q == "`") {
 				e = index(substr(s, 2), q)
-				if (e == 0) open = 1
+				# A backslash in "…" could escape the closing quote.
+				if (e == 0 || substr(s, 2, e - 1) ~ /\\/) bad = 1
 				else { rest = substr(s, e + 2); s = "\"" substr(s, 2, e - 1) "\"" }
 			} else {
 				e = match(s, /[ \t]/)
 				if (e > 0) { rest = substr(s, e); s = substr(s, 1, e - 1) } else rest = ""
+				if (s ~ /["`\\]|<</) bad = 1
 				s = "\"" s "\""
 			}
-			if (open || runs_on(rest)) {
-				print "ERROR: this import runs past its line; put it on one line in " FILENAME " and run the install again: " $0 > "/dev/stderr"
+			if (bad || rest ~ /["`\\]|<</) {
+				print "ERROR: install.sh keeps an import line only with a plain path and no quotes, backticks, backslashes or << after it; simplify this line in " FILENAME " and run the install again: " $0 > "/dev/stderr"
 				exit 1
 			}
 			print s "\t" rest
