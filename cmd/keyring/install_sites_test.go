@@ -29,13 +29,11 @@ func caddyfileBlock(t *testing.T) string {
 
 // The fake keyring-caddy: "ok" accepts, "fail" refuses everything,
 // "refuse-marked" refuses a config importing a file that contains REFUSE,
-// "term" kills the installer while it validates, and "adapt" accepts and
-// answers adapt with the file $ADAPT_JSON.
+// and "term" kills the installer while it validates.
 var validators = map[string]string{
-	"ok":    "#!/bin/sh\nexit 0\n",
-	"fail":  "#!/bin/sh\nexit 1\n",
-	"term":  "#!/bin/sh\nkill -TERM $PPID\nsleep 1\nexit 0\n",
-	"adapt": "#!/bin/sh\n[ \"$1\" = adapt ] && exec cat \"$ADAPT_JSON\"\nexit 0\n",
+	"ok":   "#!/bin/sh\nexit 0\n",
+	"fail": "#!/bin/sh\nexit 1\n",
+	"term": "#!/bin/sh\nkill -TERM $PPID\nsleep 1\nexit 0\n",
 	"refuse-marked": `#!/bin/sh
 for a; do case $a in */Caddyfile*) f=$a;; esac; done
 sed -n 's/^import "\(.*\)"$/\1/p' "$f" | while IFS= read -r p; do
@@ -143,6 +141,8 @@ func TestInstallKeepsOtherCaddySites(t *testing.T) {
 	writeFile(t, args, "https://{args[0]} {\n}\n")
 	quoted := filepath.Join(web, "quoted.caddy")
 	writeFile(t, quoted, "https://quoted.example.com {\n\trespond {args[0]}\n}\n")
+	tick := filepath.Join(web, "tick.caddy")
+	writeFile(t, tick, "https://tick.example.com {\n\trespond {args[0]}\n}\n")
 	// A root-owned file literally named extra?.caddy passes the file check,
 	// but Caddy globs the name and would also load the unchecked link.
 	writeFile(t, filepath.Join(web, "extra?.caddy"), "https://extra.example.com {\n}\n")
@@ -166,9 +166,10 @@ func TestInstallKeepsOtherCaddySites(t *testing.T) {
 		imp(crlf)+"\r\n"+
 		imp(hash)+"\n"+
 		imp(args)+"   arg.example.com  # the host\n"+
-		imp(quoted)+` "hello #world" # a comment`+"\n")
-	want := []string{imp(llm), imp(other), imp(tight), imp(crlf), imp(hash), imp(args) + " arg.example.com", imp(quoted) + ` "hello #world"`}
-	wantOn := []string{imp(llm), imp(tight), imp(crlf), imp(hash), imp(args) + " arg.example.com", imp(quoted) + ` "hello #world"`}
+		imp(quoted)+` "hello #world" # a comment`+"\n"+
+		"import `"+tick+"` `hello #world` # a comment\n")
+	want := []string{imp(llm), imp(other), imp(tight), imp(crlf), imp(hash), imp(args) + " arg.example.com", imp(quoted) + ` "hello #world"`, imp(tick) + " `hello #world`"}
+	wantOn := []string{imp(llm), imp(tight), imp(crlf), imp(hash), imp(args) + " arg.example.com", imp(quoted) + ` "hello #world"`, imp(tick) + " `hello #world`"}
 	for round := 1; round <= 2; round++ {
 		out, err := runCaddyfileBlock(t, web, "ok")
 		if err != nil {
@@ -235,48 +236,5 @@ func TestInstallKeepsOtherCaddySites(t *testing.T) {
 	}
 	if left, _ := filepath.Glob(filepath.Join(web, "Caddyfile.candidate.*")); len(left) != 1 || left[0] != foreign {
 		t.Fatalf("candidates after the run: %q, want only %q", left, foreign)
-	}
-}
-
-// After an upgrade the installer probes every HTTPS host Caddy serves, on its
-// own port (#213). The hosts come from Caddy's adapted config;
-// testdata/caddy-adapt-sites.json is what keyring-caddy v2.11.4 made of the
-// Caddyfile in caddy-adapt-sites.txt (a comment inside a continued address
-// list, CRLF, a nested import, an import argument, a quoted brace, :8443,
-// :80, http://, a wildcard and :9000).
-func TestInstallProbesKeptSites(t *testing.T) {
-	if _, err := exec.LookPath("sh"); err != nil {
-		t.Skip("no sh")
-	}
-	fixture, err := filepath.Abs(filepath.Join("testdata", "caddy-adapt-sites.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	web := filepath.Join(t.TempDir(), "keyring web")
-	if err := os.MkdirAll(web, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	log := filepath.Join(t.TempDir(), "curl.log")
-	out, err := runCaddyfileBlock(t, web, "adapt",
-		`export ADAPT_JSON=`+shellQuote(fixture),
-		`curl() { for a; do case $a in https://*) u=$a;; esac; done; printf '%s %s\n' "$u" "$(printf '%s ' "$@" | sed -n 's/.*--resolve \([^ ]*\).*/\1/p')" >>`+shellQuote(log)+`; printf 403; }`,
-		`probe_sites`)
-	if err != nil {
-		t.Fatalf("%v\n%s", err, out)
-	}
-	got, _ := os.ReadFile(log)
-	var want string
-	for _, h := range []string{"arg.example.com", "c.example.com:8443", "crlf.example.com", "first.example.com", "keyring.example.com",
-		"llm.themartian.app", "nested.example.com", "second.example.com"} {
-		if !strings.Contains(h, ":") {
-			h += ":443"
-		}
-		want += "https://" + h + "/ " + h + ":127.0.0.1\n"
-	}
-	if string(got) != want {
-		t.Fatalf("probed:\n%s\nwant:\n%s\n%s", got, want, out)
-	}
-	if !strings.Contains(out, "site https://c.example.com:8443 answers (HTTP 403)") {
-		t.Fatalf("no result line:\n%s", out)
 	}
 }

@@ -372,18 +372,19 @@ if [ -n "$WANT_WEB" ]; then
 	if [ -f "$WEB/Caddyfile" ]; then
 		# Each import line, active or disabled, as the quoted path, a tab
 		# and its arguments: a CR, outer spaces and a comment (a # starting
-		# a word outside quotes) removed.
+		# a word outside "…" or `…` quotes) removed; a `…` path is written
+		# back as "…".
 		SITES=$(awk -v m="$DISABLED" '
 		function nocomment(r,   i, c, q, out, prev) {
 			prev = " "
 			for (i = 1; i <= length(r); i++) {
 				c = substr(r, i, 1)
-				if (q) {
+				if (q != "") {
 					out = out c
-					if (c == "\\") { i++; out = out substr(r, i, 1); c = "x" }
-					else if (c == "\"") q = 0
-				} else if (c == "\"") {
-					q = 1; out = out c
+					if (q == "\"" && c == "\\") { i++; out = out substr(r, i, 1); c = "x" }
+					else if (c == q) q = ""
+				} else if (c == "\"" || c == "`") {
+					q = c; out = out c
 				} else if (c == "#" && (prev == " " || prev == "\t")) {
 					break
 				} else {
@@ -399,9 +400,10 @@ if [ -n "$WANT_WEB" ]; then
 			if (s !~ /^import[ \t]/) next
 			sub(/^import[ \t]+/, "", s)
 			rest = ""
-			if (substr(s, 1, 1) == "\"") {
-				e = index(substr(s, 2), "\"")
-				if (e > 0) { rest = substr(s, e + 2); s = substr(s, 1, e + 1) }
+			q = substr(s, 1, 1)
+			if (q == "\"" || q == "`") {
+				e = index(substr(s, 2), q)
+				if (e > 0) { rest = substr(s, e + 2); s = "\"" substr(s, 2, e - 1) "\"" }
 			} else {
 				sub(/[ \t#].*$/, "", s)
 			}
@@ -502,58 +504,6 @@ EOF
 	fi
 	mv -f "$CAND" "$WEB/Caddyfile"
 	printf '%s' "$ACTIVE" | while IFS="$TAB" read -r site args; do echo "site file: $WEB/$site"; done
-	# site_hosts: "host port ip" for each HTTPS host Caddy serves, read from
-	# its own adapted config (JSON), so imports, arguments and comments count
-	# exactly as Caddy sees them. Each server's "listen" list comes first in
-	# its object, followed by its routes' host matchers; servers on port 80
-	# are plain HTTP; wildcard and placeholder hosts are skipped.
-	site_hosts() {
-		json=$(sudo -u "$WEB_NAME" env HOME="$WEB/data" "$WEB_BIN" adapt --config "$WEB/Caddyfile" --adapter caddyfile 2>/dev/null) ||
-			return 1
-		printf '%s\n' "$json" | awk '{ gsub(/"listen":\[/, "\n"); print }' | awk 'NR > 1 {
-			l = $0; sub(/\].*/, "", l); nl = split(l, listen, ",")
-			rest = $0
-			while (match(rest, /"host":\[[^]]*\]/)) {
-				nh = split(substr(rest, RSTART + 8, RLENGTH - 9), hosts, ",")
-				rest = substr(rest, RSTART + RLENGTH)
-				for (j = 1; j <= nh; j++) {
-					h = hosts[j]; gsub(/"/, "", h)
-					if (h == "" || h ~ /[*{}]/) continue
-					for (i = 1; i <= nl; i++) {
-						a = listen[i]; gsub(/"/, "", a); sub(/^.*\//, "", a)
-						port = a; sub(/^.*:/, "", port)
-						ip = a; sub(/:[^:]*$/, "", ip)
-						if (ip == "" || ip == "0.0.0.0") ip = "127.0.0.1"
-						if (port != "80" && port ~ /^[0-9]+$/) print h, port, ip
-					}
-				}
-			}
-		}' | sort -u
-	}
-	# probe_sites: after Caddy restarts, every HTTPS host must still get its
-	# certificate; any HTTP answer means TLS works (a tailnet-only site
-	# answers 403 here). Up to about a minute per address.
-	probe_sites() {
-		hosts=$(site_hosts) || {
-			echo "WARNING: could not read Caddy's config to check its sites" >&2
-			return 0
-		}
-		printf '%s\n' "$hosts" | while read -r host port ip; do
-			[ -n "$host" ] || continue
-			end=$(($(date +%s) + 60))
-			while :; do
-				code=$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 5 \
-					--resolve "$host:$port:$ip" "https://$host:$port/") || code=000
-				[ "$code" = 000 ] && [ "$(date +%s)" -lt "$end" ] || break
-				sleep 5
-			done
-			if [ "$code" = 000 ]; then
-				echo "WARNING: https://$host:$port does not answer over TLS; see $WEB_LOG" >&2
-			else
-				echo "site https://$host:$port answers (HTTP $code)"
-			fi
-		done
-	}
 	# END caddyfile
 	cat >"$WEB_PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -586,7 +536,6 @@ EOF
 	chown root:wheel "$WEB_PLIST"; chmod 644 "$WEB_PLIST"
 	plutil -lint "$WEB_PLIST" >/dev/null
 	restart_daemon "$WEB_LABEL" "$WEB_PLIST"
-	probe_sites
 fi
 
 # 5. Check.
