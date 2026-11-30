@@ -26,18 +26,27 @@ func caddyfileBlock(t *testing.T) string {
 	return s[start:end]
 }
 
-// runCaddyfileBlock runs the block with web as $WEB, a validator that exits
-// with validateExit (or 1 when the config imports anything, if
-// refuseImports), and root replaced by the test's own uid.
-func runCaddyfileBlock(t *testing.T, web string, validateExit int, refuseImports bool) (string, error) {
+// The fake caddy validate: "ok" accepts, "fail" refuses everything, and
+// "refuse-marked" refuses a config importing a file that contains REFUSE.
+var validators = map[string]string{
+	"ok":   "#!/bin/sh\nexit 0\n",
+	"fail": "#!/bin/sh\nexit 1\n",
+	"refuse-marked": `#!/bin/sh
+for a; do case $a in *Caddyfile) f=$a;; esac; done
+sed -n 's/^import "\(.*\)"$/\1/p' "$f" | while IFS= read -r p; do
+	if grep -q REFUSE "$p"; then exit 1; fi
+done || exit 1
+exit 0
+`,
+}
+
+// runCaddyfileBlock runs the block with web as $WEB and the given validator,
+// root replaced by the test's own uid.
+func runCaddyfileBlock(t *testing.T, web, validator string) (string, error) {
 	t.Helper()
 	dir := t.TempDir()
-	validator := "#!/bin/sh\nexit " + strconv.Itoa(validateExit) + "\n"
-	if refuseImports {
-		validator = "#!/bin/sh\nfor a; do case $a in *Caddyfile) f=$a;; esac; done\ngrep -q '^import' \"$f\" && exit 1\nexit 0\n"
-	}
 	bin := filepath.Join(dir, "keyring-caddy")
-	if err := os.WriteFile(bin, []byte(validator), 0o700); err != nil {
+	if err := os.WriteFile(bin, []byte(validators[validator]), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	script := `set -eu
@@ -61,23 +70,40 @@ find() { for a; do shift; [ "$a" = 0 ] && a=` + strconv.Itoa(os.Geteuid()) + `; 
 
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
-func importLines(t *testing.T, web string) []string {
+// caddyImports returns the active and the disabled import lines.
+func caddyImports(t *testing.T, web string) (active, disabled []string) {
 	t.Helper()
 	b, err := os.ReadFile(filepath.Join(web, "Caddyfile"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	var lines []string
+	if !strings.Contains(string(b), "https://keyring.example.com {") || !strings.Contains(string(b), "reverse_proxy 127.0.0.1:7702") {
+		t.Fatalf("the dashboard site is missing:\n%s", b)
+	}
 	for _, l := range strings.Split(string(b), "\n") {
-		if strings.HasPrefix(l, "import ") {
-			lines = append(lines, l)
+		switch {
+		case strings.HasPrefix(l, "import "):
+			active = append(active, l)
+		case strings.HasPrefix(l, "# disabled by keyring install.sh"):
+			disabled = append(disabled, l)
 		}
 	}
-	return lines
+	return active, disabled
 }
 
-// An upgrade rewrites the Caddyfile but keeps another site's import line, as
-// long as it names a regular file directly in keyring-web (#213).
+func writeFile(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func equalLines(a, b []string) bool { return strings.Join(a, "\n") == strings.Join(b, "\n") }
+
+// An upgrade rewrites the Caddyfile but keeps the import line of each other
+// site whose file is a regular file directly in keyring-web, however the line
+// was formatted; a site Caddy refuses stays as a disabled line and comes back
+// once fixed (#213).
 func TestInstallKeepsOtherCaddySites(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("no sh")
@@ -87,47 +113,62 @@ func TestInstallKeepsOtherCaddySites(t *testing.T) {
 		t.Fatal(err)
 	}
 	llm := filepath.Join(web, "llm.themartian.app.caddy")
-	if err := os.WriteFile(llm, []byte("https://llm.themartian.app {\n}\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	other := filepath.Join(web, "other.caddy")
+	writeFile(t, llm, "https://llm.themartian.app {\n}\n")
+	writeFile(t, other, "https://other.example.com {\n}\n")
 	if err := os.Symlink(llm, filepath.Join(web, "link.caddy")); err != nil {
 		t.Fatal(err)
 	}
-	keep := `import "` + llm + `"`
-	old := "{\n}\nhttps://keyring.example.com {\n}\n\n" + keep + "\n" +
-		`import "` + web + `/link.caddy"` + "\n" +
-		`import "` + web + `/../outside.caddy"` + "\n" +
-		`import "` + web + `/missing.caddy"` + "\n"
-	if err := os.WriteFile(filepath.Join(web, "Caddyfile"), []byte(old), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	imp := func(p string) string { return `import "` + p + `"` }
+	writeFile(t, filepath.Join(web, "Caddyfile"), "{\n}\nhttps://keyring.example.com {\n}\n\n"+
+		"  "+imp(llm)+"  # the local LLM API\n"+
+		"\t"+imp(other)+"\n"+
+		"# disabled by keyring install.sh (Caddy refused it): "+imp(other)+"\n"+
+		imp(web+"/link.caddy")+"\n"+
+		imp(web+"/../outside.caddy")+"\n"+
+		imp(web+"/missing.caddy")+"\n")
+	want := []string{imp(llm), imp(other)}
 	for round := 1; round <= 2; round++ {
-		if out, err := runCaddyfileBlock(t, web, 0, false); err != nil {
+		out, err := runCaddyfileBlock(t, web, "ok")
+		if err != nil {
 			t.Fatalf("round %d: %v\n%s", round, err, out)
 		}
-		if got := importLines(t, web); len(got) != 1 || got[0] != keep {
-			t.Fatalf("round %d: imports = %q, want only %q", round, got, keep)
+		if active, disabled := caddyImports(t, web); !equalLines(active, want) || len(disabled) != 0 {
+			t.Fatalf("round %d: imports %q, disabled %q; want %q\n%s", round, active, disabled, want, out)
 		}
 	}
-	b, _ := os.ReadFile(filepath.Join(web, "Caddyfile"))
-	if !strings.Contains(string(b), "https://keyring.example.com {") || !strings.Contains(string(b), "reverse_proxy 127.0.0.1:7702") {
-		t.Fatalf("the dashboard site is missing:\n%s", b)
+
+	// A site Caddy refuses is disabled alone; the others stay.
+	writeFile(t, other, "REFUSE\n")
+	out, err := runCaddyfileBlock(t, web, "refuse-marked")
+	if err != nil || !strings.Contains(out, "Caddy refused "+other) {
+		t.Fatalf("refused site: err %v\n%s", err, out)
+	}
+	if active, disabled := caddyImports(t, web); !equalLines(active, []string{imp(llm)}) || len(disabled) != 1 || !strings.HasSuffix(disabled[0], imp(other)) {
+		t.Fatalf("after a refusal: imports %q, disabled %q", active, disabled)
+	}
+	// Fixed, it comes back on the next run.
+	writeFile(t, other, "https://other.example.com {\n}\n")
+	if out, err := runCaddyfileBlock(t, web, "refuse-marked"); err != nil {
+		t.Fatalf("fixed site: %v\n%s", err, out)
+	}
+	if active, disabled := caddyImports(t, web); !equalLines(active, want) || len(disabled) != 0 {
+		t.Fatalf("after the fix: imports %q, disabled %q; want %q", active, disabled, want)
 	}
 
-	// Caddy refusing the other sites leaves the dashboard served alone.
-	out, err := runCaddyfileBlock(t, web, 0, true)
-	if err != nil || !strings.Contains(out, "WARNING") {
-		t.Fatalf("refused sites: err %v, out %s", err, out)
+	// A refused dashboard stops the install and keeps the sites' lines.
+	out, err = runCaddyfileBlock(t, web, "fail")
+	if err == nil || strings.Contains(out, "Caddy refused") {
+		t.Fatalf("refused dashboard with sites: err %v\n%s", err, out)
 	}
-	if got := importLines(t, web); len(got) != 0 {
-		t.Fatalf("imports after a refusal = %q, want none", got)
+	if active, _ := caddyImports(t, web); !equalLines(active, want) {
+		t.Fatalf("a refused dashboard lost the sites: imports %q", active)
 	}
 
-	// Without other sites a refused config still stops the install.
-	if err := os.Remove(filepath.Join(web, "Caddyfile")); err != nil {
-		t.Fatal(err)
-	}
-	if out, err := runCaddyfileBlock(t, web, 1, false); err == nil {
-		t.Fatalf("a refused config without other sites did not stop the install:\n%s", out)
+	// With no site actually kept, a refused config stops without blaming one.
+	writeFile(t, filepath.Join(web, "Caddyfile"), imp(web+"/missing.caddy")+"\n")
+	out, err = runCaddyfileBlock(t, web, "fail")
+	if err == nil || strings.Contains(out, "Caddy refused") {
+		t.Fatalf("refused dashboard without sites: err %v\n%s", err, out)
 	}
 }

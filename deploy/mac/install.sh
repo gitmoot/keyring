@@ -355,11 +355,43 @@ if [ -n "$WANT_WEB" ]; then
 	# BEGIN caddyfile (cmd/keyring/install_sites_test.go runs this block)
 	# Other sites on this Caddy (the owner's llm.themartian.app) live in their
 	# own root-owned file in $WEB, joined by an import line their installer
-	# appended. Rewriting the Caddyfile must keep those lines (#213).
+	# appended. Rewriting the Caddyfile keeps those lines (#213); a site Caddy
+	# refuses stays listed as a disabled line, which the next run tries again.
+	DISABLED='# disabled by keyring install.sh (Caddy refused it): '
+	NL='
+'
 	SITES=
 	if [ -f "$WEB/Caddyfile" ]; then
-		SITES=$(awk -v p="import \"$WEB/" 'index($0, p) == 1 && /\.caddy"$/' "$WEB/Caddyfile")
+		# The quoted path of every import line, active or disabled, with
+		# indentation, trailing space and a trailing comment removed.
+		SITES=$(awk -v m="$DISABLED" '{
+			s = $0; sub(/^[ \t]+/, "", s)
+			if (index(s, m) == 1) s = substr(s, length(m) + 1)
+			if (s !~ /^import[ \t]/) next
+			sub(/^import[ \t]+/, "", s); sub(/[ \t]+#.*$/, "", s); sub(/[ \t]+$/, "", s)
+			print s
+		}' "$WEB/Caddyfile")
 	fi
+	KEEP=
+	while IFS= read -r arg; do
+		[ -n "$arg" ] || continue
+		case $arg in
+		\""$WEB"/*.caddy\") site=${arg#\""$WEB"/}; site=${site%\"} ;;
+		*) echo "WARNING: dropped import $arg: not a .caddy file directly in $WEB" >&2; continue ;;
+		esac
+		case $site in */* | .* | *\"* | *\\*) echo "WARNING: dropped import $arg" >&2; continue ;; esac
+		case "$NL$KEEP" in *"$NL$site$NL"*) continue ;; esac
+		# A regular file (not a link) owned by root, directly in $WEB.
+		if [ -n "$(find "$WEB/$site" -prune -type f -user 0 2>/dev/null)" ]; then
+			KEEP=$KEEP$site$NL
+		else
+			echo "WARNING: dropped import $arg: not a root-owned file" >&2
+		fi
+	done <<EOF
+$SITES
+EOF
+	# write_caddyfile ON OFF: the dashboard, then an import line for each site
+	# in ON and a disabled one for each in OFF (newline-separated names).
 	write_caddyfile() {
 		cat >"$WEB/Caddyfile" <<EOF
 {
@@ -384,35 +416,43 @@ https://$WEB_HOST {
 	}
 }
 EOF
-		[ "${1:-}" = sites ] || return 0
-		printf '%s\n' "$SITES" | while IFS= read -r line; do
-			[ -n "$line" ] || continue
-			site=${line#"import \"$WEB/"}
-			site=${site%\"}
-			case $site in */* | .* | *\"* | *\\*) echo "dropped site import: $line" >&2; continue ;; esac
-			# A regular file (not a link) owned by root, directly in $WEB.
-			if [ -n "$(find "$WEB/$site" -prune -type f -user 0 2>/dev/null)" ]; then
-				printf '\nimport "%s/%s"\n' "$WEB" "$site" >>"$WEB/Caddyfile"
-				echo "kept site: $WEB/$site"
-			else
-				echo "dropped site import (not a root-owned file): $line" >&2
-			fi
-		done
+		printf '%s' "$1" | while IFS= read -r site; do printf '\nimport "%s/%s"\n' "$WEB" "$site"; done >>"$WEB/Caddyfile"
+		printf '%s' "$2" | while IFS= read -r site; do printf '\n%simport "%s/%s"\n' "$DISABLED" "$WEB" "$site"; done >>"$WEB/Caddyfile"
+		chown "root:$WEB_NAME" "$WEB/Caddyfile"; chmod 640 "$WEB/Caddyfile"
 	}
 	validate_caddyfile() {
 		sudo -u "$WEB_NAME" env HOME="$WEB/data" "$WEB_BIN" validate --config "$WEB/Caddyfile" --adapter caddyfile >/dev/null
 	}
-	write_caddyfile sites
-	chown "root:$WEB_NAME" "$WEB/Caddyfile"; chmod 640 "$WEB/Caddyfile"
 	WEB_LOG=$WEB/caddy.log
 	touch "$WEB_LOG"; chown "$WEB_NAME:$WEB_NAME" "$WEB_LOG"; chmod 600 "$WEB_LOG"
+	write_caddyfile "$KEEP" ""
 	if ! validate_caddyfile; then
-		[ -n "$SITES" ] || exit 1
-		echo "WARNING: Caddy refused the config with the other sites; serving the dashboard only. Dropped:" >&2
-		printf '%s\n' "$SITES" >&2
-		write_caddyfile
+		[ -n "$KEEP" ] || exit 1
+		# The dashboard alone must pass; then add the sites one by one.
+		write_caddyfile "" ""
+		if ! validate_caddyfile; then
+			# Not the sites' fault: keep their lines and stop, as without them.
+			write_caddyfile "$KEEP" ""
+			exit 1
+		fi
+		ON=
+		OFF=
+		while IFS= read -r site; do
+			[ -n "$site" ] || continue
+			write_caddyfile "$ON$site$NL" ""
+			if validate_caddyfile; then
+				ON=$ON$site$NL
+			else
+				OFF=$OFF$site$NL
+				echo "WARNING: Caddy refused $WEB/$site; its import is kept disabled and tried again on the next upgrade" >&2
+			fi
+		done <<EOF
+$KEEP
+EOF
+		write_caddyfile "$ON" "$OFF"
 		validate_caddyfile
 	fi
+	printf '%s' "$KEEP" | while IFS= read -r site; do echo "site file: $WEB/$site"; done
 	# END caddyfile
 	cat >"$WEB_PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
