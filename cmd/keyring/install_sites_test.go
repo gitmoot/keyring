@@ -27,13 +27,15 @@ func caddyfileBlock(t *testing.T) string {
 	return s[start:end]
 }
 
-// The fake caddy validate: "ok" accepts, "fail" refuses everything, and
-// "refuse-marked" refuses a config importing a file that contains REFUSE.
+// The fake caddy validate: "ok" accepts, "fail" refuses everything,
+// "refuse-marked" refuses a config importing a file that contains REFUSE, and
+// "term" kills the installer while it validates.
 var validators = map[string]string{
 	"ok":   "#!/bin/sh\nexit 0\n",
 	"fail": "#!/bin/sh\nexit 1\n",
+	"term": "#!/bin/sh\nkill -TERM $PPID\nsleep 1\nexit 0\n",
 	"refuse-marked": `#!/bin/sh
-for a; do case $a in *Caddyfile) f=$a;; esac; done
+for a; do case $a in */Caddyfile*) f=$a;; esac; done
 sed -n 's/^import "\(.*\)"$/\1/p' "$f" | while IFS= read -r p; do
 	if grep -q REFUSE "$p"; then exit 1; fi
 done || exit 1
@@ -126,9 +128,11 @@ func TestInstallKeepsOtherCaddySites(t *testing.T) {
 	tight := filepath.Join(web, "tight.caddy")
 	crlf := filepath.Join(web, "crlf.caddy")
 	hash := filepath.Join(web, "a #b.caddy")
+	args := filepath.Join(web, "args.caddy")
 	for _, f := range []string{tight, crlf, hash} {
 		writeFile(t, f, "https://"+strings.TrimSuffix(filepath.Base(f), ".caddy")+".example.com {\n}\n")
 	}
+	writeFile(t, args, "https://{args[0]} {\n}\n")
 	// A root-owned file literally named extra?.caddy passes the file check,
 	// but Caddy globs the name and would also load the unchecked link.
 	writeFile(t, filepath.Join(web, "extra?.caddy"), "https://extra.example.com {\n}\n")
@@ -150,9 +154,10 @@ func TestInstallKeepsOtherCaddySites(t *testing.T) {
 		imp(web+"/{$HOME}.caddy")+"\n"+
 		imp(tight)+"#comment right after the quote\n"+
 		imp(crlf)+"\r\n"+
-		imp(hash)+"\n")
-	want := []string{imp(llm), imp(other), imp(tight), imp(crlf), imp(hash)}
-	wantOn := []string{imp(llm), imp(tight), imp(crlf), imp(hash)}
+		imp(hash)+"\n"+
+		imp(args)+"   arg.example.com  # the host\n")
+	want := []string{imp(llm), imp(other), imp(tight), imp(crlf), imp(hash), imp(args) + " arg.example.com"}
+	wantOn := []string{imp(llm), imp(tight), imp(crlf), imp(hash), imp(args) + " arg.example.com"}
 	for round := 1; round <= 2; round++ {
 		out, err := runCaddyfileBlock(t, web, "ok")
 		if err != nil {
@@ -173,15 +178,18 @@ func TestInstallKeepsOtherCaddySites(t *testing.T) {
 		t.Fatalf("after a refusal: imports %q, disabled %q", active, disabled)
 	}
 
-	// A refused dashboard stops the install and puts the old file back as it
-	// was: the refused site stays disabled.
+	// A refused dashboard, or the installer killed while validating, stops
+	// the install and leaves the live file as it was: the refused site stays
+	// disabled.
 	before, _ := os.ReadFile(filepath.Join(web, "Caddyfile"))
-	out, err = runCaddyfileBlock(t, web, "fail")
-	if err == nil || strings.Contains(out, "Caddy refused") {
-		t.Fatalf("refused dashboard with sites: err %v\n%s", err, out)
-	}
-	if after, _ := os.ReadFile(filepath.Join(web, "Caddyfile")); string(after) != string(before) {
-		t.Fatalf("a refused dashboard changed the Caddyfile:\n%s\nwas:\n%s", after, before)
+	for _, v := range []string{"fail", "term"} {
+		out, err = runCaddyfileBlock(t, web, v)
+		if err == nil || strings.Contains(out, "Caddy refused") {
+			t.Fatalf("%s with sites: err %v\n%s", v, err, out)
+		}
+		if after, _ := os.ReadFile(filepath.Join(web, "Caddyfile")); string(after) != string(before) {
+			t.Fatalf("%s changed the live Caddyfile:\n%s\nwas:\n%s", v, after, before)
+		}
 	}
 
 	// Fixed, it comes back on the next run.
@@ -202,8 +210,8 @@ func TestInstallKeepsOtherCaddySites(t *testing.T) {
 	if after, _ := os.ReadFile(filepath.Join(web, "Caddyfile")); string(after) != imp(web+"/missing.caddy")+"\n" {
 		t.Fatalf("a refused config changed the Caddyfile:\n%s", after)
 	}
-	if left, _ := filepath.Glob(filepath.Join(web, "Caddyfile.before-install.*")); len(left) != 0 {
-		t.Fatalf("backups left behind: %q", left)
+	if left, _ := filepath.Glob(filepath.Join(web, "Caddyfile.candidate.*")); len(left) != 0 {
+		t.Fatalf("candidates left behind: %q", left)
 	}
 }
 

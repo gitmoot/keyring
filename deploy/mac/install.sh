@@ -355,62 +355,68 @@ if [ -n "$WANT_WEB" ]; then
 	# BEGIN caddyfile (cmd/keyring/install_sites_test.go runs this block)
 	# Other sites on this Caddy (the owner's llm.themartian.app) live in their
 	# own root-owned file in $WEB, joined by an import line their installer
-	# appended. Rewriting the Caddyfile keeps those lines (#213); a site Caddy
-	# refuses stays listed as a disabled line, which the next run tries again.
+	# appended. Rewriting the Caddyfile keeps those lines with their
+	# arguments (#213); a site Caddy refuses stays listed as a disabled line,
+	# which the next run tries again. The new file is built and validated as
+	# a candidate and only then moved over the live one, so a refusal, an
+	# error or an interruption leaves the live Caddyfile as it was.
 	DISABLED='# disabled by keyring install.sh (Caddy refused it): '
 	NL='
 '
+	TAB='	'
+	rm -f -- "$WEB"/Caddyfile.candidate.*
+	CAND=$(mktemp "$WEB/Caddyfile.candidate.XXXXXX")
+	stop() {
+		rm -f -- "$CAND"
+		exit 1
+	}
 	SITES=
-	OLD=
 	if [ -f "$WEB/Caddyfile" ]; then
-		# Put back exactly as it was if this install stops (restore_and_stop).
-		OLD=$(mktemp "$WEB/Caddyfile.before-install.XXXXXX")
-		cp -p "$WEB/Caddyfile" "$OLD"
-		# The quoted path of every import line, active or disabled: the
-		# first quoted string after import, whatever follows it (a comment,
-		# a CR).
+		# Each import line, active or disabled, as the quoted path, a tab
+		# and its arguments (a comment, a CR and outer spaces removed).
 		SITES=$(awk -v m="$DISABLED" '{
-			s = $0; sub(/^[ \t]+/, "", s)
+			s = $0; sub(/\r$/, "", s); sub(/^[ \t]+/, "", s)
 			if (index(s, m) == 1) s = substr(s, length(m) + 1)
 			if (s !~ /^import[ \t]/) next
 			sub(/^import[ \t]+/, "", s)
+			rest = ""
 			if (substr(s, 1, 1) == "\"") {
 				e = index(substr(s, 2), "\"")
-				if (e > 0) s = substr(s, 1, e + 1)
+				if (e > 0) { rest = substr(s, e + 2); s = substr(s, 1, e + 1) }
 			} else {
 				sub(/[ \t#].*$/, "", s)
 			}
-			print s
+			sub(/(^|[ \t])#.*$/, "", rest); gsub(/^[ \t]+|[ \t]+$/, "", rest)
+			print s "\t" rest
 		}' "$WEB/Caddyfile")
 	fi
-	restore_and_stop() {
-		[ -z "$OLD" ] || mv "$OLD" "$WEB/Caddyfile"
-		exit 1
-	}
+	# KEEP: one "NAME<tab>ARGS" entry per line.
 	KEEP=
-	while IFS= read -r arg; do
-		[ -n "$arg" ] || continue
+	while IFS= read -r entry; do
+		[ -n "$entry" ] || continue
+		arg=${entry%%"$TAB"*}
+		args=${entry#*"$TAB"}
 		case $arg in
 		\""$WEB"/*.caddy\") site=${arg#\""$WEB"/}; site=${site%\"} ;;
 		*) echo "WARNING: dropped import $arg: not a .caddy file directly in $WEB" >&2; continue ;;
 		esac
 		# Caddy reads an import path as a glob and expands placeholders: a
 		# name with any of those could load files never checked here.
-		case $site in */* | .* | *[\"\\*?[{}\$]* | *]*) echo "WARNING: dropped import $arg" >&2; continue ;; esac
-		case "$NL$KEEP" in *"$NL$site$NL"*) continue ;; esac
+		case $site in */* | .* | *[\"\\*?[{}\$]* | *]* | *"$TAB"*) echo "WARNING: dropped import $arg" >&2; continue ;; esac
+		case "$NL$KEEP" in *"$NL$site$TAB$args$NL"*) continue ;; esac
 		# A regular file (not a link) owned by root, directly in $WEB.
 		if [ -n "$(find "$WEB/$site" -prune -type f -user 0 2>/dev/null)" ]; then
-			KEEP=$KEEP$site$NL
+			KEEP=$KEEP$site$TAB$args$NL
 		else
 			echo "WARNING: dropped import $arg: not a root-owned file" >&2
 		fi
 	done <<EOF
 $SITES
 EOF
-	# write_caddyfile ON OFF: the dashboard, then an import line for each site
-	# in ON and a disabled one for each in OFF (newline-separated names).
+	# write_caddyfile ON OFF: the candidate with the dashboard, then an import
+	# line for each entry in ON and a disabled one for each in OFF.
 	write_caddyfile() {
-		cat >"$WEB/Caddyfile" <<EOF
+		cat >"$CAND" <<EOF
 {
 	admin off
 	persist_config off
@@ -433,43 +439,47 @@ https://$WEB_HOST {
 	}
 }
 EOF
-		printf '%s' "$1" | while IFS= read -r site; do printf '\nimport "%s/%s"\n' "$WEB" "$site"; done >>"$WEB/Caddyfile"
-		printf '%s' "$2" | while IFS= read -r site; do printf '\n%simport "%s/%s"\n' "$DISABLED" "$WEB" "$site"; done >>"$WEB/Caddyfile"
-		chown "root:$WEB_NAME" "$WEB/Caddyfile"; chmod 640 "$WEB/Caddyfile"
+		printf '%s' "$1" | while IFS="$TAB" read -r site args; do
+			printf '\nimport "%s/%s"%s\n' "$WEB" "$site" "${args:+ $args}"
+		done >>"$CAND"
+		printf '%s' "$2" | while IFS="$TAB" read -r site args; do
+			printf '\n%simport "%s/%s"%s\n' "$DISABLED" "$WEB" "$site" "${args:+ $args}"
+		done >>"$CAND"
+		chown "root:$WEB_NAME" "$CAND"; chmod 640 "$CAND"
 	}
 	validate_caddyfile() {
-		sudo -u "$WEB_NAME" env HOME="$WEB/data" "$WEB_BIN" validate --config "$WEB/Caddyfile" --adapter caddyfile >/dev/null
+		sudo -u "$WEB_NAME" env HOME="$WEB/data" "$WEB_BIN" validate --config "$CAND" --adapter caddyfile >/dev/null
 	}
 	WEB_LOG=$WEB/caddy.log
 	touch "$WEB_LOG"; chown "$WEB_NAME:$WEB_NAME" "$WEB_LOG"; chmod 600 "$WEB_LOG"
-	write_caddyfile "$KEEP" ""
+	write_caddyfile "$KEEP" "" || stop
 	ACTIVE=$KEEP
 	if ! validate_caddyfile; then
-		[ -n "$KEEP" ] || restore_and_stop
-		# The dashboard alone must pass (else the old file goes back and the
-		# install stops); then the sites are added one by one.
-		write_caddyfile "" ""
-		validate_caddyfile || restore_and_stop
+		[ -n "$KEEP" ] || stop
+		# The dashboard alone must pass (else the install stops); then the
+		# sites are added one by one.
+		write_caddyfile "" "" || stop
+		validate_caddyfile || stop
 		ON=
 		OFF=
-		while IFS= read -r site; do
-			[ -n "$site" ] || continue
-			write_caddyfile "$ON$site$NL" ""
+		while IFS= read -r entry; do
+			[ -n "$entry" ] || continue
+			write_caddyfile "$ON$entry$NL" "" || stop
 			if validate_caddyfile; then
-				ON=$ON$site$NL
+				ON=$ON$entry$NL
 			else
-				OFF=$OFF$site$NL
-				echo "WARNING: Caddy refused $WEB/$site; its import is kept disabled and tried again on the next upgrade" >&2
+				OFF=$OFF$entry$NL
+				echo "WARNING: Caddy refused $WEB/${entry%%"$TAB"*}; its import is kept disabled and tried again on the next upgrade" >&2
 			fi
 		done <<EOF
 $KEEP
 EOF
-		write_caddyfile "$ON" "$OFF"
-		validate_caddyfile || restore_and_stop
+		write_caddyfile "$ON" "$OFF" || stop
+		validate_caddyfile || stop
 		ACTIVE=$ON
 	fi
-	[ -z "$OLD" ] || rm -f -- "$OLD"
-	printf '%s' "$ACTIVE" | while IFS= read -r site; do echo "site file: $WEB/$site"; done
+	mv -f "$CAND" "$WEB/Caddyfile"
+	printf '%s' "$ACTIVE" | while IFS="$TAB" read -r site args; do echo "site file: $WEB/$site"; done
 	# site_addresses FILE: "host port" of each HTTPS site address in FILE,
 	# from every top-level block opener, including an address list continued
 	# over lines ending in a comma (snippets, globals, http://, port 80,
@@ -504,7 +514,7 @@ EOF
 	# certificate; any HTTP answer means TLS works (a tailnet-only site
 	# answers 403 here). Up to about a minute per address.
 	probe_sites() {
-		printf '%s' "$ACTIVE" | while IFS= read -r site; do
+		printf '%s' "$ACTIVE" | while IFS="$TAB" read -r site args; do
 			site_addresses "$WEB/$site" | while read -r host port; do
 				end=$(($(date +%s) + 60))
 				while :; do

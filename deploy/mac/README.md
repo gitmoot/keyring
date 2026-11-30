@@ -121,13 +121,15 @@ The installer rewrites `keyring-web/Caddyfile` on every install and upgrade.
 Another site on the same Caddy (for example `llm.themartian.app`) belongs in
 its own root-owned file in `/Library/Application Support/keyring-web/`,
 joined by a line `import "/Library/Application Support/keyring-web/NAME.caddy"`
-in the Caddyfile. The installer keeps such lines (indentation and a trailing
-comment don't matter) and drops, with a warning, one whose file is missing, a
-link or not owned by root, or whose name has glob or placeholder characters
-(`* ? [ ] { } $`). A site Caddy refuses is kept as a disabled line
-(`# disabled by keyring install.sh …`), with a warning, and tried again on the
-next upgrade; the others stay on. After restarting Caddy the installer checks
-that each kept site answers over TLS and warns if one does not.
+in the Caddyfile. The installer keeps such lines with their arguments
+(indentation and a trailing comment don't matter) and drops, with a warning,
+one whose file is missing, a link or not owned by root, or whose name has glob
+or placeholder characters (`* ? [ ] { } $`). A site Caddy refuses is kept as
+a disabled line (`# disabled by keyring install.sh …`), with a warning, and
+tried again on the next upgrade; the others stay on. The new Caddyfile is
+validated before it replaces the old one, so an install that stops leaves the
+old one in place. After restarting Caddy the installer checks that each
+HTTPS address of each kept site answers over TLS and warns if one does not.
 
 - **Keys:** add, test, replace, mark as leaked or delete keys. A value is typed once and never shown again, not even in part.
 - **Access:** which agent may use which service, with methods, paths, a daily limit and an end date; add an agent (its token is shown once), make a new token, or revoke an agent.
