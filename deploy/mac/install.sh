@@ -352,7 +352,15 @@ if [ -n "$WANT_WEB" ]; then
 		mv "$TOKEN_FILE.new" "$TOKEN_FILE"
 	fi
 	chown "root:$WEB_NAME" "$TOKEN_FILE"; chmod 640 "$TOKEN_FILE"
-	cat >"$WEB/Caddyfile" <<EOF
+	# Other sites on this Caddy (the owner's llm.themartian.app) live in their
+	# own root-owned file in $WEB, joined by an import line their installer
+	# appended. Rewriting the Caddyfile must keep those lines (#213).
+	SITES=
+	if [ -f "$WEB/Caddyfile" ]; then
+		SITES=$(awk -v p="import \"$WEB/" 'index($0, p) == 1 && /\.caddy"$/' "$WEB/Caddyfile")
+	fi
+	write_caddyfile() {
+		cat >"$WEB/Caddyfile" <<EOF
 {
 	admin off
 	persist_config off
@@ -375,10 +383,35 @@ https://$WEB_HOST {
 	}
 }
 EOF
+		[ "${1:-}" = sites ] || return 0
+		printf '%s\n' "$SITES" | while IFS= read -r line; do
+			[ -n "$line" ] || continue
+			site=${line#"import \"$WEB/"}
+			site=${site%\"}
+			case $site in */* | .* | *\"* | *\\*) echo "dropped site import: $line" >&2; continue ;; esac
+			# A regular file (not a link) owned by root, directly in $WEB.
+			if [ -n "$(find "$WEB/$site" -prune -type f -user 0 2>/dev/null)" ]; then
+				printf '\nimport "%s/%s"\n' "$WEB" "$site" >>"$WEB/Caddyfile"
+				echo "kept site: $WEB/$site"
+			else
+				echo "dropped site import (not a root-owned file): $line" >&2
+			fi
+		done
+	}
+	validate_caddyfile() {
+		sudo -u "$WEB_NAME" env HOME="$WEB/data" "$WEB_BIN" validate --config "$WEB/Caddyfile" --adapter caddyfile >/dev/null
+	}
+	write_caddyfile sites
 	chown "root:$WEB_NAME" "$WEB/Caddyfile"; chmod 640 "$WEB/Caddyfile"
 	WEB_LOG=$WEB/caddy.log
 	touch "$WEB_LOG"; chown "$WEB_NAME:$WEB_NAME" "$WEB_LOG"; chmod 600 "$WEB_LOG"
-	sudo -u "$WEB_NAME" env HOME="$WEB/data" "$WEB_BIN" validate --config "$WEB/Caddyfile" --adapter caddyfile >/dev/null
+	if ! validate_caddyfile; then
+		[ -n "$SITES" ] || exit 1
+		echo "WARNING: Caddy refused the config with the other sites; serving the dashboard only. Dropped:" >&2
+		printf '%s\n' "$SITES" >&2
+		write_caddyfile
+		validate_caddyfile
+	fi
 	cat >"$WEB_PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

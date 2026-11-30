@@ -117,6 +117,14 @@ code runs on. On macOS a normal user may use port 443 only on all addresses,
 so Caddy listens on all of them; the name resolves to the tailnet address, and
 anything else reaching the port is refused the same way.
 
+The installer rewrites `keyring-web/Caddyfile` on every install and upgrade.
+Another site on the same Caddy (for example `llm.themartian.app`) belongs in
+its own root-owned file in `/Library/Application Support/keyring-web/`,
+joined by a line `import "/Library/Application Support/keyring-web/NAME.caddy"`
+at the end of the Caddyfile. The installer keeps such lines; it drops one
+whose file is missing, a link or not owned by root, and drops them all (with
+a warning) if Caddy refuses the config with them.
+
 - **Keys:** add, test, replace, mark as leaked or delete keys. A value is typed once and never shown again, not even in part.
 - **Access:** which agent may use which service, with methods, paths, a daily limit and an end date; add an agent (its token is shown once), make a new token, or revoke an agent.
 
