@@ -378,10 +378,11 @@ if [ -n "$WANT_WEB" ]; then
 		# install stops then and leaves the Caddyfile alone.
 		SITES=$(awk -v m="$DISABLED" '
 		# runs_on: whether a quote or a heredoc in r continues on the next
-		# line. A quote, # comment or heredoc starts a word only; a word
-		# starting with << and no space up to the end of the line counts as
-		# a heredoc (when unsure the install stops, never rewrites).
-		function runs_on(r,   i, c, q, start) {
+		# line. A quote, # comment or heredoc starts a word only. As in
+		# Caddy, a word starting with << ends only at a space (a tab is part
+		# of it); one reaching the end of the line is a heredoc (when unsure
+		# the install stops, never rewrites).
+		function runs_on(r,   i, c, q, start, e) {
 			start = 1
 			for (i = 1; i <= length(r); i++) {
 				c = substr(r, i, 1)
@@ -393,7 +394,12 @@ if [ -n "$WANT_WEB" ]; then
 				if (c == " " || c == "\t") { start = 1; continue }
 				if (start && c == "#") return 0
 				if (start && (c == "\"" || c == "`")) q = c
-				if (start && substr(r, i) ~ /^<<[^ ]*$/) return 1
+				if (start && substr(r, i, 2) == "<<") {
+					e = index(substr(r, i), " ")
+					if (e == 0) return 1
+					i += e - 1
+					continue
+				}
 				start = 0
 			}
 			return q != ""

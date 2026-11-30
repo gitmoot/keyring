@@ -252,6 +252,9 @@ func TestInstallKeepsOtherCaddySites(t *testing.T) {
 		imp(tick) + " `hello\n #world`\n" + imp(llm) + "\n",
 		imp(tick) + " \"hello\n #world\"\n",
 		imp(tick) + " <<EOF\nhello\nEOF\n",
+		// A tab is part of a << word, so #fake is no comment and <<MARKER
+		// opens a heredoc.
+		imp(tick) + " <<EOF\t#fake <<MARKER\nhello\nMARKER\n",
 		"import `" + tick + "\n`\n",
 	} {
 		writeFile(t, filepath.Join(web, "Caddyfile"), multi)
