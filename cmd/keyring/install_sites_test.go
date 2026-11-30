@@ -143,6 +143,8 @@ func TestInstallKeepsOtherCaddySites(t *testing.T) {
 	writeFile(t, quoted, "https://quoted.example.com {\n\trespond {args[0]}\n}\n")
 	tick := filepath.Join(web, "tick.caddy")
 	writeFile(t, tick, "https://tick.example.com {\n\trespond {args[0]}\n}\n")
+	bare := filepath.Join(web, "bare.caddy")
+	writeFile(t, bare, "https://bare.example.com {\n\trespond {args[0]}\n}\n")
 	// A root-owned file literally named extra?.caddy passes the file check,
 	// but Caddy globs the name and would also load the unchecked link.
 	writeFile(t, filepath.Join(web, "extra?.caddy"), "https://extra.example.com {\n}\n")
@@ -167,9 +169,10 @@ func TestInstallKeepsOtherCaddySites(t *testing.T) {
 		imp(hash)+"\n"+
 		imp(args)+"   arg.example.com  # the host\n"+
 		imp(quoted)+` "hello #world" # a comment`+"\n"+
-		"import `"+tick+"` `hello #world` # a comment\n")
-	want := []string{imp(llm), imp(other), imp(tight), imp(crlf), imp(hash), imp(args) + " arg.example.com", imp(quoted) + ` "hello #world"`, imp(tick) + " `hello #world`"}
-	wantOn := []string{imp(llm), imp(tight), imp(crlf), imp(hash), imp(args) + " arg.example.com", imp(quoted) + ` "hello #world"`, imp(tick) + " `hello #world`"}
+		"import `"+tick+"` `hello #world` # a comment\n"+
+		imp(bare)+" lit` # a quote inside a word is literal\n")
+	want := []string{imp(llm), imp(other), imp(tight), imp(crlf), imp(hash), imp(args) + " arg.example.com", imp(quoted) + ` "hello #world"`, imp(tick) + " `hello #world`", imp(bare) + " lit`"}
+	wantOn := []string{imp(llm), imp(tight), imp(crlf), imp(hash), imp(args) + " arg.example.com", imp(quoted) + ` "hello #world"`, imp(tick) + " `hello #world`", imp(bare) + " lit`"}
 	for round := 1; round <= 2; round++ {
 		out, err := runCaddyfileBlock(t, web, "ok")
 		if err != nil {
@@ -220,6 +223,24 @@ func TestInstallKeepsOtherCaddySites(t *testing.T) {
 	}
 	if after, _ := os.ReadFile(filepath.Join(web, "Caddyfile")); !strings.Contains(string(after), "https://keyring.example.com {") {
 		t.Fatalf("a failed write replaced the live Caddyfile:\n%s", after)
+	}
+
+	// An import whose quote or heredoc runs onto the next line stops the
+	// install with the Caddyfile untouched, rather than keeping half of it.
+	for _, multi := range []string{
+		imp(tick) + " `hello\n #world`\n" + imp(llm) + "\n",
+		imp(tick) + " \"hello\n #world\"\n",
+		imp(tick) + " <<EOF\nhello\nEOF\n",
+		"import `" + tick + "\n`\n",
+	} {
+		writeFile(t, filepath.Join(web, "Caddyfile"), multi)
+		out, err = runCaddyfileBlock(t, web, "ok")
+		if err == nil || !strings.Contains(out, "runs past its line") || strings.Contains(out, "Caddy refused") {
+			t.Fatalf("multi-line import %q: err %v\n%s", multi, err, out)
+		}
+		if after, _ := os.ReadFile(filepath.Join(web, "Caddyfile")); string(after) != multi {
+			t.Fatalf("multi-line import %q changed the Caddyfile:\n%s", multi, after)
+		}
 	}
 
 	// With no site actually kept, a refused config stops without blaming

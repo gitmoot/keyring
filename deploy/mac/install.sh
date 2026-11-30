@@ -371,27 +371,30 @@ if [ -n "$WANT_WEB" ]; then
 	SITES=
 	if [ -f "$WEB/Caddyfile" ]; then
 		# Each import line, active or disabled, as the quoted path, a tab
-		# and its arguments: a CR, outer spaces and a comment (a # starting
-		# a word outside "…" or `…` quotes) removed; a `…` path is written
-		# back as "…".
+		# and its arguments: a CR, outer spaces and a comment removed. As in
+		# Caddy, a quote ("…" or `…`) or a # comment only starts at the
+		# start of a word. A `…` path is written back as "…". An import whose
+		# quote or heredoc runs past its line can't be kept line by line, so
+		# the install stops then and leaves the Caddyfile alone.
 		SITES=$(awk -v m="$DISABLED" '
-		function nocomment(r,   i, c, q, out, prev) {
-			prev = " "
+		function nocomment(r,   i, c, q, out, start) {
+			start = 1
 			for (i = 1; i <= length(r); i++) {
 				c = substr(r, i, 1)
 				if (q != "") {
 					out = out c
-					if (q == "\"" && c == "\\") { i++; out = out substr(r, i, 1); c = "x" }
+					if (q == "\"" && c == "\\") { i++; out = out substr(r, i, 1) }
 					else if (c == q) q = ""
-				} else if (c == "\"" || c == "`") {
-					q = c; out = out c
-				} else if (c == "#" && (prev == " " || prev == "\t")) {
-					break
-				} else {
-					out = out c
+					continue
 				}
-				prev = c
+				if (c == " " || c == "\t") { start = 1; out = out c; continue }
+				if (start && c == "#") break
+				if (start && (c == "\"" || c == "`")) q = c
+				if (start && substr(r, i, 2) == "<<") open = 1
+				out = out c
+				start = 0
 			}
+			if (q != "") open = 1
 			return out
 		}
 		{
@@ -400,16 +403,22 @@ if [ -n "$WANT_WEB" ]; then
 			if (s !~ /^import[ \t]/) next
 			sub(/^import[ \t]+/, "", s)
 			rest = ""
+			open = 0
 			q = substr(s, 1, 1)
 			if (q == "\"" || q == "`") {
 				e = index(substr(s, 2), q)
 				if (e > 0) { rest = substr(s, e + 2); s = "\"" substr(s, 2, e - 1) "\"" }
+				else open = 1
 			} else {
 				sub(/[ \t#].*$/, "", s)
 			}
 			rest = nocomment(rest); gsub(/^[ \t]+|[ \t]+$/, "", rest)
+			if (open) {
+				print "ERROR: this import runs past its line; put it on one line in " FILENAME " and run the install again: " $0 > "/dev/stderr"
+				exit 1
+			}
 			print s "\t" rest
-		}' "$WEB/Caddyfile")
+		}' "$WEB/Caddyfile") || exit 1
 	fi
 	# KEEP: one "NAME<tab>ARGS" entry per line.
 	KEEP=
