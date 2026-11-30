@@ -364,17 +364,36 @@ if [ -n "$WANT_WEB" ]; then
 	NL='
 '
 	TAB='	'
-	rm -f -- "$WEB"/Caddyfile.candidate.*
 	CAND=$(mktemp "$WEB/Caddyfile.candidate.XXXXXX")
-	stop() {
-		rm -f -- "$CAND"
-		exit 1
-	}
+	# This run's candidate goes however the run ends; another run's is left.
+	trap 'rm -f -- "$CAND"' EXIT
+	trap 'exit 1' HUP INT TERM
 	SITES=
 	if [ -f "$WEB/Caddyfile" ]; then
 		# Each import line, active or disabled, as the quoted path, a tab
-		# and its arguments (a comment, a CR and outer spaces removed).
-		SITES=$(awk -v m="$DISABLED" '{
+		# and its arguments: a CR, outer spaces and a comment (a # starting
+		# a word outside quotes) removed.
+		SITES=$(awk -v m="$DISABLED" '
+		function nocomment(r,   i, c, q, out, prev) {
+			prev = " "
+			for (i = 1; i <= length(r); i++) {
+				c = substr(r, i, 1)
+				if (q) {
+					out = out c
+					if (c == "\\") { i++; out = out substr(r, i, 1); c = "x" }
+					else if (c == "\"") q = 0
+				} else if (c == "\"") {
+					q = 1; out = out c
+				} else if (c == "#" && (prev == " " || prev == "\t")) {
+					break
+				} else {
+					out = out c
+				}
+				prev = c
+			}
+			return out
+		}
+		{
 			s = $0; sub(/\r$/, "", s); sub(/^[ \t]+/, "", s)
 			if (index(s, m) == 1) s = substr(s, length(m) + 1)
 			if (s !~ /^import[ \t]/) next
@@ -386,7 +405,7 @@ if [ -n "$WANT_WEB" ]; then
 			} else {
 				sub(/[ \t#].*$/, "", s)
 			}
-			sub(/(^|[ \t])#.*$/, "", rest); gsub(/^[ \t]+|[ \t]+$/, "", rest)
+			rest = nocomment(rest); gsub(/^[ \t]+|[ \t]+$/, "", rest)
 			print s "\t" rest
 		}' "$WEB/Caddyfile")
 	fi
@@ -416,7 +435,7 @@ EOF
 	# write_caddyfile ON OFF: the candidate with the dashboard, then an import
 	# line for each entry in ON and a disabled one for each in OFF.
 	write_caddyfile() {
-		cat >"$CAND" <<EOF
+		cat >"$CAND" <<EOF || return 1
 {
 	admin off
 	persist_config off
@@ -439,32 +458,35 @@ https://$WEB_HOST {
 	}
 }
 EOF
+		# Called as "write_caddyfile … || exit 1", so set -e is off in here:
+		# every step is checked.
 		printf '%s' "$1" | while IFS="$TAB" read -r site args; do
-			printf '\nimport "%s/%s"%s\n' "$WEB" "$site" "${args:+ $args}"
-		done >>"$CAND"
+			printf '\nimport "%s/%s"%s\n' "$WEB" "$site" "${args:+ $args}" || exit 1
+		done >>"$CAND" || return 1
 		printf '%s' "$2" | while IFS="$TAB" read -r site args; do
-			printf '\n%simport "%s/%s"%s\n' "$DISABLED" "$WEB" "$site" "${args:+ $args}"
-		done >>"$CAND"
-		chown "root:$WEB_NAME" "$CAND"; chmod 640 "$CAND"
+			printf '\n%simport "%s/%s"%s\n' "$DISABLED" "$WEB" "$site" "${args:+ $args}" || exit 1
+		done >>"$CAND" || return 1
+		chown "root:$WEB_NAME" "$CAND" || return 1
+		chmod 640 "$CAND"
 	}
 	validate_caddyfile() {
 		sudo -u "$WEB_NAME" env HOME="$WEB/data" "$WEB_BIN" validate --config "$CAND" --adapter caddyfile >/dev/null
 	}
 	WEB_LOG=$WEB/caddy.log
 	touch "$WEB_LOG"; chown "$WEB_NAME:$WEB_NAME" "$WEB_LOG"; chmod 600 "$WEB_LOG"
-	write_caddyfile "$KEEP" "" || stop
+	write_caddyfile "$KEEP" "" || exit 1
 	ACTIVE=$KEEP
 	if ! validate_caddyfile; then
-		[ -n "$KEEP" ] || stop
+		[ -n "$KEEP" ] || exit 1
 		# The dashboard alone must pass (else the install stops); then the
 		# sites are added one by one.
-		write_caddyfile "" "" || stop
-		validate_caddyfile || stop
+		write_caddyfile "" "" || exit 1
+		validate_caddyfile || exit 1
 		ON=
 		OFF=
 		while IFS= read -r entry; do
 			[ -n "$entry" ] || continue
-			write_caddyfile "$ON$entry$NL" "" || stop
+			write_caddyfile "$ON$entry$NL" "" || exit 1
 			if validate_caddyfile; then
 				ON=$ON$entry$NL
 			else
@@ -474,61 +496,62 @@ EOF
 		done <<EOF
 $KEEP
 EOF
-		write_caddyfile "$ON" "$OFF" || stop
-		validate_caddyfile || stop
+		write_caddyfile "$ON" "$OFF" || exit 1
+		validate_caddyfile || exit 1
 		ACTIVE=$ON
 	fi
 	mv -f "$CAND" "$WEB/Caddyfile"
 	printf '%s' "$ACTIVE" | while IFS="$TAB" read -r site args; do echo "site file: $WEB/$site"; done
-	# site_addresses FILE: "host port" of each HTTPS site address in FILE,
-	# from every top-level block opener, including an address list continued
-	# over lines ending in a comma (snippets, globals, http://, port 80,
-	# wildcards and placeholders skipped).
-	site_addresses() {
-		awk '{
-			line = $0; sub(/#.*/, "", line)
-			if (depth == 0) {
-				t = line; gsub(/^[ \t]+|[ \t]+$/, "", t)
-				if (pend != "") t = pend " " t
-				if (t ~ /,$/) { pend = t; next }
-				pend = ""
-				if (t ~ /\{$/ && t !~ /^\(/ && t != "{") {
-					sub(/[ \t]*\{$/, "", t)
-					n = split(t, a, /[ \t,]+/)
-					for (i = 1; i <= n; i++) if (a[i] != "") print a[i]
+	# site_hosts: "host port ip" for each HTTPS host Caddy serves, read from
+	# its own adapted config (JSON), so imports, arguments and comments count
+	# exactly as Caddy sees them. Each server's "listen" list comes first in
+	# its object, followed by its routes' host matchers; servers on port 80
+	# are plain HTTP; wildcard and placeholder hosts are skipped.
+	site_hosts() {
+		json=$(sudo -u "$WEB_NAME" env HOME="$WEB/data" "$WEB_BIN" adapt --config "$WEB/Caddyfile" --adapter caddyfile 2>/dev/null) ||
+			return 1
+		printf '%s\n' "$json" | awk '{ gsub(/"listen":\[/, "\n"); print }' | awk 'NR > 1 {
+			l = $0; sub(/\].*/, "", l); nl = split(l, listen, ",")
+			rest = $0
+			while (match(rest, /"host":\[[^]]*\]/)) {
+				nh = split(substr(rest, RSTART + 8, RLENGTH - 9), hosts, ",")
+				rest = substr(rest, RSTART + RLENGTH)
+				for (j = 1; j <= nh; j++) {
+					h = hosts[j]; gsub(/"/, "", h)
+					if (h == "" || h ~ /[*{}]/) continue
+					for (i = 1; i <= nl; i++) {
+						a = listen[i]; gsub(/"/, "", a); sub(/^.*\//, "", a)
+						port = a; sub(/^.*:/, "", port)
+						ip = a; sub(/:[^:]*$/, "", ip)
+						if (ip == "" || ip == "0.0.0.0") ip = "127.0.0.1"
+						if (port != "80" && port ~ /^[0-9]+$/) print h, port, ip
+					}
 				}
 			}
-			o = gsub(/\{/, "{", line); c = gsub(/\}/, "}", line); depth += o - c
-		}' "$1" | while IFS= read -r addr; do
-			case $addr in http://* | *[*{}\$]* | :*) continue ;; esac
-			a=${addr#https://}
-			a=${a%%/*}
-			host=${a%:*}
-			port=${a##*:}
-			[ "$host" != "$a" ] || port=443
-			case $port in '' | 80 | *[!0-9]*) continue ;; esac
-			[ -z "$host" ] || echo "$host $port"
-		done
+		}' | sort -u
 	}
-	# probe_sites: after Caddy restarts, every site left on must still get its
+	# probe_sites: after Caddy restarts, every HTTPS host must still get its
 	# certificate; any HTTP answer means TLS works (a tailnet-only site
 	# answers 403 here). Up to about a minute per address.
 	probe_sites() {
-		printf '%s' "$ACTIVE" | while IFS="$TAB" read -r site args; do
-			site_addresses "$WEB/$site" | while read -r host port; do
-				end=$(($(date +%s) + 60))
-				while :; do
-					code=$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 5 \
-						--resolve "$host:$port:127.0.0.1" "https://$host:$port/") || code=000
-					[ "$code" = 000 ] && [ "$(date +%s)" -lt "$end" ] || break
-					sleep 5
-				done
-				if [ "$code" = 000 ]; then
-					echo "WARNING: https://$host:$port ($site) does not answer over TLS; see $WEB_LOG" >&2
-				else
-					echo "site https://$host:$port answers (HTTP $code)"
-				fi
+		hosts=$(site_hosts) || {
+			echo "WARNING: could not read Caddy's config to check its sites" >&2
+			return 0
+		}
+		printf '%s\n' "$hosts" | while read -r host port ip; do
+			[ -n "$host" ] || continue
+			end=$(($(date +%s) + 60))
+			while :; do
+				code=$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 5 \
+					--resolve "$host:$port:$ip" "https://$host:$port/") || code=000
+				[ "$code" = 000 ] && [ "$(date +%s)" -lt "$end" ] || break
+				sleep 5
 			done
+			if [ "$code" = 000 ]; then
+				echo "WARNING: https://$host:$port does not answer over TLS; see $WEB_LOG" >&2
+			else
+				echo "site https://$host:$port answers (HTTP $code)"
+			fi
 		done
 	}
 	# END caddyfile

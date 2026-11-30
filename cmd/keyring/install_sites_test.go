@@ -27,13 +27,15 @@ func caddyfileBlock(t *testing.T) string {
 	return s[start:end]
 }
 
-// The fake caddy validate: "ok" accepts, "fail" refuses everything,
-// "refuse-marked" refuses a config importing a file that contains REFUSE, and
-// "term" kills the installer while it validates.
+// The fake keyring-caddy: "ok" accepts, "fail" refuses everything,
+// "refuse-marked" refuses a config importing a file that contains REFUSE,
+// "term" kills the installer while it validates, and "adapt" accepts and
+// answers adapt with the file $ADAPT_JSON.
 var validators = map[string]string{
-	"ok":   "#!/bin/sh\nexit 0\n",
-	"fail": "#!/bin/sh\nexit 1\n",
-	"term": "#!/bin/sh\nkill -TERM $PPID\nsleep 1\nexit 0\n",
+	"ok":    "#!/bin/sh\nexit 0\n",
+	"fail":  "#!/bin/sh\nexit 1\n",
+	"term":  "#!/bin/sh\nkill -TERM $PPID\nsleep 1\nexit 0\n",
+	"adapt": "#!/bin/sh\n[ \"$1\" = adapt ] && exec cat \"$ADAPT_JSON\"\nexit 0\n",
 	"refuse-marked": `#!/bin/sh
 for a; do case $a in */Caddyfile*) f=$a;; esac; done
 sed -n 's/^import "\(.*\)"$/\1/p' "$f" | while IFS= read -r p; do
@@ -46,6 +48,12 @@ exit 0
 // runCaddyfileBlock runs the block with web as $WEB and the given validator,
 // root replaced by the test's own uid, then the shell code in after.
 func runCaddyfileBlock(t *testing.T, web, validator string, after ...string) (string, error) {
+	t.Helper()
+	return runCaddyfileBlockAfter(t, web, validator, "", after...)
+}
+
+// runCaddyfileBlockAfter is runCaddyfileBlock with shell code run first.
+func runCaddyfileBlockAfter(t *testing.T, web, validator, before string, after ...string) (string, error) {
 	t.Helper()
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "keyring-caddy")
@@ -62,7 +70,7 @@ WEB_BIN=` + shellQuote(bin) + `
 sudo() { shift 4; "$@"; }
 chown() { :; }
 find() { for a; do shift; [ "$a" = 0 ] && a=` + strconv.Itoa(os.Geteuid()) + `; set -- "$@" "$a"; done; command find "$@"; }
-` + caddyfileBlock(t) + strings.Join(after, "\n")
+` + before + "\n" + caddyfileBlock(t) + strings.Join(after, "\n")
 	path := filepath.Join(dir, "run.sh")
 	if err := os.WriteFile(path, []byte(script), 0o600); err != nil {
 		t.Fatal(err)
@@ -133,6 +141,8 @@ func TestInstallKeepsOtherCaddySites(t *testing.T) {
 		writeFile(t, f, "https://"+strings.TrimSuffix(filepath.Base(f), ".caddy")+".example.com {\n}\n")
 	}
 	writeFile(t, args, "https://{args[0]} {\n}\n")
+	quoted := filepath.Join(web, "quoted.caddy")
+	writeFile(t, quoted, "https://quoted.example.com {\n\trespond {args[0]}\n}\n")
 	// A root-owned file literally named extra?.caddy passes the file check,
 	// but Caddy globs the name and would also load the unchecked link.
 	writeFile(t, filepath.Join(web, "extra?.caddy"), "https://extra.example.com {\n}\n")
@@ -155,9 +165,10 @@ func TestInstallKeepsOtherCaddySites(t *testing.T) {
 		imp(tight)+"#comment right after the quote\n"+
 		imp(crlf)+"\r\n"+
 		imp(hash)+"\n"+
-		imp(args)+"   arg.example.com  # the host\n")
-	want := []string{imp(llm), imp(other), imp(tight), imp(crlf), imp(hash), imp(args) + " arg.example.com"}
-	wantOn := []string{imp(llm), imp(tight), imp(crlf), imp(hash), imp(args) + " arg.example.com"}
+		imp(args)+"   arg.example.com  # the host\n"+
+		imp(quoted)+` "hello #world" # a comment`+"\n")
+	want := []string{imp(llm), imp(other), imp(tight), imp(crlf), imp(hash), imp(args) + " arg.example.com", imp(quoted) + ` "hello #world"`}
+	wantOn := []string{imp(llm), imp(tight), imp(crlf), imp(hash), imp(args) + " arg.example.com", imp(quoted) + ` "hello #world"`}
 	for round := 1; round <= 2; round++ {
 		out, err := runCaddyfileBlock(t, web, "ok")
 		if err != nil {
@@ -201,7 +212,19 @@ func TestInstallKeepsOtherCaddySites(t *testing.T) {
 		t.Fatalf("after the fix: imports %q, disabled %q; want %q", active, disabled, want)
 	}
 
-	// With no site actually kept, a refused config stops without blaming one.
+	// The candidate's dashboard part failing to write stops the install too.
+	out, err = runCaddyfileBlockAfter(t, web, "ok", "cat() { return 1; }")
+	if err == nil {
+		t.Fatalf("a failed write did not stop the install:\n%s", out)
+	}
+	if after, _ := os.ReadFile(filepath.Join(web, "Caddyfile")); !strings.Contains(string(after), "https://keyring.example.com {") {
+		t.Fatalf("a failed write replaced the live Caddyfile:\n%s", after)
+	}
+
+	// With no site actually kept, a refused config stops without blaming
+	// one; a run leaves no candidate of its own and another run's alone.
+	foreign := filepath.Join(web, "Caddyfile.candidate.other-run")
+	writeFile(t, foreign, "another run's\n")
 	writeFile(t, filepath.Join(web, "Caddyfile"), imp(web+"/missing.caddy")+"\n")
 	out, err = runCaddyfileBlock(t, web, "fail")
 	if err == nil || strings.Contains(out, "Caddy refused") {
@@ -210,57 +233,46 @@ func TestInstallKeepsOtherCaddySites(t *testing.T) {
 	if after, _ := os.ReadFile(filepath.Join(web, "Caddyfile")); string(after) != imp(web+"/missing.caddy")+"\n" {
 		t.Fatalf("a refused config changed the Caddyfile:\n%s", after)
 	}
-	if left, _ := filepath.Glob(filepath.Join(web, "Caddyfile.candidate.*")); len(left) != 0 {
-		t.Fatalf("candidates left behind: %q", left)
+	if left, _ := filepath.Glob(filepath.Join(web, "Caddyfile.candidate.*")); len(left) != 1 || left[0] != foreign {
+		t.Fatalf("candidates after the run: %q, want only %q", left, foreign)
 	}
 }
 
-// After an upgrade the installer probes every HTTPS address of each kept
-// site, on its own port (#213): the site is imported through the Caddyfile
-// and probe_sites runs with curl recording what it is asked for.
+// After an upgrade the installer probes every HTTPS host Caddy serves, on its
+// own port (#213). The hosts come from Caddy's adapted config;
+// testdata/caddy-adapt-sites.json is what keyring-caddy v2.11.4 made of the
+// Caddyfile in caddy-adapt-sites.txt (a comment inside a continued address
+// list, CRLF, a nested import, an import argument, a quoted brace, :8443,
+// :80, http://, a wildcard and :9000).
 func TestInstallProbesKeptSites(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("no sh")
+	}
+	fixture, err := filepath.Abs(filepath.Join("testdata", "caddy-adapt-sites.json"))
+	if err != nil {
+		t.Fatal(err)
 	}
 	web := filepath.Join(t.TempDir(), "keyring web")
 	if err := os.MkdirAll(web, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	site := filepath.Join(web, "sites.caddy")
-	writeFile(t, site, `(common) {
-	header X-A 1
-}
-llm.themartian.app {
-	route {
-		respond 200
-	}
-}
-https://a.example.com, b.example.com {
-}
-first.example.com,
-	second.example.com {
-}
-  https://c.example.com:8443/v1 {  # comment
-}
-http://plain.example.com {
-}
-plain80.example.com:80 {
-}
-*.wild.example.com {
-}
-:9000 {
-}
-`)
-	writeFile(t, filepath.Join(web, "Caddyfile"), `import "`+site+`"`+"\n")
 	log := filepath.Join(t.TempDir(), "curl.log")
-	out, err := runCaddyfileBlock(t, web, "ok",
-		`curl() { for a; do u=$a; done; echo "$u" >>`+shellQuote(log)+`; printf 403; }`, `probe_sites`)
+	out, err := runCaddyfileBlock(t, web, "adapt",
+		`export ADAPT_JSON=`+shellQuote(fixture),
+		`curl() { for a; do case $a in https://*) u=$a;; esac; done; printf '%s %s\n' "$u" "$(printf '%s ' "$@" | sed -n 's/.*--resolve \([^ ]*\).*/\1/p')" >>`+shellQuote(log)+`; printf 403; }`,
+		`probe_sites`)
 	if err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	got, _ := os.ReadFile(log)
-	want := "https://llm.themartian.app:443/\nhttps://a.example.com:443/\nhttps://b.example.com:443/\n" +
-		"https://first.example.com:443/\nhttps://second.example.com:443/\nhttps://c.example.com:8443/\n"
+	var want string
+	for _, h := range []string{"arg.example.com", "c.example.com:8443", "crlf.example.com", "first.example.com", "keyring.example.com",
+		"llm.themartian.app", "nested.example.com", "second.example.com"} {
+		if !strings.Contains(h, ":") {
+			h += ":443"
+		}
+		want += "https://" + h + "/ " + h + ":127.0.0.1\n"
+	}
 	if string(got) != want {
 		t.Fatalf("probed:\n%s\nwant:\n%s\n%s", got, want, out)
 	}

@@ -128,8 +128,9 @@ or placeholder characters (`* ? [ ] { } $`). A site Caddy refuses is kept as
 a disabled line (`# disabled by keyring install.sh …`), with a warning, and
 tried again on the next upgrade; the others stay on. The new Caddyfile is
 validated before it replaces the old one, so an install that stops leaves the
-old one in place. After restarting Caddy the installer checks that each
-HTTPS address of each kept site answers over TLS and warns if one does not.
+old one in place. After restarting Caddy the installer asks Caddy for the
+HTTPS hosts and ports it serves (`keyring-caddy adapt`), checks that each
+answers over TLS, and warns if one does not.
 
 - **Keys:** add, test, replace, mark as leaked or delete keys. A value is typed once and never shown again, not even in part.
 - **Access:** which agent may use which service, with methods, paths, a daily limit and an end date; add an agent (its token is shown once), make a new token, or revoke an agent.
