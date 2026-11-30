@@ -207,9 +207,10 @@ func TestInstallKeepsOtherCaddySites(t *testing.T) {
 	}
 }
 
-// The TLS check after an upgrade probes every HTTPS address of a kept site,
-// on its own port (#213).
-func TestInstallSiteAddresses(t *testing.T) {
+// After an upgrade the installer probes every HTTPS address of each kept
+// site, on its own port (#213): the site is imported through the Caddyfile
+// and probe_sites runs with curl recording what it is asked for.
+func TestInstallProbesKeptSites(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("no sh")
 	}
@@ -218,10 +219,7 @@ func TestInstallSiteAddresses(t *testing.T) {
 		t.Fatal(err)
 	}
 	site := filepath.Join(web, "sites.caddy")
-	writeFile(t, site, `{
-	admin off
-}
-(common) {
+	writeFile(t, site, `(common) {
 	header X-A 1
 }
 llm.themartian.app {
@@ -231,22 +229,34 @@ llm.themartian.app {
 }
 https://a.example.com, b.example.com {
 }
+first.example.com,
+	second.example.com {
+}
   https://c.example.com:8443/v1 {  # comment
 }
 http://plain.example.com {
+}
+plain80.example.com:80 {
 }
 *.wild.example.com {
 }
 :9000 {
 }
 `)
-	out, err := runCaddyfileBlock(t, web, "ok", `echo ADDRESSES; site_addresses `+shellQuote(site))
+	writeFile(t, filepath.Join(web, "Caddyfile"), `import "`+site+`"`+"\n")
+	log := filepath.Join(t.TempDir(), "curl.log")
+	out, err := runCaddyfileBlock(t, web, "ok",
+		`curl() { for a; do u=$a; done; echo "$u" >>`+shellQuote(log)+`; printf 403; }`, `probe_sites`)
 	if err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
-	_, got, _ := strings.Cut(out, "ADDRESSES\n")
-	want := "llm.themartian.app 443\na.example.com 443\nb.example.com 443\nc.example.com 8443\n"
-	if got != want {
-		t.Fatalf("site addresses:\n%s\nwant:\n%s", got, want)
+	got, _ := os.ReadFile(log)
+	want := "https://llm.themartian.app:443/\nhttps://a.example.com:443/\nhttps://b.example.com:443/\n" +
+		"https://first.example.com:443/\nhttps://second.example.com:443/\nhttps://c.example.com:8443/\n"
+	if string(got) != want {
+		t.Fatalf("probed:\n%s\nwant:\n%s\n%s", got, want, out)
+	}
+	if !strings.Contains(out, "site https://c.example.com:8443 answers (HTTP 403)") {
+		t.Fatalf("no result line:\n%s", out)
 	}
 }

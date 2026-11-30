@@ -471,13 +471,17 @@ EOF
 	[ -z "$OLD" ] || rm -f -- "$OLD"
 	printf '%s' "$ACTIVE" | while IFS= read -r site; do echo "site file: $WEB/$site"; done
 	# site_addresses FILE: "host port" of each HTTPS site address in FILE,
-	# from every top-level block opener (snippets, globals, plain http://,
+	# from every top-level block opener, including an address list continued
+	# over lines ending in a comma (snippets, globals, http://, port 80,
 	# wildcards and placeholders skipped).
 	site_addresses() {
 		awk '{
 			line = $0; sub(/#.*/, "", line)
 			if (depth == 0) {
 				t = line; gsub(/^[ \t]+|[ \t]+$/, "", t)
+				if (pend != "") t = pend " " t
+				if (t ~ /,$/) { pend = t; next }
+				pend = ""
 				if (t ~ /\{$/ && t !~ /^\(/ && t != "{") {
 					sub(/[ \t]*\{$/, "", t)
 					n = split(t, a, /[ \t,]+/)
@@ -492,8 +496,29 @@ EOF
 			host=${a%:*}
 			port=${a##*:}
 			[ "$host" != "$a" ] || port=443
-			case $port in '' | *[!0-9]*) continue ;; esac
+			case $port in '' | 80 | *[!0-9]*) continue ;; esac
 			[ -z "$host" ] || echo "$host $port"
+		done
+	}
+	# probe_sites: after Caddy restarts, every site left on must still get its
+	# certificate; any HTTP answer means TLS works (a tailnet-only site
+	# answers 403 here). Up to about a minute per address.
+	probe_sites() {
+		printf '%s' "$ACTIVE" | while IFS= read -r site; do
+			site_addresses "$WEB/$site" | while read -r host port; do
+				end=$(($(date +%s) + 60))
+				while :; do
+					code=$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 5 \
+						--resolve "$host:$port:127.0.0.1" "https://$host:$port/") || code=000
+					[ "$code" = 000 ] && [ "$(date +%s)" -lt "$end" ] || break
+					sleep 5
+				done
+				if [ "$code" = 000 ]; then
+					echo "WARNING: https://$host:$port ($site) does not answer over TLS; see $WEB_LOG" >&2
+				else
+					echo "site https://$host:$port answers (HTTP $code)"
+				fi
+			done
 		done
 	}
 	# END caddyfile
@@ -528,25 +553,7 @@ EOF
 	chown root:wheel "$WEB_PLIST"; chmod 644 "$WEB_PLIST"
 	plutil -lint "$WEB_PLIST" >/dev/null
 	restart_daemon "$WEB_LABEL" "$WEB_PLIST"
-	# Every site kept on must still get its certificate: any HTTP answer
-	# means TLS works (a tailnet-only site answers 403 here). Up to about a
-	# minute per address (#213).
-	printf '%s' "$ACTIVE" | while IFS= read -r site; do
-		site_addresses "$WEB/$site" | while read -r host port; do
-			end=$(($(date +%s) + 60))
-			while :; do
-				code=$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 5 \
-					--resolve "$host:$port:127.0.0.1" "https://$host:$port/") || code=000
-				[ "$code" = 000 ] && [ "$(date +%s)" -lt "$end" ] || break
-				sleep 5
-			done
-			if [ "$code" = 000 ]; then
-				echo "WARNING: https://$host:$port ($site) does not answer over TLS; see $WEB_LOG" >&2
-			else
-				echo "site https://$host:$port answers (HTTP $code)"
-			fi
-		done
-	done
+	probe_sites
 fi
 
 # 5. Check.
