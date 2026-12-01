@@ -1,6 +1,7 @@
 // Package requests keeps access requests that agents file with the keyring
-// and the owner approves or declines in the dashboard. A request changes
-// nothing by itself: it is a proposal, kept in a file next to the store.
+// and the owner approves or declines in the dashboard. A request may also
+// propose a new service (#216). A request changes nothing by itself: it is a
+// proposal, kept in a file next to the store.
 package requests
 
 import (
@@ -10,8 +11,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -39,12 +42,53 @@ type Request struct {
 	Role        string   `json:"role"`
 	Fingerprint string   `json:"fingerprint,omitempty"`
 	Services    []string `json:"services"`
+	// NewService proposes a service to add; approving adds it with a key the
+	// owner picks, and gives the agent full access to it.
+	NewService *NewService `json:"new_service,omitempty"`
 	// Projects asks for access to whole projects, services added to them
 	// later included (#111).
 	Projects []string  `json:"projects,omitempty"`
 	Note     string    `json:"note,omitempty"`
 	From     string    `json:"from"` // the address that filed it
 	Filed    time.Time `json:"filed"`
+}
+
+// NewService is a service an agent proposes: where calls go and how the key
+// is sent. Which key is sent is never the agent's choice: the owner picks an
+// existing key, or a name for a key added later, when approving. A test
+// path is not part of it: the key page's Test picks among a shared key's
+// services, so an agent's path would not reliably test this one; the owner
+// sets it on the service page.
+type NewService struct {
+	Name   string `json:"name"`
+	Base   string `json:"base"`
+	Auth   string `json:"auth"`
+	Header string `json:"header,omitempty"`
+	Param  string `json:"param,omitempty"`
+	Scheme string `json:"scheme,omitempty"`
+}
+
+// Service is the service to add, sending key.
+func (n NewService) Service(key string) policy.Service {
+	return policy.Service{Base: n.Base, Key: key, Auth: n.Auth, Header: n.Header, Param: n.Param, Scheme: n.Scheme}
+}
+
+// SentAs says how the key is sent, for the owner's approval card.
+func (n NewService) SentAs() string {
+	switch n.Auth {
+	case policy.AuthHeader:
+		return "header " + n.Header
+	case policy.AuthQuery:
+		return "query parameter " + n.Param
+	}
+	return "Authorization: " + n.Service("").AuthorizationScheme()
+}
+
+// Plain reports a base that is not HTTPS: the key would cross the network
+// unencrypted. The scheme is compared as parsed, so HTTPS:// counts.
+func (n NewService) Plain() bool {
+	u, err := url.Parse(n.Base)
+	return err != nil || u.Scheme != "https"
 }
 
 // Store is the requests file. Its methods are safe for concurrent use.
@@ -86,14 +130,27 @@ func (s *Store) Pending() ([]Request, error) {
 }
 
 // Check validates a request against the running access list: known
-// services, a fingerprint exactly when the agent is new, no token already in
-// use. It is run when filing and again when approving.
+// services, a proposed service whose name is free, a fingerprint exactly when
+// the agent is new, no token already in use. It is run when filing and again
+// when approving.
 func Check(r Request, access policy.AccessList) error {
 	if !policy.ValidRoleName(r.Role) {
 		return fmt.Errorf("role %q: letters, digits, dot, dash or underscore, starting with a letter or digit", r.Role)
 	}
-	if n := len(r.Services) + len(r.Projects); n == 0 || n > maxServices {
+	n := len(r.Services) + len(r.Projects)
+	if r.NewService != nil {
+		n++
+	}
+	if n == 0 || n > maxServices {
 		return fmt.Errorf("ask for 1 to %d services or projects", maxServices)
+	}
+	if s := r.NewService; s != nil {
+		if err := policy.CheckProposedService(s.Name, s.Service("")); err != nil {
+			return err
+		}
+		if _, taken := access.Services[s.Name]; taken {
+			return fmt.Errorf("service %s exists already: ask for access to it with --service instead", s.Name)
+		}
 	}
 	known := map[string]bool{}
 	for _, svc := range access.Services {
@@ -162,7 +219,7 @@ func (s *Store) File(r Request, access policy.AccessList, from string, now time.
 		return Request{}, err
 	}
 	for _, p := range list {
-		if p.Role == r.Role && p.Fingerprint == r.Fingerprint && fmt.Sprint(p.Services) == fmt.Sprint(r.Services) && fmt.Sprint(p.Projects) == fmt.Sprint(r.Projects) {
+		if p.Role == r.Role && p.Fingerprint == r.Fingerprint && slices.Equal(p.Services, r.Services) && slices.Equal(p.Projects, r.Projects) && sameNewService(p.NewService, r.NewService) {
 			return p, nil
 		}
 		if r.Fingerprint != "" && p.Role == r.Role && p.Fingerprint != r.Fingerprint {
@@ -197,4 +254,8 @@ func (s *Store) Take(id string) (Request, bool, error) {
 		}
 	}
 	return Request{}, false, nil
+}
+
+func sameNewService(a, b *NewService) bool {
+	return a == b || a != nil && b != nil && *a == *b
 }

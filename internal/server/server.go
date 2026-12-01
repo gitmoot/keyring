@@ -323,7 +323,11 @@ func (h *Handler) fileRequest(w http.ResponseWriter, r *http.Request, snap *snap
 		fail(http.StatusBadRequest, err.Error())
 		return
 	}
-	rec.Status, rec.Role, rec.Note = http.StatusAccepted, filed.Role, "request "+filed.ID+" filed: "+strings.Join(append(append([]string(nil), filed.Services...), projectLabels(filed.Projects)...), ",")
+	asked := append(append([]string(nil), filed.Services...), projectLabels(filed.Projects)...)
+	if s := filed.NewService; s != nil {
+		asked = append(asked, "new-service:"+s.Name+"="+s.Base)
+	}
+	rec.Status, rec.Role, rec.Note = http.StatusAccepted, filed.Role, "request "+filed.ID+" filed: "+strings.Join(asked, ",")
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusAccepted)
 	_ = json.NewEncoder(w).Encode(map[string]string{"id": filed.ID, "status": "waiting for the owner to approve it in the dashboard"})

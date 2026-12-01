@@ -1,18 +1,26 @@
 package dashboard
 
 import (
+	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
+	"strings"
 
+	"github.com/gitmoot/keyring/internal/bitcoin"
 	"github.com/gitmoot/keyring/internal/policy"
 	"github.com/gitmoot/keyring/internal/requests"
+	"github.com/gitmoot/keyring/internal/server"
+	"github.com/gitmoot/keyring/internal/store"
 )
 
 // Access requests: agents file them at the keyring (server.RequestsPath);
 // the owner approves or declines each here. Approving gives the agent full
 // access to the services it named, creating it (with its own token's
-// fingerprint) when it is new.
+// fingerprint) when it is new. A request may propose a new service (#216):
+// approving adds it with the key the owner picks here, never one the agent
+// named, since the key goes wherever the service's base points.
 
 // fullAccess is what "give this agent this API" means: every method, every
 // path, no daily limit.
@@ -30,8 +38,106 @@ func (b *Backend) pendingRequests() ([]requests.Request, error) {
 }
 
 var requestNotices = map[string]string{
-	"approved": "Approved. The agent can call those APIs now.",
-	"declined": "Request declined.",
+	"approved":         "Approved. The agent can call those APIs now.",
+	"approved-waiting": "Approved. The new service works once you add its key on the Keys page.",
+	"declined":         "Request declined.",
+}
+
+// newKeyChoice is the key chooser's "a new key, added later": not a valid
+// key name, so no stored key can submit the same value.
+const newKeyChoice = "+new"
+
+// keyFits reports whether the stored key name may be picked for the
+// proposed service svc, given the access list in force and the notice
+// token key: a non-empty value that, sent in a header, is free of line
+// breaks and control characters (server.HeaderSafe), that is not a Bitcoin
+// private key, and that policy lets one more service share
+// (AccessList.CheckKeySharing: no OAuth refresh token or client secret, no
+// pooled or signing key, no notice token). These are the checks approval's
+// Validate and CheckBitcoinChange run for a plain bearer, header or query
+// service, so the chooser never offers what approval refuses, and approving
+// never yields a service whose every call fails before it is sent. All of
+// them only read. A name a service only waits for, or the bare name of a key
+// with several values, is not in the store and never offered.
+func keyFits(access policy.AccessList, notifyToken string, keys map[string]string, svc *requests.NewService, name string) bool {
+	value, stored := keys[name]
+	if !stored || value == "" || svc.Auth != policy.AuthQuery && !server.HeaderSafe(value) || bitcoin.IsKey(value) {
+		return false
+	}
+	return access.CheckKeySharing(svc.Name, svc.Service(name), notifyToken) == nil
+}
+
+// proposedKeyChoices is the chooser of the proposed service svc; empty when
+// a service of that name exists by now (approval would refuse any key).
+func proposedKeyChoices(access policy.AccessList, notifyToken string, keys map[string]string, svc *requests.NewService) []string {
+	if _, taken := access.Services[svc.Name]; taken {
+		return nil
+	}
+	var out []string
+	for _, name := range slices.Sorted(maps.Keys(keys)) {
+		if keyFits(access, notifyToken, keys, svc, name) {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+// proposedKey is the key the owner picked for the proposed service svc: a
+// stored key that fits it, or the name of a new key to add later that no
+// stored key or other service uses.
+func (b *Backend) proposedKey(r *http.Request, svc *requests.NewService, keys map[string]string, access policy.AccessList) (name string, waiting bool, msg string) {
+	choice := r.PostFormValue("key")
+	if choice != newKeyChoice {
+		if !keyFits(access, b.notifyToken(), keys, svc, choice) {
+			return "", false, "pick the key the new service sends, or a name for a key you add later."
+		}
+		return choice, false, ""
+	}
+	name = strings.TrimSpace(r.PostFormValue("new_key"))
+	if !store.ValidName(name) || strings.Contains(name, ".") {
+		return "", false, "name the key to add later with letters, digits and _, starting with a letter or _, like EXAMPLE_API_KEY."
+	}
+	// A key with several values may have one that fits and one that does
+	// not: the list is the guide whenever any value is in it.
+	exists, fits := false, false
+	for stored := range keys {
+		if base, _ := store.SplitPart(stored); base == name {
+			exists = true
+			fits = fits || keyFits(access, b.notifyToken(), keys, svc, stored)
+		}
+	}
+	switch {
+	case exists && fits:
+		return "", false, "a key named " + name + " exists: pick it (or one of its values) from the list instead."
+	case exists:
+		return "", false, "a key named " + name + " exists but this service cannot send it: give the new key another name."
+	}
+	for svcName, other := range access.Services {
+		for _, k := range other.KeyNames() {
+			if base, _ := store.SplitPart(k); base == name {
+				return "", false, "service " + svcName + " already uses a key named " + name + ": give the new key another name."
+			}
+		}
+	}
+	return name, true, ""
+}
+
+// notifyToken is the notice token's store key, "" without notify.
+func (b *Backend) notifyToken() string {
+	if n := b.rules().Notify; n != nil {
+		return n.TokenKey
+	}
+	return ""
+}
+
+// suggestedKey is the name offered for a proposed service's key; a key name
+// starts with a letter, so 1password gives KEY_1PASSWORD_API_KEY.
+func suggestedKey(service string) string {
+	name := strings.ToUpper(strings.ReplaceAll(service, "-", "_")) + "_API_KEY"
+	if name[0] >= '0' && name[0] <= '9' {
+		name = "KEY_" + name
+	}
+	return name
 }
 
 func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid string) {
@@ -79,6 +185,10 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 	if len(req.Projects) > 0 {
 		fields["projects"] = req.Projects
 	}
+	if s := req.NewService; s != nil {
+		fields["new_service"] = s.Name
+		fields["new_service_base"] = s.Base
+	}
 	if !approve {
 		if !take() {
 			return
@@ -97,6 +207,13 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 	}
 	if err != nil {
 		refuse(err.Error())
+		return
+	}
+	// One store snapshot: the key picked is checked against the values put
+	// in force.
+	keys, err := store.Load(b.StorePath)
+	if err != nil {
+		b.fail(w, sid, err)
 		return
 	}
 	role, exists := next.Roles[req.Role]
@@ -121,6 +238,18 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 		}
 		role.Access[svc] = acc
 	}
+	waiting := false
+	if s := req.NewService; s != nil {
+		key, wait, msg := b.proposedKey(r, s, keys, next)
+		if msg != "" {
+			refuse(msg)
+			return
+		}
+		next.Services[s.Name] = s.Service(key)
+		role.Access[s.Name] = fullAccess()
+		fields["new_service_key"], fields["new_service_key_waiting"] = key, wait
+		waiting = wait
+	}
 	for _, p := range req.Projects {
 		if role.Projects == nil {
 			role.Projects = map[string]policy.Access{}
@@ -133,7 +262,11 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 		return
 	}
 	// Saved first, so a failed save leaves the request pending as it was.
-	if err := b.saveAndApply(next); err != nil {
+	if err := b.saveAndApplyKeys(next, keys); err != nil {
+		if refused := (*policy.BitcoinKeyError)(nil); errors.As(err, &refused) {
+			refuse(refused.Error())
+			return
+		}
 		b.fail(w, sid, err)
 		return
 	}
@@ -146,5 +279,9 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 		b.fail(w, sid, fmt.Errorf("the access was granted, but the request could not be removed from the queue: %w", err))
 		return
 	}
-	http.Redirect(w, r, "/access?done=approved", http.StatusSeeOther)
+	done := "approved"
+	if waiting {
+		done = "approved-waiting"
+	}
+	http.Redirect(w, r, "/access?done="+done, http.StatusSeeOther)
 }

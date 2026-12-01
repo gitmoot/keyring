@@ -1,6 +1,7 @@
 package requests
 
 import (
+	"math/rand/v2"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -110,5 +111,111 @@ func TestUnknownServiceSuggestsVisibleOnes(t *testing.T) {
 	err := Check(Request{Role: "newbot", Services: []string{"cloudflare-workers-ai"}, Fingerprint: strings.Repeat("a", 64)}, access)
 	if err == nil || !strings.Contains(err.Error(), `unknown service "cloudflare-workers-ai" (did you mean cloudflare-vcf?)`) || strings.Contains(err.Error(), "cloudflare-acme") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestCheckProposedServices(t *testing.T) {
+	propose := func(n NewService) Request { return Request{Role: "phobos", NewService: &n} }
+	ok := map[string]Request{
+		"bearer":              propose(NewService{Name: "echo", Base: "https://api.example.com/v1", Auth: "bearer"}),
+		"header":              propose(NewService{Name: "echo", Base: "https://api.example.com", Auth: "header", Header: "X-Api-Key"}),
+		"query":               propose(NewService{Name: "echo", Base: "https://api.example.com", Auth: "query", Param: "key"}),
+		"scheme":              propose(NewService{Name: "echo", Base: "https://api.example.com", Auth: "bearer", Scheme: "Token"}),
+		"new agent, too":      {Role: "adstudio", Fingerprint: fpA, NewService: &NewService{Name: "echo", Base: "https://api.example.com", Auth: "bearer"}},
+		"with other services": {Role: "phobos", Services: []string{"api"}, NewService: &NewService{Name: "echo", Base: "https://api.example.com", Auth: "bearer"}},
+	}
+	for name, r := range ok {
+		if err := Check(r, access()); err != nil {
+			t.Errorf("%s refused: %v", name, err)
+		}
+	}
+	bad := map[string]Request{
+		"name taken":         propose(NewService{Name: "api", Base: "https://api.example.com", Auth: "bearer"}),
+		"bad name":           propose(NewService{Name: "Echo", Base: "https://api.example.com", Auth: "bearer"}),
+		"no base":            propose(NewService{Name: "echo", Auth: "bearer"}),
+		"base not a URL":     propose(NewService{Name: "echo", Base: "api.example.com", Auth: "bearer"}),
+		"sign-only auth":     propose(NewService{Name: "echo", Base: "https://api.example.com", Auth: "ed25519-sign"}),
+		"gcloud auth":        propose(NewService{Name: "echo", Base: "https://www.googleapis.com", Auth: "gcloud"}),
+		"header auth, none":  propose(NewService{Name: "echo", Base: "https://api.example.com", Auth: "header"}),
+		"query auth, none":   propose(NewService{Name: "echo", Base: "https://api.example.com", Auth: "query"}),
+		"scheme with header": propose(NewService{Name: "echo", Base: "https://api.example.com", Auth: "header", Header: "X-Key", Scheme: "Token"}),
+	}
+	for name, r := range bad {
+		if err := Check(r, access()); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+func TestFileTellsProposalsApart(t *testing.T) {
+	s := Open(filepath.Join(t.TempDir(), "requests.json"))
+	file := func(base string) Request {
+		t.Helper()
+		r, err := s.File(Request{Role: "phobos", NewService: &NewService{Name: "echo", Base: base, Auth: "bearer"}}, access(), "x", now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	a, again, other := file("https://a.example.com"), file("https://a.example.com"), file("https://b.example.com")
+	if a.ID != again.ID {
+		t.Fatal("the same proposal was filed twice")
+	}
+	if other.ID == a.ID {
+		t.Fatal("a proposal for another server was merged into the first")
+	}
+	list, _ := s.Pending()
+	if len(list) != 2 || list[1].NewService == nil || list[1].NewService.Base != "https://b.example.com" {
+		t.Fatalf("stored: %+v", list)
+	}
+}
+
+// Every proposal Check accepts must save: approving it validates the whole
+// configuration, and a proposal that passed filing but fails there would sit
+// in the queue unapprovable. Seeded, so a failure reproduces.
+func TestAcceptedProposalsAlwaysValidate(t *testing.T) {
+	rng := rand.New(rand.NewPCG(216, 1))
+	pick := func(xs ...string) string { return xs[rng.IntN(len(xs))] }
+	accepted := 0
+	for i := 0; i < 400; i++ {
+		n := NewService{
+			Name:   pick("echo", "a", "my-api-2", "-x", "Echo", "api", strings.Repeat("a", 64), strings.Repeat("a", 65), ""),
+			Base:   pick("https://api.example.com", "https://api.example.com/v1/", "http://100.64.0.5:8080", "ftp://x", "https://", "api.example.com", "https://u:p@x.com", ""),
+			Auth:   pick("bearer", "header", "query", "gcloud", "ed25519-sign", "oauth2", ""),
+			Header: pick("", "X-Api-Key", "Authorization", "Host", "bad header", "Cookie"),
+			Param:  pick("", "key", "api_key", "bad param", "a&b"),
+			Scheme: pick("", "Token", "Key", "two words"),
+		}
+		if Check(Request{Role: "phobos", NewService: &n}, access()) != nil {
+			continue
+		}
+		accepted++
+		cfg := policy.Config{
+			Rules:      policy.Rules{Listen: "127.0.0.1:7701", AllowSources: []string{"127.0.0.1"}, AuditLog: "/tmp/audit.log"},
+			AccessList: policy.AccessList{Services: map[string]policy.Service{n.Name: n.Service("SOME_KEY")}},
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("accepted %+v but it does not validate: %v", n, err)
+		}
+		if n.SentAs() == "" {
+			t.Fatalf("accepted %+v with no description of how the key is sent", n)
+		}
+	}
+	if accepted == 0 {
+		t.Fatal("the generator produced no acceptable proposal")
+	}
+}
+
+func TestPlainWarnsOnlyWithoutHTTPS(t *testing.T) {
+	for base, plain := range map[string]bool{
+		"https://api.example.test": false,
+		"HTTPS://api.example.test": false,
+		"http://100.64.0.5:8080":   true,
+		"HTTP://api.example.test":  true,
+		"https-ish://api.example":  true,
+	} {
+		if got := (NewService{Base: base}).Plain(); got != plain {
+			t.Errorf("%s: Plain() = %v, want %v", base, got, plain)
+		}
 	}
 }

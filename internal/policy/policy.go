@@ -1216,56 +1216,8 @@ func (c *Config) Validate() error {
 		}
 		c.Services[name] = svc
 	}
-	for poolName, pool := range c.Services {
-		if !pool.KeyPool {
-			continue
-		}
-		// Every value of a pool's key may be sent upstream: none may be
-		// another service's key, unless that service pools the same key.
-		base := pool.Key
-		for name, svc := range c.Services {
-			if name == poolName || svc.KeyPool && svc.Key == base {
-				continue
-			}
-			for _, k := range svc.KeyNames() {
-				if k == base || strings.HasPrefix(k, base+".") {
-					return fmt.Errorf("service %s: the values of %s form a key pool and cannot also be used by %s", poolName, base, name)
-				}
-			}
-		}
-	}
-	for signerName, signer := range c.Services {
-		if !signer.SignOnly() {
-			continue
-		}
-		for name, svc := range c.Services {
-			if name != signerName && slices.Contains(svc.KeyNames(), signer.Key) {
-				return errors.New("a signing key cannot be shared with another service")
-			}
-		}
-	}
-	for oauthName, oauth := range c.Services {
-		if oauth.Auth != AuthOAuth2 {
-			continue
-		}
-		for name, svc := range c.Services {
-			// A refresh token goes only to the token endpoint: a service
-			// that sends its key upstream must not hold it, and services
-			// sharing it share one access token, so one OAuth client.
-			if name != oauthName && slices.Contains(svc.KeyNames(), oauth.Key) && (svc.Auth != AuthOAuth2 || !svc.OAuth2.Equal(oauth.OAuth2)) {
-				return errors.New("an oauth2 refresh token can be shared only by oauth2 services with the same oauth2 settings")
-			}
-			// A client secret is the key of no service (so no refresh
-			// token either, as svc ranges over every oauth2 service) and
-			// goes to one token endpoint only.
-			secret := oauth.OAuth2.ClientSecretKey
-			if secret != "" && (svc.Key == secret || svc.OAuth2 == nil && slices.Contains(svc.KeyNames(), secret)) {
-				return errors.New("an oauth2 client secret cannot be a service's key")
-			}
-			if secret != "" && svc.OAuth2 != nil && svc.OAuth2.ClientSecretKey == secret && svc.OAuth2.TokenURL != oauth.OAuth2.TokenURL {
-				return errors.New("an oauth2 client secret can be shared only by services with the same token_url")
-			}
-		}
+	if err := checkKeySharing(c.Services, c.NotifyTokenKey()); err != nil {
+		return err
 	}
 	// Every mainnet signature notifies the owner (#187): a mainnet service
 	// exists only with a channel to do it.
@@ -1278,16 +1230,6 @@ func (c *Config) Validate() error {
 		}
 		if mainnet != "" {
 			return fmt.Errorf("service %s signs on mainnet, which needs notify in the rules file (a signature notice channel; supported channels: %s) so every signature notifies the owner", mainnet, strings.Join(NotifyChannels, ", "))
-		}
-	} else {
-		// The notice token goes to the notice channel only.
-		token := c.Notify.TokenKey
-		for _, name := range slices.Sorted(maps.Keys(c.Services)) {
-			for _, k := range c.Services[name].KeyNames() {
-				if base, _ := store.SplitPart(k); base == token {
-					return fmt.Errorf("service %s: %s is the notify token and cannot be a service's key", name, token)
-				}
-			}
 		}
 	}
 	seen := map[string]string{}
@@ -1813,6 +1755,106 @@ func NewToken() (token, sha string, err error) {
 
 // ValidRoleName reports whether name may name a role (an agent).
 func ValidRoleName(name string) bool { return roleName.MatchString(name) }
+
+// CheckProposedService checks a service an agent proposes (#216): a valid
+// name and a proxy service sending one key as bearer, header or query. The
+// key is the owner's choice at approval, so a placeholder name stands in.
+func CheckProposedService(name string, svc Service) error {
+	if !serviceName.MatchString(name) || len(name) > 64 {
+		return fmt.Errorf("service %q: use lowercase letters, digits and -, at most 64 characters", name)
+	}
+	switch svc.Auth {
+	case AuthBearer, AuthHeader, AuthQuery:
+	default:
+		return fmt.Errorf("service %s: auth must be bearer, header or query", name)
+	}
+	svc.Key = "PROPOSED_KEY"
+	if err := svc.validate(); err != nil {
+		return fmt.Errorf("service %s: %w", name, err)
+	}
+	return nil
+}
+
+// CheckKeySharing is Validate's key-sharing check for services with svc
+// added as name (#216): key pools, signing keys, OAuth refresh tokens and
+// client secrets, and the notice token notifyToken ("" without notify). It
+// only reads; unlike Validate it changes nothing, so it may run against the
+// settings in force.
+func (a AccessList) CheckKeySharing(name string, svc Service, notifyToken string) error {
+	services := maps.Clone(a.Services)
+	if services == nil {
+		services = map[string]Service{}
+	}
+	services[name] = svc
+	return checkKeySharing(services, notifyToken)
+}
+
+// checkKeySharing refuses keys that services may not share; see
+// CheckKeySharing.
+func checkKeySharing(services map[string]Service, notifyToken string) error {
+	for poolName, pool := range services {
+		if !pool.KeyPool {
+			continue
+		}
+		// Every value of a pool's key may be sent upstream: none may be
+		// another service's key, unless that service pools the same key.
+		base := pool.Key
+		for name, svc := range services {
+			if name == poolName || svc.KeyPool && svc.Key == base {
+				continue
+			}
+			for _, k := range svc.KeyNames() {
+				if k == base || strings.HasPrefix(k, base+".") {
+					return fmt.Errorf("service %s: the values of %s form a key pool and cannot also be used by %s", poolName, base, name)
+				}
+			}
+		}
+	}
+	for signerName, signer := range services {
+		if !signer.SignOnly() {
+			continue
+		}
+		for name, svc := range services {
+			if name != signerName && slices.Contains(svc.KeyNames(), signer.Key) {
+				return errors.New("a signing key cannot be shared with another service")
+			}
+		}
+	}
+	for oauthName, oauth := range services {
+		if oauth.Auth != AuthOAuth2 {
+			continue
+		}
+		for name, svc := range services {
+			// A refresh token goes only to the token endpoint: a service
+			// that sends its key upstream must not hold it, and services
+			// sharing it share one access token, so one OAuth client.
+			if name != oauthName && slices.Contains(svc.KeyNames(), oauth.Key) && (svc.Auth != AuthOAuth2 || !svc.OAuth2.Equal(oauth.OAuth2)) {
+				return errors.New("an oauth2 refresh token can be shared only by oauth2 services with the same oauth2 settings")
+			}
+			// A client secret is the key of no service (so no refresh
+			// token either, as svc ranges over every oauth2 service) and
+			// goes to one token endpoint only.
+			secret := oauth.OAuth2.ClientSecretKey
+			if secret != "" && (svc.Key == secret || svc.OAuth2 == nil && slices.Contains(svc.KeyNames(), secret)) {
+				return errors.New("an oauth2 client secret cannot be a service's key")
+			}
+			if secret != "" && svc.OAuth2 != nil && svc.OAuth2.ClientSecretKey == secret && svc.OAuth2.TokenURL != oauth.OAuth2.TokenURL {
+				return errors.New("an oauth2 client secret can be shared only by services with the same token_url")
+			}
+		}
+	}
+	if notifyToken != "" {
+		// The notice token goes to the notice channel only.
+		for _, name := range slices.Sorted(maps.Keys(services)) {
+			for _, k := range services[name].KeyNames() {
+				if base, _ := store.SplitPart(k); base == notifyToken {
+					return fmt.Errorf("service %s: %s is the notify token and cannot be a service's key", name, notifyToken)
+				}
+			}
+		}
+	}
+	return nil
+}
 
 // defaultMethods are the methods a grant without "methods" allows.
 var defaultMethods = []string{"GET", "HEAD", "POST"}

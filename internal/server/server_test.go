@@ -657,6 +657,9 @@ func TestAccessRequestsAreFiledNotGranted(t *testing.T) {
 		"unknown service": `{"role":"x","fingerprint":"` + fp + `","services":["nope"]}`,
 		"not json":        `role=x`,
 		"trailing data":   `{"role":"x","fingerprint":"` + fp + `","services":["api"]} {}`,
+		// The owner picks a proposed service's key; an agent cannot.
+		"proposal names its key":   `{"role":"x","fingerprint":"` + fp + `","services":[],"new_service":{"name":"echo","base":"https://api.example.com","auth":"bearer","key":"API_KEY"}}`,
+		"proposal of a taken name": `{"role":"x","fingerprint":"` + fp + `","services":[],"new_service":{"name":"api","base":"https://api.example.com","auth":"bearer"}}`,
 	} {
 		if w := post(caller, bad); w.Code != http.StatusBadRequest {
 			t.Errorf("%s: %d, want 400", name, w.Code)
