@@ -60,7 +60,7 @@ const usage = `Usage:
   keyring request --upstream URL --role NAME --service S [--service S ...] [--project P ...] [--note TEXT] [--new TOKENS_DIR]
                                              ask the owner for full access to services (approved in the dashboard)
   keyring request --upstream URL --role NAME --new-service NAME --base URL --auth bearer|header|query
-        [--header NAME | --param NAME | --scheme WORD] [--test-path PATH] [--service S ...] [--note TEXT] [--new TOKENS_DIR]
+        [--header NAME | --param NAME | --scheme WORD] [--service S ...] [--note TEXT] [--new TOKENS_DIR]
                                              propose a new service; the owner picks its key when approving
   keyring services --role NAME [--relay http://127.0.0.1:7700] [--search TEXT] [--json]
                                              list or search the services (name, provider, kind, whether
@@ -111,7 +111,6 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.StringVar(&proposal.Header, "header", "", "request --new-service --auth header: the header carrying the key")
 	fs.StringVar(&proposal.Param, "param", "", "request --new-service --auth query: the query parameter carrying the key")
 	fs.StringVar(&proposal.Scheme, "scheme", "", "request --new-service --auth bearer: a scheme other than Bearer, e.g. Token")
-	fs.StringVar(&proposal.TestPath, "test-path", "", "request --new-service: a cheap GET path for checking the key (the service's test_path)")
 	relayURL := fs.String("relay", "http://127.0.0.1:7700", "services: the agent machine's relay")
 	search := fs.String("search", "", "services: words to look for in names, providers and projects")
 	asJSON := fs.Bool("json", false, "services: print the keyring's JSON answer")
@@ -250,7 +249,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		var newService *requests.NewService
 		if proposal != (requests.NewService{}) {
 			if proposal.Name == "" {
-				fmt.Fprintln(stderr, "keyring request: --base, --auth, --header, --param, --scheme and --test-path describe a --new-service NAME")
+				fmt.Fprintln(stderr, "keyring request: --base, --auth, --header, --param and --scheme describe a --new-service NAME")
 				return 2
 			}
 			newService = &proposal

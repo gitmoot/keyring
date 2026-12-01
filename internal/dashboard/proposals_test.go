@@ -2,6 +2,7 @@ package dashboard
 
 import (
 	"bytes"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -22,7 +23,7 @@ func (e *env) propose() requests.Request {
 	e.backend.Requests = requests.Open(filepath.Join(e.t.TempDir(), "requests.json"))
 	cfg := e.proxy.Config()
 	req, err := e.backend.Requests.File(requests.Request{Role: "phobos", Note: "transcripts",
-		NewService: &requests.NewService{Name: "echo", Base: cfg.Services["api"].Base, Auth: policy.AuthBearer, TestPath: "/v1/check"}},
+		NewService: &requests.NewService{Name: "echo", Base: cfg.Services["api"].Base, Auth: policy.AuthBearer}},
 		cfg.AccessList, "100.64.0.20", time.Now())
 	if err != nil {
 		e.t.Fatal(err)
@@ -71,7 +72,7 @@ func TestApprovingAProposedServiceWithAnExistingKey(t *testing.T) {
 		t.Fatalf("after approval: %d, upstream saw %q", code, e.seenAuth.Load())
 	}
 	svc := e.proxy.Config().Services["echo"]
-	if svc.Key != "API_KEY" || svc.TestPath != "/v1/check" {
+	if svc.Key != "API_KEY" || svc.Auth != policy.AuthBearer || svc.TestPath != "" {
 		t.Fatalf("service saved as %+v", svc)
 	}
 	if a := e.audit.String(); !strings.Contains(a, `"new_service":"echo"`) || !strings.Contains(a, `"new_service_key":"API_KEY"`) {
@@ -124,19 +125,36 @@ func TestTheKeyChooserOffersOnlyStoredKeys(t *testing.T) {
 	if err := e.backend.saveAndApply(next); err != nil {
 		t.Fatal(err)
 	}
-	for name, value := range map[string]string{"new": "value-of-new", noticeTokenKey: "notice-token"} {
+	for name, value := range map[string]string{"new": "value-of-new", noticeTokenKey: "notice-token", "LINEBREAK_KEY": "secret\n"} {
 		if err := store.Set(e.backend.StorePath, name, value); err != nil {
 			t.Fatal(err)
 		}
 	}
+	// An empty value: store.Set refuses one, but a hand-edited store loads.
+	keys, err := store.Load(e.backend.StorePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys["EMPTY_KEY"] = ""
+	raw, _ := json.Marshal(keys)
+	if err := os.WriteFile(e.backend.StorePath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	req := e.propose()
 	page := e.request("GET", "/access", nil).Body.String()
-	if !strings.Contains(page, `<option value="new">new</option>`) || strings.Contains(page, "MISSING_KEY") || strings.Contains(page, noticeTokenKey) {
-		t.Fatalf("chooser:\n%s", page)
+	if !strings.Contains(page, `<option value="new">new</option>`) {
+		t.Fatalf("chooser lacks the stored key new:\n%s", page)
+	}
+	for _, hidden := range []string{"MISSING_KEY", noticeTokenKey, "EMPTY_KEY", "LINEBREAK_KEY"} {
+		if strings.Contains(page, hidden) {
+			t.Fatalf("chooser offers %s:\n%s", hidden, page)
+		}
 	}
 	for _, form := range []url.Values{
 		{"key": {"MISSING_KEY"}},
 		{"key": {noticeTokenKey}},
+		{"key": {"EMPTY_KEY"}},
+		{"key": {"LINEBREAK_KEY"}},
 		{"key": {"+new"}, "new_key": {"MISSING_KEY"}},
 	} {
 		if w := e.approve(req, form); w.Code != http.StatusConflict {

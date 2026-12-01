@@ -10,6 +10,7 @@ import (
 
 	"github.com/gitmoot/keyring/internal/policy"
 	"github.com/gitmoot/keyring/internal/requests"
+	"github.com/gitmoot/keyring/internal/server"
 	"github.com/gitmoot/keyring/internal/store"
 )
 
@@ -45,35 +46,44 @@ var requestNotices = map[string]string{
 // key name, so no stored key can submit the same value.
 const newKeyChoice = "+new"
 
-// proposedKeyChoices are the keys a proposed service may send: names that
-// hold a stored value in keys, without the relay's notice token. A name a
-// service only waits for, or the bare name of a key with several values,
-// would leave the new service failing while the owner is told it works.
-func (b *Backend) proposedKeyChoices(keys map[string]string) []string {
-	out := make([]string, 0, len(keys))
+// proposableKey reports whether the stored key name, holding value, may be
+// picked for the proposed service: not the relay's notice token, not
+// empty, and, sent in a header, free of line breaks and control characters
+// (server.HeaderSafe), so approving never yields a service whose every call
+// fails before it is sent. A name a service only waits for, or the bare name
+// of a key with several values, is not in the store and never offered.
+func (b *Backend) proposableKey(svc *requests.NewService, name, value string) bool {
+	if n := b.rules().Notify; n != nil && name == n.TokenKey {
+		return false
+	}
+	return value != "" && (svc.Auth == policy.AuthQuery || server.HeaderSafe(value))
+}
+
+// proposedKeyChoices is the chooser of the proposed service svc.
+func (b *Backend) proposedKeyChoices(svc *requests.NewService, keys map[string]string) []string {
+	var out []string
 	for _, name := range slices.Sorted(maps.Keys(keys)) {
-		if n := b.rules().Notify; n != nil && name == n.TokenKey {
-			continue
+		if b.proposableKey(svc, name, keys[name]) {
+			out = append(out, name)
 		}
-		out = append(out, name)
 	}
 	return out
 }
 
-// proposedKey is the key the owner picked for a proposed service: a stored
-// key from the chooser, or the name of a new key to add later that no
-// stored key or other service uses.
-func (b *Backend) proposedKey(r *http.Request, keys map[string]string, access policy.AccessList) (name string, waiting bool, msg string) {
+// proposedKey is the key the owner picked for the proposed service svc: a
+// stored key from its chooser, or the name of a new key to add later that
+// no stored key or other service uses.
+func (b *Backend) proposedKey(r *http.Request, svc *requests.NewService, keys map[string]string, access policy.AccessList) (name string, waiting bool, msg string) {
 	choice := r.PostFormValue("key")
 	if choice != newKeyChoice {
-		if !slices.Contains(b.proposedKeyChoices(keys), choice) {
+		if value, stored := keys[choice]; !stored || !b.proposableKey(svc, choice, value) {
 			return "", false, "pick the key the new service sends, or a name for a key you add later."
 		}
 		return choice, false, ""
 	}
 	name = strings.TrimSpace(r.PostFormValue("new_key"))
 	if base, part := store.SplitPart(name); part != "" || !store.ValidName(base) {
-		return "", false, "name the key to add later with letters, digits and _, starting with a letter, like EXAMPLE_API_KEY."
+		return "", false, "name the key to add later with letters, digits and _, starting with a letter or _, like EXAMPLE_API_KEY."
 	}
 	for stored := range keys {
 		if base, _ := store.SplitPart(stored); base == name {
@@ -200,7 +210,7 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 	}
 	waiting := false
 	if s := req.NewService; s != nil {
-		key, wait, msg := b.proposedKey(r, keys, next)
+		key, wait, msg := b.proposedKey(r, s, keys, next)
 		if msg != "" {
 			refuse(msg)
 			return

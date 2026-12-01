@@ -269,27 +269,29 @@ func (b *Backend) accessPage(w http.ResponseWriter, r *http.Request, sid string)
 			mainnet[name] = true
 		}
 	}
-	// A proposed service's card lets the owner pick its key (#216). A store
-	// that cannot be read is reported; the agents and requests still show.
-	var keyMenu []string
+	// A proposed service's card lets the owner pick its key (#216): each
+	// card lists the stored keys that service can send. A store that cannot
+	// be read is reported; the agents and requests still show.
+	keyMenu := map[string][]string{}
 	suggest := map[string]string{}
+	var keys map[string]string
 	for _, p := range pending {
-		if p.NewService != nil {
-			suggest[p.ID] = suggestedKey(p.NewService.Name)
+		if p.NewService == nil {
+			continue
 		}
-	}
-	if len(suggest) > 0 {
-		keys, err := store.Load(b.StorePath)
-		if err != nil && errMsg == "" {
-			errMsg = "Keys cannot be read for the proposed services: " + err.Error()
+		if keys == nil {
+			if keys, err = store.Load(b.StorePath); err != nil && errMsg == "" {
+				errMsg = "Keys cannot be read for the proposed services: " + err.Error()
+			}
 		}
-		keyMenu = b.proposedKeyChoices(keys)
+		suggest[p.ID] = suggestedKey(p.NewService.Name)
+		keyMenu[p.ID] = b.proposedKeyChoices(p.NewService, keys)
 	}
 	b.render(w, http.StatusOK, "access", sid, map[string]any{
 		"Services": services, "Rows": rows, "Notice": notice, "Requests": pending, "Error": errMsg, "Columns": cols,
 		"Project": project, "ProjectFilters": projectChips, "Mainnet": mainnet,
 		"MainnetMaxTx": policy.BitcoinMainnetMaxSatsPerTx, "MainnetMaxDay": policy.BitcoinMainnetMaxSatsPerDay,
-		"KeyMenu": keyMenu, "KeySuggest": suggest,
+		"KeyMenu": keyMenu, "KeySuggest": suggest, "NewKeyChoice": newKeyChoice,
 	})
 }
 

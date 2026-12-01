@@ -117,7 +117,7 @@ func TestUnknownServiceSuggestsVisibleOnes(t *testing.T) {
 func TestCheckProposedServices(t *testing.T) {
 	propose := func(n NewService) Request { return Request{Role: "phobos", NewService: &n} }
 	ok := map[string]Request{
-		"bearer":              propose(NewService{Name: "echo", Base: "https://api.example.com/v1", Auth: "bearer", TestPath: "/models"}),
+		"bearer":              propose(NewService{Name: "echo", Base: "https://api.example.com/v1", Auth: "bearer"}),
 		"header":              propose(NewService{Name: "echo", Base: "https://api.example.com", Auth: "header", Header: "X-Api-Key"}),
 		"query":               propose(NewService{Name: "echo", Base: "https://api.example.com", Auth: "query", Param: "key"}),
 		"scheme":              propose(NewService{Name: "echo", Base: "https://api.example.com", Auth: "bearer", Scheme: "Token"}),
@@ -139,7 +139,6 @@ func TestCheckProposedServices(t *testing.T) {
 		"header auth, none":  propose(NewService{Name: "echo", Base: "https://api.example.com", Auth: "header"}),
 		"query auth, none":   propose(NewService{Name: "echo", Base: "https://api.example.com", Auth: "query"}),
 		"scheme with header": propose(NewService{Name: "echo", Base: "https://api.example.com", Auth: "header", Header: "X-Key", Scheme: "Token"}),
-		"test path escapes":  propose(NewService{Name: "echo", Base: "https://api.example.com", Auth: "bearer", TestPath: "/../admin"}),
 	}
 	for name, r := range bad {
 		if err := Check(r, access()); err == nil {
@@ -180,13 +179,12 @@ func TestAcceptedProposalsAlwaysValidate(t *testing.T) {
 	accepted := 0
 	for i := 0; i < 400; i++ {
 		n := NewService{
-			Name:     pick("echo", "a", "my-api-2", "-x", "Echo", "api", strings.Repeat("a", 64), strings.Repeat("a", 65), ""),
-			Base:     pick("https://api.example.com", "https://api.example.com/v1/", "http://100.64.0.5:8080", "ftp://x", "https://", "api.example.com", "https://u:p@x.com", ""),
-			Auth:     pick("bearer", "header", "query", "gcloud", "ed25519-sign", "oauth2", ""),
-			Header:   pick("", "X-Api-Key", "Authorization", "Host", "bad header", "Cookie"),
-			Param:    pick("", "key", "api_key", "bad param", "a&b"),
-			Scheme:   pick("", "Token", "Key", "two words"),
-			TestPath: pick("", "/models", "/v1?x=1", "models", "/../x", "/a%2e"),
+			Name:   pick("echo", "a", "my-api-2", "-x", "Echo", "api", strings.Repeat("a", 64), strings.Repeat("a", 65), ""),
+			Base:   pick("https://api.example.com", "https://api.example.com/v1/", "http://100.64.0.5:8080", "ftp://x", "https://", "api.example.com", "https://u:p@x.com", ""),
+			Auth:   pick("bearer", "header", "query", "gcloud", "ed25519-sign", "oauth2", ""),
+			Header: pick("", "X-Api-Key", "Authorization", "Host", "bad header", "Cookie"),
+			Param:  pick("", "key", "api_key", "bad param", "a&b"),
+			Scheme: pick("", "Token", "Key", "two words"),
 		}
 		if Check(Request{Role: "phobos", NewService: &n}, access()) != nil {
 			continue

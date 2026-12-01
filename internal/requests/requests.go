@@ -54,20 +54,22 @@ type Request struct {
 
 // NewService is a service an agent proposes: where calls go and how the key
 // is sent. Which key is sent is never the agent's choice: the owner picks an
-// existing key, or a name for a key added later, when approving.
+// existing key, or a name for a key added later, when approving. A test
+// path is not part of it: the key page's Test picks among a shared key's
+// services, so an agent's path would not reliably test this one; the owner
+// sets it on the service page.
 type NewService struct {
-	Name     string `json:"name"`
-	Base     string `json:"base"`
-	Auth     string `json:"auth"`
-	Header   string `json:"header,omitempty"`
-	Param    string `json:"param,omitempty"`
-	Scheme   string `json:"scheme,omitempty"`
-	TestPath string `json:"test_path,omitempty"`
+	Name   string `json:"name"`
+	Base   string `json:"base"`
+	Auth   string `json:"auth"`
+	Header string `json:"header,omitempty"`
+	Param  string `json:"param,omitempty"`
+	Scheme string `json:"scheme,omitempty"`
 }
 
 // Service is the service to add, sending key.
 func (n NewService) Service(key string) policy.Service {
-	return policy.Service{Base: n.Base, Key: key, Auth: n.Auth, Header: n.Header, Param: n.Param, Scheme: n.Scheme, TestPath: n.TestPath}
+	return policy.Service{Base: n.Base, Key: key, Auth: n.Auth, Header: n.Header, Param: n.Param, Scheme: n.Scheme}
 }
 
 // SentAs says how the key is sent, for the owner's approval card.

@@ -252,9 +252,9 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 <p class="reqtitle">{{if .Fingerprint}}New agent <b>{{.Role}}</b>{{else}}More access for <b>{{.Role}}</b>{{end}}</p>
 {{if .Services}}<p>Full access to {{range $i, $s := .Services}}{{if $i}}, {{end}}<span class="chip">{{$s}}</span>{{end}}</p>{{end}}
 {{with .NewService}}<p>A new service <b>{{.Name}}</b>, with full access to it</p>
-<p>Calls go to <code>{{.Base}}</code>; the key is sent as {{.SentAs}}{{with .TestPath}}; test path <code>{{.}}</code>{{end}}.</p>
+<p>Calls go to <code>{{.Base}}</code>; the key is sent as {{.SentAs}}.</p>
 {{if .Plain}}<p class="warnbox">This address is not HTTPS: the key would cross the network unencrypted.</p>{{end}}
-<div class="two"><label>Key it sends (to {{.Base}})<select name="key"><option value="+new" selected>A new key, added later</option>{{range $.KeyMenu}}<option value="{{.}}">{{.}}</option>{{end}}</select></label>
+<div class="two"><label>Key it sends (to {{.Base}})<select name="key"><option value="{{$.NewKeyChoice}}" selected>A new key, added later</option>{{range index $.KeyMenu $rq.ID}}<option value="{{.}}">{{.}}</option>{{end}}</select></label>
 <label>Name of the new key<input name="new_key" value="{{index $.KeySuggest $rq.ID}}" autocomplete="off" spellcheck="false" autocapitalize="none"></label></div>
 <p class="hint">Pick an existing key only if it belongs to this server: it is sent there on every call.</p>{{end}}
 {{if .Projects}}<p>Full access to the whole project{{if gt (len .Projects) 1}}s{{end}} {{range $i, $p := .Projects}}{{if $i}}, {{end}}<a class="chip" href="/projects/{{$p}}">{{$p}}</a>{{end}}, services added later included</p>
