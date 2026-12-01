@@ -270,11 +270,12 @@ func (b *Backend) accessPage(w http.ResponseWriter, r *http.Request, sid string)
 		}
 	}
 	// A proposed service's card lets the owner pick its key (#216): each
-	// card lists the stored keys that fit that service (keyFits validates
-	// the service with each key, so menus differ between proposals). A store
-	// that cannot be read is reported once; the agents and requests show.
+	// card lists the stored keys that fit that service (keyFits, read-only
+	// checks; sharing rules depend on the whole service, so menus are per
+	// proposal). A store that cannot be read is reported once; the agents
+	// and requests still show. A name taken since filing offers no key.
 	keyMenu := map[string][]string{}
-	suggest := map[string]string{}
+	suggest, taken := map[string]string{}, map[string]bool{}
 	var keys map[string]string
 	loaded := false
 	for _, p := range pending {
@@ -288,13 +289,16 @@ func (b *Backend) accessPage(w http.ResponseWriter, r *http.Request, sid string)
 			}
 		}
 		suggest[p.ID] = suggestedKey(p.NewService.Name)
-		keyMenu[p.ID] = b.proposedKeyChoices(cfg.Rules, cfg.AccessList, keys, p.NewService)
+		keyMenu[p.ID] = proposedKeyChoices(cfg.AccessList, cfg.NotifyTokenKey(), keys, p.NewService)
+		if _, ok := cfg.Services[p.NewService.Name]; ok {
+			taken[p.ID] = true
+		}
 	}
 	b.render(w, http.StatusOK, "access", sid, map[string]any{
 		"Services": services, "Rows": rows, "Notice": notice, "Requests": pending, "Error": errMsg, "Columns": cols,
 		"Project": project, "ProjectFilters": projectChips, "Mainnet": mainnet,
 		"MainnetMaxTx": policy.BitcoinMainnetMaxSatsPerTx, "MainnetMaxDay": policy.BitcoinMainnetMaxSatsPerDay,
-		"KeyMenu": keyMenu, "KeySuggest": suggest, "NewKeyChoice": newKeyChoice,
+		"KeyMenu": keyMenu, "KeySuggest": suggest, "NewKeyChoice": newKeyChoice, "Taken": taken,
 	})
 }
 

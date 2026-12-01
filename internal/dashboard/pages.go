@@ -254,6 +254,7 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 {{with .NewService}}<p>A new service <b>{{.Name}}</b>, with full access to it</p>
 <p>Calls go to <code>{{.Base}}</code>; the key is sent as {{.SentAs}}.</p>
 {{if .Plain}}<p class="warnbox">This address is not HTTPS: the key would cross the network unencrypted.</p>{{end}}
+{{if index $.Taken $rq.ID}}<p class="warnbox">A service named {{.Name}} exists now, so this proposal cannot be approved: decline it.</p>{{end}}
 <div class="two"><label>Key it sends (to {{.Base}})<select name="key"><option value="{{$.NewKeyChoice}}" selected>A new key, added later</option>{{range index $.KeyMenu $rq.ID}}<option value="{{.}}">{{.}}</option>{{end}}</select></label>
 <label>Name of the new key<input name="new_key" value="{{index $.KeySuggest $rq.ID}}" autocomplete="off" spellcheck="false" autocapitalize="none"></label></div>
 <p class="hint">Pick an existing key only if it belongs to this server: it is sent there on every call.</p>{{end}}

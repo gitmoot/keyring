@@ -195,6 +195,31 @@ func TestAProposalForANameTakenSinceIsRefused(t *testing.T) {
 	if got := e.proxy.Config().Services["echo"].Base; got != "https://other.example.com" {
 		t.Fatalf("the existing service was replaced: base %s", got)
 	}
+	page := e.request("GET", "/access", nil).Body.String()
+	if !strings.Contains(page, "A service named echo exists now") || strings.Contains(page, `<option value="API_KEY">`) {
+		t.Fatalf("card for a taken name still offers keys:\n%s", page)
+	}
+}
+
+// A new key named like a stored key with one value that fits and one that
+// does not always points to the list, where the fitting value is.
+func TestAddLaterCollisionWithAMixedKeyPointsToTheList(t *testing.T) {
+	e := newEnv(t)
+	for name, value := range map[string]string{"MIX.good": "fine", "MIX.bad": "line\nbreak"} {
+		if err := store.Set(e.backend.StorePath, name, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	req := e.propose()
+	if page := e.request("GET", "/access", nil).Body.String(); !strings.Contains(page, `<option value="MIX.good">`) || strings.Contains(page, "MIX.bad") {
+		t.Fatalf("chooser:\n%s", page)
+	}
+	for i := 0; i < 20; i++ {
+		w := e.approve(req, url.Values{"key": {"+new"}, "new_key": {"MIX"}})
+		if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "from the list") {
+			t.Fatalf("try %d: %d %s", i, w.Code, w.Body.String())
+		}
+	}
 }
 
 // Broken key metadata does not hide the Agents page or its requests.

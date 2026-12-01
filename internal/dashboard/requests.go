@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/gitmoot/keyring/internal/bitcoin"
 	"github.com/gitmoot/keyring/internal/policy"
 	"github.com/gitmoot/keyring/internal/requests"
 	"github.com/gitmoot/keyring/internal/server"
@@ -47,38 +48,34 @@ var requestNotices = map[string]string{
 const newKeyChoice = "+new"
 
 // keyFits reports whether the stored key name may be picked for the
-// proposed service svc, given the rules and access list in force: a
-// non-empty value that, sent in a header, is free of line breaks and
-// control characters (server.HeaderSafe), and a configuration with the
-// service added that policy accepts (no OAuth token or client secret, no
-// notice token, no Bitcoin key: Config.Validate and CheckBitcoinChange, the
-// checks approval runs). So the chooser never offers what approval refuses,
-// and approving never yields a service whose every call fails before it is
-// sent. A name a service only waits for, or the bare name of a key with
-// several values, is not in the store and never offered.
-func (b *Backend) keyFits(rules policy.Rules, access policy.AccessList, keys map[string]string, svc *requests.NewService, name string) bool {
+// proposed service svc, given the access list in force and the notice
+// token key: a non-empty value that, sent in a header, is free of line
+// breaks and control characters (server.HeaderSafe), that is not a Bitcoin
+// private key, and that policy lets one more service share
+// (AccessList.CheckKeySharing: no OAuth refresh token or client secret, no
+// pooled or signing key, no notice token). These are the checks approval's
+// Validate and CheckBitcoinChange run for a plain bearer, header or query
+// service, so the chooser never offers what approval refuses, and approving
+// never yields a service whose every call fails before it is sent. All of
+// them only read. A name a service only waits for, or the bare name of a key
+// with several values, is not in the store and never offered.
+func keyFits(access policy.AccessList, notifyToken string, keys map[string]string, svc *requests.NewService, name string) bool {
 	value, stored := keys[name]
-	if !stored || value == "" || svc.Auth != policy.AuthQuery && !server.HeaderSafe(value) {
+	if !stored || value == "" || svc.Auth != policy.AuthQuery && !server.HeaderSafe(value) || bitcoin.IsKey(value) {
 		return false
 	}
-	with := access
-	with.Services = maps.Clone(access.Services)
-	if with.Services == nil {
-		with.Services = map[string]policy.Service{}
-	}
-	with.Services[svc.Name] = svc.Service(name)
-	with.Roles = maps.Clone(access.Roles)
-	if (&policy.Config{Rules: rules, AccessList: with}).Validate() != nil {
-		return false
-	}
-	return b.Proxy.CheckBitcoinChange(with, keys) == nil
+	return access.CheckKeySharing(svc.Name, svc.Service(name), notifyToken) == nil
 }
 
-// proposedKeyChoices is the chooser of the proposed service svc.
-func (b *Backend) proposedKeyChoices(rules policy.Rules, access policy.AccessList, keys map[string]string, svc *requests.NewService) []string {
+// proposedKeyChoices is the chooser of the proposed service svc; empty when
+// a service of that name exists by now (approval would refuse any key).
+func proposedKeyChoices(access policy.AccessList, notifyToken string, keys map[string]string, svc *requests.NewService) []string {
+	if _, taken := access.Services[svc.Name]; taken {
+		return nil
+	}
 	var out []string
 	for _, name := range slices.Sorted(maps.Keys(keys)) {
-		if b.keyFits(rules, access, keys, svc, name) {
+		if keyFits(access, notifyToken, keys, svc, name) {
 			out = append(out, name)
 		}
 	}
@@ -91,7 +88,7 @@ func (b *Backend) proposedKeyChoices(rules policy.Rules, access policy.AccessLis
 func (b *Backend) proposedKey(r *http.Request, svc *requests.NewService, keys map[string]string, access policy.AccessList) (name string, waiting bool, msg string) {
 	choice := r.PostFormValue("key")
 	if choice != newKeyChoice {
-		if !b.keyFits(b.rules(), access, keys, svc, choice) {
+		if !keyFits(access, b.notifyToken(), keys, svc, choice) {
 			return "", false, "pick the key the new service sends, or a name for a key you add later."
 		}
 		return choice, false, ""
@@ -100,13 +97,20 @@ func (b *Backend) proposedKey(r *http.Request, svc *requests.NewService, keys ma
 	if !store.ValidName(name) || strings.Contains(name, ".") {
 		return "", false, "name the key to add later with letters, digits and _, starting with a letter or _, like EXAMPLE_API_KEY."
 	}
+	// A key with several values may have one that fits and one that does
+	// not: the list is the guide whenever any value is in it.
+	exists, fits := false, false
 	for stored := range keys {
 		if base, _ := store.SplitPart(stored); base == name {
-			if b.keyFits(b.rules(), access, keys, svc, stored) {
-				return "", false, "a key named " + name + " exists: pick it from the list instead."
-			}
-			return "", false, "a key named " + name + " exists but this service cannot send it: give the new key another name."
+			exists = true
+			fits = fits || keyFits(access, b.notifyToken(), keys, svc, stored)
 		}
+	}
+	switch {
+	case exists && fits:
+		return "", false, "a key named " + name + " exists: pick it (or one of its values) from the list instead."
+	case exists:
+		return "", false, "a key named " + name + " exists but this service cannot send it: give the new key another name."
 	}
 	for svcName, other := range access.Services {
 		for _, k := range other.KeyNames() {
@@ -116,6 +120,14 @@ func (b *Backend) proposedKey(r *http.Request, svc *requests.NewService, keys ma
 		}
 	}
 	return name, true, ""
+}
+
+// notifyToken is the notice token's store key, "" without notify.
+func (b *Backend) notifyToken() string {
+	if n := b.rules().Notify; n != nil {
+		return n.TokenKey
+	}
+	return ""
 }
 
 // suggestedKey is the name offered for a proposed service's key; a key name
