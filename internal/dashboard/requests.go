@@ -3,6 +3,7 @@ package dashboard
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -40,33 +41,63 @@ var requestNotices = map[string]string{
 	"declined":         "Request declined.",
 }
 
-// proposedKey is the key the owner picked for a proposed service: an
-// existing key from the list, or the name of a key to add later.
-func (b *Backend) proposedKey(r *http.Request) (name string, waiting bool, msg string, err error) {
-	_, _, menu, err := b.keyChoices()
-	if err != nil {
-		return "", false, "", err
-	}
-	choice := r.PostFormValue("key")
-	if choice != "new" {
-		if choice == "" || !slices.Contains(menu, choice) {
-			return "", false, "pick the key the new service sends, or a name for a key you add later.", nil
+// newKeyChoice is the key chooser's "a new key, added later": not a valid
+// key name, so no stored key can submit the same value.
+const newKeyChoice = "+new"
+
+// proposedKeyChoices are the keys a proposed service may send: names that
+// hold a stored value in keys, without the relay's notice token. A name a
+// service only waits for, or the bare name of a key with several values,
+// would leave the new service failing while the owner is told it works.
+func (b *Backend) proposedKeyChoices(keys map[string]string) []string {
+	out := make([]string, 0, len(keys))
+	for _, name := range slices.Sorted(maps.Keys(keys)) {
+		if n := b.rules().Notify; n != nil && name == n.TokenKey {
+			continue
 		}
-		return choice, false, "", nil
+		out = append(out, name)
+	}
+	return out
+}
+
+// proposedKey is the key the owner picked for a proposed service: a stored
+// key from the chooser, or the name of a new key to add later that no
+// stored key or other service uses.
+func (b *Backend) proposedKey(r *http.Request, keys map[string]string, access policy.AccessList) (name string, waiting bool, msg string) {
+	choice := r.PostFormValue("key")
+	if choice != newKeyChoice {
+		if !slices.Contains(b.proposedKeyChoices(keys), choice) {
+			return "", false, "pick the key the new service sends, or a name for a key you add later."
+		}
+		return choice, false, ""
 	}
 	name = strings.TrimSpace(r.PostFormValue("new_key"))
 	if base, part := store.SplitPart(name); part != "" || !store.ValidName(base) {
-		return "", false, "name the key to add later with letters, digits and _, like EXAMPLE_API_KEY.", nil
+		return "", false, "name the key to add later with letters, digits and _, starting with a letter, like EXAMPLE_API_KEY."
 	}
-	if slices.Contains(menu, name) {
-		return "", false, "a key named " + name + " exists: pick it from the list instead.", nil
+	for stored := range keys {
+		if base, _ := store.SplitPart(stored); base == name {
+			return "", false, "a key named " + name + " exists: pick it from the list instead."
+		}
 	}
-	return name, true, "", nil
+	for svcName, svc := range access.Services {
+		for _, k := range svc.KeyNames() {
+			if base, _ := store.SplitPart(k); base == name {
+				return "", false, "service " + svcName + " already uses a key named " + name + ": give the new key another name."
+			}
+		}
+	}
+	return name, true, ""
 }
 
-// suggestedKey is the name offered for a proposed service's key.
+// suggestedKey is the name offered for a proposed service's key; a key name
+// starts with a letter, so 1password gives KEY_1PASSWORD_API_KEY.
 func suggestedKey(service string) string {
-	return strings.ToUpper(strings.ReplaceAll(service, "-", "_")) + "_API_KEY"
+	name := strings.ToUpper(strings.ReplaceAll(service, "-", "_")) + "_API_KEY"
+	if name[0] >= '0' && name[0] <= '9' {
+		name = "KEY_" + name
+	}
+	return name
 }
 
 func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid string) {
@@ -138,6 +169,13 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 		refuse(err.Error())
 		return
 	}
+	// One store snapshot: the key picked is checked against the values put
+	// in force.
+	keys, err := store.Load(b.StorePath)
+	if err != nil {
+		b.fail(w, sid, err)
+		return
+	}
 	role, exists := next.Roles[req.Role]
 	if !exists {
 		role = policy.Role{TokenSHA256: req.Fingerprint, Access: map[string]policy.Access{}}
@@ -162,17 +200,10 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 	}
 	waiting := false
 	if s := req.NewService; s != nil {
-		key, wait, msg, err := b.proposedKey(r)
-		if err != nil {
-			b.fail(w, sid, err)
-			return
-		}
+		key, wait, msg := b.proposedKey(r, keys, next)
 		if msg != "" {
 			refuse(msg)
 			return
-		}
-		if next.Services == nil {
-			next.Services = map[string]policy.Service{}
 		}
 		next.Services[s.Name] = s.Service(key)
 		role.Access[s.Name] = fullAccess()
@@ -191,7 +222,7 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 		return
 	}
 	// Saved first, so a failed save leaves the request pending as it was.
-	if err := b.saveAndApply(next); err != nil {
+	if err := b.saveAndApplyKeys(next, keys); err != nil {
 		if refused := (*policy.BitcoinKeyError)(nil); errors.As(err, &refused) {
 			refuse(refused.Error())
 			return

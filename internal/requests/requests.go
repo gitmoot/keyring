@@ -11,10 +11,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
 	"regexp"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -78,15 +78,15 @@ func (n NewService) SentAs() string {
 	case policy.AuthQuery:
 		return "query parameter " + n.Param
 	}
-	if n.Scheme != "" {
-		return "Authorization: " + n.Scheme
-	}
-	return "Authorization: Bearer"
+	return "Authorization: " + n.Service("").AuthorizationScheme()
 }
 
 // Plain reports a base that is not HTTPS: the key would cross the network
-// unencrypted.
-func (n NewService) Plain() bool { return !strings.HasPrefix(n.Base, "https://") }
+// unencrypted. The scheme is compared as parsed, so HTTPS:// counts.
+func (n NewService) Plain() bool {
+	u, err := url.Parse(n.Base)
+	return err != nil || u.Scheme != "https"
+}
 
 // Store is the requests file. Its methods are safe for concurrent use.
 type Store struct {

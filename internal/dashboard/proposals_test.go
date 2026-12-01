@@ -3,6 +3,7 @@ package dashboard
 import (
 	"bytes"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/gitmoot/keyring/internal/policy"
 	"github.com/gitmoot/keyring/internal/requests"
+	"github.com/gitmoot/keyring/internal/store"
 )
 
 // propose files phobos's proposal of service "echo" at the test API.
@@ -28,12 +30,18 @@ func (e *env) propose() requests.Request {
 	return req
 }
 
+func (e *env) approve(req requests.Request, form url.Values) *httptest.ResponseRecorder {
+	form.Set("answer", "approve")
+	form.Set("password", password)
+	return e.request("POST", "/requests/"+req.ID, form)
+}
+
 func TestApprovingAProposedServiceWithAnExistingKey(t *testing.T) {
 	e := newEnv(t)
 	req := e.propose()
 	page := e.request("GET", "/access", nil).Body.String()
 	for _, want := range []string{"A new service <b>echo</b>", e.proxy.Config().Services["api"].Base, "Authorization: Bearer",
-		"not HTTPS", `<option>API_KEY</option>`, `name="new_key" value="ECHO_API_KEY"`} {
+		"not HTTPS", `<option value="API_KEY">API_KEY</option>`, `name="new_key" value="ECHO_API_KEY"`} {
 		if !strings.Contains(page, want) {
 			t.Fatalf("request card lacks %q:\n%s", want, page)
 		}
@@ -41,8 +49,7 @@ func TestApprovingAProposedServiceWithAnExistingKey(t *testing.T) {
 	before, _ := os.ReadFile(e.proxy.Config().AccessFile)
 	// No key picked, or a key not in the list: refused, nothing changes.
 	for _, key := range []string{"", "OTHER_KEY"} {
-		w := e.request("POST", "/requests/"+req.ID, url.Values{"answer": {"approve"}, "password": {password}, "key": {key}})
-		if w.Code != http.StatusConflict {
+		if w := e.approve(req, url.Values{"key": {key}}); w.Code != http.StatusConflict {
 			t.Fatalf("approve with key %q: %d %s", key, w.Code, w.Header().Get("Location"))
 		}
 	}
@@ -55,8 +62,7 @@ func TestApprovingAProposedServiceWithAnExistingKey(t *testing.T) {
 	if code := e.call("DELETE", "/echo/x", token); code != http.StatusForbidden {
 		t.Fatalf("before approval: %d, want 403", code)
 	}
-	w := e.request("POST", "/requests/"+req.ID, url.Values{"answer": {"approve"}, "password": {password}, "key": {"API_KEY"}})
-	if w.Header().Get("Location") != "/access?done=approved" {
+	if w := e.approve(req, url.Values{"key": {"API_KEY"}}); w.Header().Get("Location") != "/access?done=approved" {
 		t.Fatalf("approve: %d %s", w.Code, w.Header().Get("Location"))
 	}
 	// Full access to the new service, which sends the picked key.
@@ -76,17 +82,17 @@ func TestApprovingAProposedServiceWithAnExistingKey(t *testing.T) {
 func TestApprovingAProposedServiceThatWaitsForItsKey(t *testing.T) {
 	e := newEnv(t)
 	req := e.propose()
-	approve := func(newKey string) *http.Response {
-		return e.request("POST", "/requests/"+req.ID, url.Values{"answer": {"approve"}, "password": {password}, "key": {"new"}, "new_key": {newKey}}).Result()
+	newKey := func(name string) *http.Response {
+		return e.approve(req, url.Values{"key": {"+new"}, "new_key": {name}}).Result()
 	}
 	// A name that is a stored key would send that key: it must be picked
 	// from the list, knowingly.
 	for _, name := range []string{"API_KEY", "bad name", "ECHO.part"} {
-		if r := approve(name); r.StatusCode != http.StatusConflict {
+		if r := newKey(name); r.StatusCode != http.StatusConflict {
 			t.Fatalf("new key %q: %d %s", name, r.StatusCode, r.Header.Get("Location"))
 		}
 	}
-	if r := approve("ECHO_API_KEY"); r.Header.Get("Location") != "/access?done=approved-waiting" {
+	if r := newKey("ECHO_API_KEY"); r.Header.Get("Location") != "/access?done=approved-waiting" {
 		t.Fatalf("approve: %d %s", r.StatusCode, r.Header.Get("Location"))
 	}
 	if page := e.request("GET", "/access?done=approved-waiting", nil).Body.String(); !strings.Contains(page, "works once you add its key") {
@@ -104,6 +110,48 @@ func TestApprovingAProposedServiceThatWaitsForItsKey(t *testing.T) {
 	}
 }
 
+// The chooser offers only keys with a stored value: a name another service
+// merely waits for would leave the new service failing (and sharing that
+// key once it is added), and the relay's notice token is not an API key.
+// A stored key named "new" is a key like any other.
+func TestTheKeyChooserOffersOnlyStoredKeys(t *testing.T) {
+	e := newEnv(t)
+	next, err := policy.LoadAccess(e.proxy.Config().AccessFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next.Services["other"] = policy.Service{Base: "https://other.example.com", Key: "MISSING_KEY", Auth: policy.AuthBearer}
+	if err := e.backend.saveAndApply(next); err != nil {
+		t.Fatal(err)
+	}
+	for name, value := range map[string]string{"new": "value-of-new", noticeTokenKey: "notice-token"} {
+		if err := store.Set(e.backend.StorePath, name, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	req := e.propose()
+	page := e.request("GET", "/access", nil).Body.String()
+	if !strings.Contains(page, `<option value="new">new</option>`) || strings.Contains(page, "MISSING_KEY") || strings.Contains(page, noticeTokenKey) {
+		t.Fatalf("chooser:\n%s", page)
+	}
+	for _, form := range []url.Values{
+		{"key": {"MISSING_KEY"}},
+		{"key": {noticeTokenKey}},
+		{"key": {"+new"}, "new_key": {"MISSING_KEY"}},
+	} {
+		if w := e.approve(req, form); w.Code != http.StatusConflict {
+			t.Fatalf("approve with %v: %d %s", form, w.Code, w.Header().Get("Location"))
+		}
+	}
+	if w := e.approve(req, url.Values{"key": {"new"}, "new_key": {"ECHO_API_KEY"}}); w.Header().Get("Location") != "/access?done=approved" {
+		t.Fatalf("approve with the stored key new: %d %s", w.Code, w.Header().Get("Location"))
+	}
+	e.seenAuth.Store("")
+	if code := e.call("GET", "/echo/x", token); code != 200 || e.seenAuth.Load() != "Bearer value-of-new" {
+		t.Fatalf("after approval: %d, upstream saw %q", code, e.seenAuth.Load())
+	}
+}
+
 func TestAProposalForANameTakenSinceIsRefused(t *testing.T) {
 	e := newEnv(t)
 	req := e.propose()
@@ -116,11 +164,31 @@ func TestAProposalForANameTakenSinceIsRefused(t *testing.T) {
 	if err := e.backend.saveAndApply(next); err != nil {
 		t.Fatal(err)
 	}
-	w := e.request("POST", "/requests/"+req.ID, url.Values{"answer": {"approve"}, "password": {password}, "key": {"API_KEY"}})
+	w := e.approve(req, url.Values{"key": {"API_KEY"}})
 	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "exists already") {
 		t.Fatalf("approve over a taken name: %d %s", w.Code, w.Body.String())
 	}
 	if got := e.proxy.Config().Services["echo"].Base; got != "https://other.example.com" {
 		t.Fatalf("the existing service was replaced: base %s", got)
+	}
+}
+
+// Broken key metadata does not hide the Agents page or its requests.
+func TestAPendingProposalKeepsTheAgentsPageUpWithBrokenKeyMetadata(t *testing.T) {
+	e := newEnv(t)
+	if err := os.WriteFile(e.backend.MetaPath, []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.propose()
+	if w := e.request("GET", "/access", nil); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "A new service <b>echo</b>") {
+		t.Fatalf("/access with a proposal and broken key metadata: %d", w.Code)
+	}
+}
+
+func TestSuggestedKeyNamesAreValid(t *testing.T) {
+	for _, svc := range []string{"echo", "my-api", "1password", "9"} {
+		if name := suggestedKey(svc); !store.ValidName(name) {
+			t.Errorf("%s: suggested %q is not a valid key name", svc, name)
+		}
 	}
 }

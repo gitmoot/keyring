@@ -269,7 +269,8 @@ func (b *Backend) accessPage(w http.ResponseWriter, r *http.Request, sid string)
 			mainnet[name] = true
 		}
 	}
-	// A proposed service's card lets the owner pick its key (#216).
+	// A proposed service's card lets the owner pick its key (#216). A store
+	// that cannot be read is reported; the agents and requests still show.
 	var keyMenu []string
 	suggest := map[string]string{}
 	for _, p := range pending {
@@ -278,10 +279,11 @@ func (b *Backend) accessPage(w http.ResponseWriter, r *http.Request, sid string)
 		}
 	}
 	if len(suggest) > 0 {
-		if _, _, keyMenu, err = b.keyChoices(); err != nil {
-			b.fail(w, sid, err)
-			return
+		keys, err := store.Load(b.StorePath)
+		if err != nil && errMsg == "" {
+			errMsg = "Keys cannot be read for the proposed services: " + err.Error()
 		}
+		keyMenu = b.proposedKeyChoices(keys)
 	}
 	b.render(w, http.StatusOK, "access", sid, map[string]any{
 		"Services": services, "Rows": rows, "Notice": notice, "Requests": pending, "Error": errMsg, "Columns": cols,

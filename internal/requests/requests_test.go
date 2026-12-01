@@ -207,3 +207,17 @@ func TestAcceptedProposalsAlwaysValidate(t *testing.T) {
 		t.Fatal("the generator produced no acceptable proposal")
 	}
 }
+
+func TestPlainWarnsOnlyWithoutHTTPS(t *testing.T) {
+	for base, plain := range map[string]bool{
+		"https://api.example.test": false,
+		"HTTPS://api.example.test": false,
+		"http://100.64.0.5:8080":   true,
+		"HTTP://api.example.test":  true,
+		"https-ish://api.example":  true,
+	} {
+		if got := (NewService{Base: base}).Plain(); got != plain {
+			t.Errorf("%s: Plain() = %v, want %v", base, got, plain)
+		}
+	}
+}

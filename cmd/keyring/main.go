@@ -111,7 +111,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.StringVar(&proposal.Header, "header", "", "request --new-service --auth header: the header carrying the key")
 	fs.StringVar(&proposal.Param, "param", "", "request --new-service --auth query: the query parameter carrying the key")
 	fs.StringVar(&proposal.Scheme, "scheme", "", "request --new-service --auth bearer: a scheme other than Bearer, e.g. Token")
-	fs.StringVar(&proposal.TestPath, "test-path", "", "request --new-service: a GET path the dashboard's Test button calls")
+	fs.StringVar(&proposal.TestPath, "test-path", "", "request --new-service: a cheap GET path for checking the key (the service's test_path)")
 	relayURL := fs.String("relay", "http://127.0.0.1:7700", "services: the agent machine's relay")
 	search := fs.String("search", "", "services: words to look for in names, providers and projects")
 	asJSON := fs.Bool("json", false, "services: print the keyring's JSON answer")
