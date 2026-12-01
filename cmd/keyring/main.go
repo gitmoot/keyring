@@ -59,6 +59,9 @@ const usage = `Usage:
   keyring new-token                          make a role token and its hash for the rules file
   keyring request --upstream URL --role NAME --service S [--service S ...] [--project P ...] [--note TEXT] [--new TOKENS_DIR]
                                              ask the owner for full access to services (approved in the dashboard)
+  keyring request --upstream URL --role NAME --new-service NAME --base URL --auth bearer|header|query
+        [--header NAME | --param NAME | --scheme WORD] [--test-path PATH] [--service S ...] [--note TEXT] [--new TOKENS_DIR]
+                                             propose a new service; the owner picks its key when approving
   keyring services --role NAME [--relay http://127.0.0.1:7700] [--search TEXT] [--json]
                                              list or search the services (name, provider, kind, whether
                                              the role may use them and how); without --role, --upstream URL
@@ -101,6 +104,14 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.Var(&services, "service", "request: a service to get full access to (repeat)")
 	fs.Var(&projects, "project", "request: a whole project to get full access to, services added later included (repeat)")
 	note := fs.String("note", "", "request: why, shown to the owner")
+	var proposal requests.NewService
+	fs.StringVar(&proposal.Name, "new-service", "", "request: propose a new service with this name")
+	fs.StringVar(&proposal.Base, "base", "", "request --new-service: the API's URL, e.g. https://api.example.com/v1")
+	fs.StringVar(&proposal.Auth, "auth", "", "request --new-service: how the key is sent: bearer, header or query")
+	fs.StringVar(&proposal.Header, "header", "", "request --new-service --auth header: the header carrying the key")
+	fs.StringVar(&proposal.Param, "param", "", "request --new-service --auth query: the query parameter carrying the key")
+	fs.StringVar(&proposal.Scheme, "scheme", "", "request --new-service --auth bearer: a scheme other than Bearer, e.g. Token")
+	fs.StringVar(&proposal.TestPath, "test-path", "", "request --new-service: a GET path the dashboard's Test button calls")
 	relayURL := fs.String("relay", "http://127.0.0.1:7700", "services: the agent machine's relay")
 	search := fs.String("search", "", "services: words to look for in names, providers and projects")
 	asJSON := fs.Bool("json", false, "services: print the keyring's JSON answer")
@@ -236,7 +247,15 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "keyring request: --upstream, --role and --service are required")
 			return 2
 		}
-		err = fileRequest(*upstream, *role, services, projects, *note, *newTokens, stdout)
+		var newService *requests.NewService
+		if proposal != (requests.NewService{}) {
+			if proposal.Name == "" {
+				fmt.Fprintln(stderr, "keyring request: --base, --auth, --header, --param, --scheme and --test-path describe a --new-service NAME")
+				return 2
+			}
+			newService = &proposal
+		}
+		err = fileRequest(*upstream, *role, services, projects, newService, *note, *newTokens, stdout)
 	case "services":
 		if fs.NArg() != 0 {
 			fmt.Fprintln(stderr, "keyring services: takes only flags")

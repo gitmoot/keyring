@@ -1,18 +1,23 @@
 package dashboard
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 
 	"github.com/gitmoot/keyring/internal/policy"
 	"github.com/gitmoot/keyring/internal/requests"
+	"github.com/gitmoot/keyring/internal/store"
 )
 
 // Access requests: agents file them at the keyring (server.RequestsPath);
 // the owner approves or declines each here. Approving gives the agent full
 // access to the services it named, creating it (with its own token's
-// fingerprint) when it is new.
+// fingerprint) when it is new. A request may propose a new service (#216):
+// approving adds it with the key the owner picks here, never one the agent
+// named, since the key goes wherever the service's base points.
 
 // fullAccess is what "give this agent this API" means: every method, every
 // path, no daily limit.
@@ -30,8 +35,38 @@ func (b *Backend) pendingRequests() ([]requests.Request, error) {
 }
 
 var requestNotices = map[string]string{
-	"approved": "Approved. The agent can call those APIs now.",
-	"declined": "Request declined.",
+	"approved":         "Approved. The agent can call those APIs now.",
+	"approved-waiting": "Approved. The new service works once you add its key on the Keys page.",
+	"declined":         "Request declined.",
+}
+
+// proposedKey is the key the owner picked for a proposed service: an
+// existing key from the list, or the name of a key to add later.
+func (b *Backend) proposedKey(r *http.Request) (name string, waiting bool, msg string, err error) {
+	_, _, menu, err := b.keyChoices()
+	if err != nil {
+		return "", false, "", err
+	}
+	choice := r.PostFormValue("key")
+	if choice != "new" {
+		if choice == "" || !slices.Contains(menu, choice) {
+			return "", false, "pick the key the new service sends, or a name for a key you add later.", nil
+		}
+		return choice, false, "", nil
+	}
+	name = strings.TrimSpace(r.PostFormValue("new_key"))
+	if base, part := store.SplitPart(name); part != "" || !store.ValidName(base) {
+		return "", false, "name the key to add later with letters, digits and _, like EXAMPLE_API_KEY.", nil
+	}
+	if slices.Contains(menu, name) {
+		return "", false, "a key named " + name + " exists: pick it from the list instead.", nil
+	}
+	return name, true, "", nil
+}
+
+// suggestedKey is the name offered for a proposed service's key.
+func suggestedKey(service string) string {
+	return strings.ToUpper(strings.ReplaceAll(service, "-", "_")) + "_API_KEY"
 }
 
 func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid string) {
@@ -79,6 +114,10 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 	if len(req.Projects) > 0 {
 		fields["projects"] = req.Projects
 	}
+	if s := req.NewService; s != nil {
+		fields["new_service"] = s.Name
+		fields["new_service_base"] = s.Base
+	}
 	if !approve {
 		if !take() {
 			return
@@ -121,6 +160,25 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 		}
 		role.Access[svc] = acc
 	}
+	waiting := false
+	if s := req.NewService; s != nil {
+		key, wait, msg, err := b.proposedKey(r)
+		if err != nil {
+			b.fail(w, sid, err)
+			return
+		}
+		if msg != "" {
+			refuse(msg)
+			return
+		}
+		if next.Services == nil {
+			next.Services = map[string]policy.Service{}
+		}
+		next.Services[s.Name] = s.Service(key)
+		role.Access[s.Name] = fullAccess()
+		fields["new_service_key"], fields["new_service_key_waiting"] = key, wait
+		waiting = wait
+	}
 	for _, p := range req.Projects {
 		if role.Projects == nil {
 			role.Projects = map[string]policy.Access{}
@@ -134,6 +192,10 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 	}
 	// Saved first, so a failed save leaves the request pending as it was.
 	if err := b.saveAndApply(next); err != nil {
+		if refused := (*policy.BitcoinKeyError)(nil); errors.As(err, &refused) {
+			refuse(refused.Error())
+			return
+		}
 		b.fail(w, sid, err)
 		return
 	}
@@ -146,5 +208,9 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 		b.fail(w, sid, fmt.Errorf("the access was granted, but the request could not be removed from the queue: %w", err))
 		return
 	}
-	http.Redirect(w, r, "/access?done=approved", http.StatusSeeOther)
+	done := "approved"
+	if waiting {
+		done = "approved-waiting"
+	}
+	http.Redirect(w, r, "/access?done="+done, http.StatusSeeOther)
 }

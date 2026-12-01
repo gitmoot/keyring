@@ -269,10 +269,25 @@ func (b *Backend) accessPage(w http.ResponseWriter, r *http.Request, sid string)
 			mainnet[name] = true
 		}
 	}
+	// A proposed service's card lets the owner pick its key (#216).
+	var keyMenu []string
+	suggest := map[string]string{}
+	for _, p := range pending {
+		if p.NewService != nil {
+			suggest[p.ID] = suggestedKey(p.NewService.Name)
+		}
+	}
+	if len(suggest) > 0 {
+		if _, _, keyMenu, err = b.keyChoices(); err != nil {
+			b.fail(w, sid, err)
+			return
+		}
+	}
 	b.render(w, http.StatusOK, "access", sid, map[string]any{
 		"Services": services, "Rows": rows, "Notice": notice, "Requests": pending, "Error": errMsg, "Columns": cols,
 		"Project": project, "ProjectFilters": projectChips, "Mainnet": mainnet,
 		"MainnetMaxTx": policy.BitcoinMainnetMaxSatsPerTx, "MainnetMaxDay": policy.BitcoinMainnetMaxSatsPerDay,
+		"KeyMenu": keyMenu, "KeySuggest": suggest,
 	})
 }
 

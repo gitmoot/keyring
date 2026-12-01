@@ -1814,6 +1814,25 @@ func NewToken() (token, sha string, err error) {
 // ValidRoleName reports whether name may name a role (an agent).
 func ValidRoleName(name string) bool { return roleName.MatchString(name) }
 
+// CheckProposedService checks a service an agent proposes (#216): a valid
+// name and a proxy service sending one key as bearer, header or query. The
+// key is the owner's choice at approval, so a placeholder name stands in.
+func CheckProposedService(name string, svc Service) error {
+	if !serviceName.MatchString(name) || len(name) > 64 {
+		return fmt.Errorf("service %q: use lowercase letters, digits and -, at most 64 characters", name)
+	}
+	switch svc.Auth {
+	case AuthBearer, AuthHeader, AuthQuery:
+	default:
+		return fmt.Errorf("service %s: auth must be bearer, header or query", name)
+	}
+	svc.Key = "PROPOSED_KEY"
+	if err := svc.validate(); err != nil {
+		return fmt.Errorf("service %s: %w", name, err)
+	}
+	return nil
+}
+
 // defaultMethods are the methods a grant without "methods" allows.
 var defaultMethods = []string{"GET", "HEAD", "POST"}
 

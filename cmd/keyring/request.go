@@ -17,20 +17,27 @@ import (
 
 	"github.com/gitmoot/keyring/internal/policy"
 	"github.com/gitmoot/keyring/internal/relay"
+	"github.com/gitmoot/keyring/internal/requests"
 	"github.com/gitmoot/keyring/internal/server"
 )
 
-// fileRequest asks the keyring for full access to services for role. With
-// tokensDir (a new agent), the role's token is made there if it is missing,
-// and only its SHA-256 is sent: the token never leaves this machine. The
-// owner approves the request in the dashboard.
-func fileRequest(upstream, role string, services, projects []string, note, tokensDir string, stdout io.Writer) error {
+// fileRequest asks the keyring for full access to services for role, and
+// with newService proposes a service to add. With tokensDir (a new agent),
+// the role's token is made there if it is missing, and only its SHA-256 is
+// sent: the token never leaves this machine. The owner approves the request
+// in the dashboard, and picks a proposed service's key there.
+func fileRequest(upstream, role string, services, projects []string, newService *requests.NewService, note, tokensDir string, stdout io.Writer) error {
 	u, err := relay.CheckUpstream(upstream)
 	if err != nil {
 		return err
 	}
-	if !policy.ValidRoleName(role) || len(services)+len(projects) == 0 {
-		return errors.New("give --role NAME and at least one --service or --project")
+	if !policy.ValidRoleName(role) || len(services)+len(projects) == 0 && newService == nil {
+		return errors.New("give --role NAME and at least one --service, --project or --new-service")
+	}
+	if newService != nil {
+		if err := policy.CheckProposedService(newService.Name, newService.Service("")); err != nil {
+			return err
+		}
 	}
 	if services == nil {
 		services = []string{}
@@ -38,6 +45,9 @@ func fileRequest(upstream, role string, services, projects []string, note, token
 	body := map[string]any{"role": role, "services": services}
 	if len(projects) > 0 {
 		body["projects"] = projects
+	}
+	if newService != nil {
+		body["new_service"] = newService
 	}
 	if note != "" {
 		body["note"] = note
@@ -69,6 +79,9 @@ func fileRequest(upstream, role string, services, projects []string, note, token
 	asked := append([]string(nil), services...)
 	for _, p := range projects {
 		asked = append(asked, "project "+p)
+	}
+	if newService != nil {
+		asked = append(asked, "new service "+newService.Name+" ("+newService.Base+")")
 	}
 	fmt.Fprintf(stdout, "request %s filed: %s for %s; the owner approves it under Agents in the dashboard\n", out.ID, strings.Join(asked, ", "), role)
 	return nil
