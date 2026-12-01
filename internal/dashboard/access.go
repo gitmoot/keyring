@@ -270,22 +270,25 @@ func (b *Backend) accessPage(w http.ResponseWriter, r *http.Request, sid string)
 		}
 	}
 	// A proposed service's card lets the owner pick its key (#216): each
-	// card lists the stored keys that service can send. A store that cannot
-	// be read is reported; the agents and requests still show.
+	// card lists the stored keys that fit that service (keyFits validates
+	// the service with each key, so menus differ between proposals). A store
+	// that cannot be read is reported once; the agents and requests show.
 	keyMenu := map[string][]string{}
 	suggest := map[string]string{}
 	var keys map[string]string
+	loaded := false
 	for _, p := range pending {
 		if p.NewService == nil {
 			continue
 		}
-		if keys == nil {
+		if !loaded {
+			loaded = true
 			if keys, err = store.Load(b.StorePath); err != nil && errMsg == "" {
 				errMsg = "Keys cannot be read for the proposed services: " + err.Error()
 			}
 		}
 		suggest[p.ID] = suggestedKey(p.NewService.Name)
-		keyMenu[p.ID] = b.proposedKeyChoices(p.NewService, keys)
+		keyMenu[p.ID] = b.proposedKeyChoices(cfg.Rules, cfg.AccessList, keys, p.NewService)
 	}
 	b.render(w, http.StatusOK, "access", sid, map[string]any{
 		"Services": services, "Rows": rows, "Notice": notice, "Requests": pending, "Error": errMsg, "Columns": cols,

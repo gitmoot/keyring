@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -218,7 +219,7 @@ func (s *Store) File(r Request, access policy.AccessList, from string, now time.
 		return Request{}, err
 	}
 	for _, p := range list {
-		if p.Role == r.Role && p.Fingerprint == r.Fingerprint && fmt.Sprint(p.Services) == fmt.Sprint(r.Services) && fmt.Sprint(p.Projects) == fmt.Sprint(r.Projects) && sameNewService(p.NewService, r.NewService) {
+		if p.Role == r.Role && p.Fingerprint == r.Fingerprint && slices.Equal(p.Services, r.Services) && slices.Equal(p.Projects, r.Projects) && sameNewService(p.NewService, r.NewService) {
 			return p, nil
 		}
 		if r.Fingerprint != "" && p.Role == r.Role && p.Fingerprint != r.Fingerprint {

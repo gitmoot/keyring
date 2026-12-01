@@ -88,7 +88,7 @@ func TestApprovingAProposedServiceThatWaitsForItsKey(t *testing.T) {
 	}
 	// A name that is a stored key would send that key: it must be picked
 	// from the list, knowingly.
-	for _, name := range []string{"API_KEY", "bad name", "ECHO.part"} {
+	for _, name := range []string{"API_KEY", "bad name", "ECHO.part", "ECHO."} {
 		if r := newKey(name); r.StatusCode != http.StatusConflict {
 			t.Fatalf("new key %q: %d %s", name, r.StatusCode, r.Header.Get("Location"))
 		}
@@ -122,10 +122,13 @@ func TestTheKeyChooserOffersOnlyStoredKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	next.Services["other"] = policy.Service{Base: "https://other.example.com", Key: "MISSING_KEY", Auth: policy.AuthBearer}
+	next.Services["mail"] = policy.Service{Base: "https://mail.example.com", Key: "MAIL_REFRESH", Auth: policy.AuthOAuth2,
+		OAuth2: &policy.OAuth2{TokenURL: "https://auth.example.com/token", ClientID: "client-id", ClientSecretKey: "MAIL_SECRET"}}
 	if err := e.backend.saveAndApply(next); err != nil {
 		t.Fatal(err)
 	}
-	for name, value := range map[string]string{"new": "value-of-new", noticeTokenKey: "notice-token", "LINEBREAK_KEY": "secret\n"} {
+	for name, value := range map[string]string{"new": "value-of-new", noticeTokenKey: "notice-token", noticeTokenKey + ".spare": "notice-token-2",
+		"LINEBREAK_KEY": "secret\n", "MAIL_REFRESH": "refresh-token", "MAIL_SECRET": "client-secret"} {
 		if err := store.Set(e.backend.StorePath, name, value); err != nil {
 			t.Fatal(err)
 		}
@@ -145,7 +148,7 @@ func TestTheKeyChooserOffersOnlyStoredKeys(t *testing.T) {
 	if !strings.Contains(page, `<option value="new">new</option>`) {
 		t.Fatalf("chooser lacks the stored key new:\n%s", page)
 	}
-	for _, hidden := range []string{"MISSING_KEY", noticeTokenKey, "EMPTY_KEY", "LINEBREAK_KEY"} {
+	for _, hidden := range []string{"MISSING_KEY", noticeTokenKey, "EMPTY_KEY", "LINEBREAK_KEY", "MAIL_REFRESH", "MAIL_SECRET"} {
 		if strings.Contains(page, hidden) {
 			t.Fatalf("chooser offers %s:\n%s", hidden, page)
 		}
@@ -153,6 +156,9 @@ func TestTheKeyChooserOffersOnlyStoredKeys(t *testing.T) {
 	for _, form := range []url.Values{
 		{"key": {"MISSING_KEY"}},
 		{"key": {noticeTokenKey}},
+		{"key": {noticeTokenKey + ".spare"}},
+		{"key": {"MAIL_REFRESH"}},
+		{"key": {"MAIL_SECRET"}},
 		{"key": {"EMPTY_KEY"}},
 		{"key": {"LINEBREAK_KEY"}},
 		{"key": {"+new"}, "new_key": {"MISSING_KEY"}},

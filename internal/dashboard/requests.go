@@ -46,24 +46,39 @@ var requestNotices = map[string]string{
 // key name, so no stored key can submit the same value.
 const newKeyChoice = "+new"
 
-// proposableKey reports whether the stored key name, holding value, may be
-// picked for the proposed service: not the relay's notice token, not
-// empty, and, sent in a header, free of line breaks and control characters
-// (server.HeaderSafe), so approving never yields a service whose every call
-// fails before it is sent. A name a service only waits for, or the bare name
-// of a key with several values, is not in the store and never offered.
-func (b *Backend) proposableKey(svc *requests.NewService, name, value string) bool {
-	if n := b.rules().Notify; n != nil && name == n.TokenKey {
+// keyFits reports whether the stored key name may be picked for the
+// proposed service svc, given the rules and access list in force: a
+// non-empty value that, sent in a header, is free of line breaks and
+// control characters (server.HeaderSafe), and a configuration with the
+// service added that policy accepts (no OAuth token or client secret, no
+// notice token, no Bitcoin key: Config.Validate and CheckBitcoinChange, the
+// checks approval runs). So the chooser never offers what approval refuses,
+// and approving never yields a service whose every call fails before it is
+// sent. A name a service only waits for, or the bare name of a key with
+// several values, is not in the store and never offered.
+func (b *Backend) keyFits(rules policy.Rules, access policy.AccessList, keys map[string]string, svc *requests.NewService, name string) bool {
+	value, stored := keys[name]
+	if !stored || value == "" || svc.Auth != policy.AuthQuery && !server.HeaderSafe(value) {
 		return false
 	}
-	return value != "" && (svc.Auth == policy.AuthQuery || server.HeaderSafe(value))
+	with := access
+	with.Services = maps.Clone(access.Services)
+	if with.Services == nil {
+		with.Services = map[string]policy.Service{}
+	}
+	with.Services[svc.Name] = svc.Service(name)
+	with.Roles = maps.Clone(access.Roles)
+	if (&policy.Config{Rules: rules, AccessList: with}).Validate() != nil {
+		return false
+	}
+	return b.Proxy.CheckBitcoinChange(with, keys) == nil
 }
 
 // proposedKeyChoices is the chooser of the proposed service svc.
-func (b *Backend) proposedKeyChoices(svc *requests.NewService, keys map[string]string) []string {
+func (b *Backend) proposedKeyChoices(rules policy.Rules, access policy.AccessList, keys map[string]string, svc *requests.NewService) []string {
 	var out []string
 	for _, name := range slices.Sorted(maps.Keys(keys)) {
-		if b.proposableKey(svc, name, keys[name]) {
+		if b.keyFits(rules, access, keys, svc, name) {
 			out = append(out, name)
 		}
 	}
@@ -71,27 +86,30 @@ func (b *Backend) proposedKeyChoices(svc *requests.NewService, keys map[string]s
 }
 
 // proposedKey is the key the owner picked for the proposed service svc: a
-// stored key from its chooser, or the name of a new key to add later that
-// no stored key or other service uses.
+// stored key that fits it, or the name of a new key to add later that no
+// stored key or other service uses.
 func (b *Backend) proposedKey(r *http.Request, svc *requests.NewService, keys map[string]string, access policy.AccessList) (name string, waiting bool, msg string) {
 	choice := r.PostFormValue("key")
 	if choice != newKeyChoice {
-		if value, stored := keys[choice]; !stored || !b.proposableKey(svc, choice, value) {
+		if !b.keyFits(b.rules(), access, keys, svc, choice) {
 			return "", false, "pick the key the new service sends, or a name for a key you add later."
 		}
 		return choice, false, ""
 	}
 	name = strings.TrimSpace(r.PostFormValue("new_key"))
-	if base, part := store.SplitPart(name); part != "" || !store.ValidName(base) {
+	if !store.ValidName(name) || strings.Contains(name, ".") {
 		return "", false, "name the key to add later with letters, digits and _, starting with a letter or _, like EXAMPLE_API_KEY."
 	}
 	for stored := range keys {
 		if base, _ := store.SplitPart(stored); base == name {
-			return "", false, "a key named " + name + " exists: pick it from the list instead."
+			if b.keyFits(b.rules(), access, keys, svc, stored) {
+				return "", false, "a key named " + name + " exists: pick it from the list instead."
+			}
+			return "", false, "a key named " + name + " exists but this service cannot send it: give the new key another name."
 		}
 	}
-	for svcName, svc := range access.Services {
-		for _, k := range svc.KeyNames() {
+	for svcName, other := range access.Services {
+		for _, k := range other.KeyNames() {
 			if base, _ := store.SplitPart(k); base == name {
 				return "", false, "service " + svcName + " already uses a key named " + name + ": give the new key another name."
 			}
