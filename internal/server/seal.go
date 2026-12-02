@@ -1,0 +1,633 @@
+package server
+
+// Seal services (auth "aes-gcm-seal", #221): the keyring seals short texts
+// (person names) with AES-256-GCM keys it generated and never lets out, and
+// compares or reveals them inside. A plaintext never goes back to a caller:
+// match answers a bool, reveal shows the plaintext on the owner's dashboard
+// only (SealReveals), and no plaintext or candidate is written to the audit
+// log, the reveals file or an error.
+//
+// Routes: POST "/_keyring/seal/<service>/<op>", one JSON object of at most
+// 16 KiB, ct and nonce in standard base64.
+//   encrypt {"plaintext", "aad"}                                   -> {"ct", "nonce", "key_id"}
+//   match   {"ct", "nonce", "key_id", "aad", "candidate", "purpose"} -> {"match": bool}
+//   reveal  {"ct", "nonce", "key_id", "aad", "purpose", "ticket"}    -> {"revealed_to_owner": true}
+//   rewrap  {"ct", "nonce", "key_id", "aad"}                       -> {"ct", "nonce", "key_id"}
+
+import (
+	"bytes"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"github.com/gitmoot/keyring/internal/fileutil"
+	"github.com/gitmoot/keyring/internal/policy"
+	"github.com/gitmoot/keyring/internal/seal"
+)
+
+const (
+	sealPrefix = "/_keyring/seal/"
+	// sealBodyLimit bounds a seal call's body.
+	sealBodyLimit = 16 << 10
+	// Limits of the fields of a seal call, in bytes.
+	sealTextMax   = 1024
+	sealAADMax    = 256
+	sealTicketMax = 128
+	sealKeyIDMax  = 128
+	// sealRevealDays is how long a reveal waits on the owner's dashboard.
+	sealRevealDays = 30
+	// sealStateBytes bounds each seal state file.
+	sealStateBytes = 4 << 20
+)
+
+// Purposes a match and a reveal name.
+var (
+	sealMatchPurposes  = []string{"dedupe", "public_act_match"}
+	sealRevealPurposes = []string{"rights_request"}
+)
+
+// sealRoute resolves "/_keyring/seal/<service>/<op>" to the service and
+// operation, or "".
+func sealRoute(path string) (service, op string) {
+	rest, found := strings.CutPrefix(path, sealPrefix)
+	if !found {
+		return "", ""
+	}
+	service, op, found = strings.Cut(rest, "/")
+	if !found || service == "" || !slices.Contains(policy.SealOps, op) {
+		return "", ""
+	}
+	for _, r := range service {
+		if r == '%' || r == '?' || r < 33 || r > 126 {
+			return "", ""
+		}
+	}
+	return service, op
+}
+
+// SealCountsPath and SealRevealsPath are where the daily seal counts and
+// the reveals waiting for the owner are kept for the keyring whose store
+// (or instance state) is base, like BitcoinSpendPath.
+func SealCountsPath(base string) string  { return base + ".seal-counts.json" }
+func SealRevealsPath(base string) string { return base + ".seal-reveals.json" }
+
+// sealCall is a decoded seal request.
+type sealCall struct {
+	plaintext, candidate string
+	aad, keyID           string
+	purpose, ticket      string
+	ct, nonce            []byte
+}
+
+type sealEncryptBody struct {
+	Plaintext string `json:"plaintext"`
+	AAD       string `json:"aad"`
+}
+
+type sealMatchBody struct {
+	CT        string `json:"ct"`
+	Nonce     string `json:"nonce"`
+	KeyID     string `json:"key_id"`
+	AAD       string `json:"aad"`
+	Candidate string `json:"candidate"`
+	Purpose   string `json:"purpose"`
+}
+
+type sealRevealBody struct {
+	CT      string `json:"ct"`
+	Nonce   string `json:"nonce"`
+	KeyID   string `json:"key_id"`
+	AAD     string `json:"aad"`
+	Purpose string `json:"purpose"`
+	Ticket  string `json:"ticket"`
+}
+
+type sealRewrapBody struct {
+	CT    string `json:"ct"`
+	Nonce string `json:"nonce"`
+	KeyID string `json:"key_id"`
+	AAD   string `json:"aad"`
+}
+
+// sealShapes is each operation's body, for the error of one that is not.
+var sealShapes = map[string]string{
+	policy.SealEncrypt: `{"plaintext", "aad"}`,
+	policy.SealMatch:   `{"ct", "nonce", "key_id", "aad", "candidate", "purpose"}`,
+	policy.SealReveal:  `{"ct", "nonce", "key_id", "aad", "purpose", "ticket"}`,
+	policy.SealRewrap:  `{"ct", "nonce", "key_id", "aad"}`,
+}
+
+// decodeSeal reads op's body. Its errors are fixed texts: none repeats any
+// of the input, which may hold a name.
+func decodeSeal(op string, body io.Reader) (sealCall, error) {
+	shape, ok := sealShapes[op]
+	if !ok {
+		return sealCall{}, errors.New("unknown seal operation")
+	}
+	errBody := errors.New("body must be one JSON object " + shape + " of at most 16 KiB, in UTF-8")
+	raw, err := io.ReadAll(io.LimitReader(body, sealBodyLimit+1))
+	if err != nil || len(raw) > sealBodyLimit || !utf8.Valid(raw) {
+		return sealCall{}, errBody
+	}
+	strict := func(v any) error {
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.DisallowUnknownFields()
+		if dec.Decode(v) != nil {
+			return errBody
+		}
+		if _, err := dec.Token(); err != io.EOF {
+			return errBody
+		}
+		return nil
+	}
+	if t := bytes.TrimSpace(raw); len(t) == 0 || t[0] != '{' {
+		return sealCall{}, errBody
+	}
+	var c sealCall
+	var ct, nonce string
+	switch op {
+	case policy.SealEncrypt:
+		var b sealEncryptBody
+		if err := strict(&b); err != nil {
+			return sealCall{}, err
+		}
+		c.plaintext, c.aad = b.Plaintext, b.AAD
+		if err := sealText("plaintext", c.plaintext); err != nil {
+			return sealCall{}, err
+		}
+	case policy.SealMatch:
+		var b sealMatchBody
+		if err := strict(&b); err != nil {
+			return sealCall{}, err
+		}
+		ct, nonce, c.keyID, c.aad, c.candidate, c.purpose = b.CT, b.Nonce, b.KeyID, b.AAD, b.Candidate, b.Purpose
+		if err := sealText("candidate", c.candidate); err != nil {
+			return sealCall{}, err
+		}
+		if !slices.Contains(sealMatchPurposes, c.purpose) {
+			return sealCall{}, errors.New("purpose must be one of " + strings.Join(sealMatchPurposes, ", "))
+		}
+	case policy.SealReveal:
+		var b sealRevealBody
+		if err := strict(&b); err != nil {
+			return sealCall{}, err
+		}
+		ct, nonce, c.keyID, c.aad, c.purpose, c.ticket = b.CT, b.Nonce, b.KeyID, b.AAD, b.Purpose, b.Ticket
+		if !slices.Contains(sealRevealPurposes, c.purpose) {
+			return sealCall{}, errors.New("purpose must be " + strings.Join(sealRevealPurposes, ", "))
+		}
+		if !sealToken(c.ticket, sealTicketMax) {
+			return sealCall{}, fmt.Errorf("ticket must be 1-%d bytes of printable ASCII without spaces", sealTicketMax)
+		}
+	case policy.SealRewrap:
+		var b sealRewrapBody
+		if err := strict(&b); err != nil {
+			return sealCall{}, err
+		}
+		ct, nonce, c.keyID, c.aad = b.CT, b.Nonce, b.KeyID, b.AAD
+	}
+	if !sealToken(c.aad, sealAADMax) {
+		return sealCall{}, fmt.Errorf("aad must be 1-%d bytes of printable ASCII without spaces", sealAADMax)
+	}
+	if op == policy.SealEncrypt {
+		return c, nil
+	}
+	if !sealToken(c.keyID, sealKeyIDMax) {
+		return sealCall{}, errors.New("key_id must be the key_id encrypt or rewrap answered")
+	}
+	c.ct, err = base64.StdEncoding.Strict().DecodeString(ct)
+	if err != nil || len(c.ct) < 16 || len(c.ct) > sealTextMax+16 {
+		return sealCall{}, errors.New("ct must be the standard base64 ct encrypt or rewrap answered")
+	}
+	c.nonce, err = base64.StdEncoding.Strict().DecodeString(nonce)
+	if err != nil || len(c.nonce) != seal.NonceSize {
+		return sealCall{}, errors.New("nonce must be the standard base64 nonce encrypt or rewrap answered")
+	}
+	return c, nil
+}
+
+// sealText checks a plaintext or candidate: 1-1024 bytes (UTF-8 was checked
+// on the whole body).
+func sealText(field, s string) error {
+	if s == "" || len(s) > sealTextMax {
+		return fmt.Errorf("%s must be 1-%d bytes of UTF-8", field, sealTextMax)
+	}
+	return nil
+}
+
+// sealToken reports whether s is 1-max bytes of printable ASCII without
+// spaces: an aad, ticket or key_id is written to the audit log as it is.
+func sealToken(s string, max int) bool {
+	if s == "" || len(s) > max {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < 33 || s[i] > 126 {
+			return false
+		}
+	}
+	return true
+}
+
+// sealNote is the audit note of a seal call: never its plaintext or
+// candidate.
+func sealNote(op string, c sealCall, keyID, result string) string {
+	dash := func(s string) string {
+		if s == "" {
+			return "-"
+		}
+		return s
+	}
+	return fmt.Sprintf("seal:%s purpose=%s ticket=%s aad=%s key_id=%s result=%s", op, dash(c.purpose), dash(c.ticket), dash(c.aad), dash(keyID), result)
+}
+
+// serveSeal answers a seal call once role, service, method and path were
+// checked: the operation must be granted (403), the body valid (400), the
+// daily limits not reached (429) and the keys usable (503); a ciphertext
+// that does not open, or names a key_id the service no longer has, is 422.
+func (h *Handler) serveSeal(w http.ResponseWriter, r *http.Request, snap *snapshot, svc policy.Service, role, service string, access policy.Access,
+	op string, start time.Time, rec *auditRecord) {
+	reply := func(status int, v any) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(status)
+		rec.Status = status
+		sink := &countingWriter{w: w}
+		_ = json.NewEncoder(sink).Encode(v)
+		rec.Bytes = sink.n
+	}
+	fail := func(status int, msg, note string) {
+		rec.Note = note
+		if note == "" {
+			rec.Note = msg
+		}
+		reply(status, map[string]string{"error": msg})
+	}
+	if !access.AllowsSeal(op) {
+		fail(http.StatusForbidden, "seal operation "+op+" is not granted to this role; the owner lists it in seal_ops", "")
+		return
+	}
+	c, err := decodeSeal(op, http.MaxBytesReader(w, r.Body, sealBodyLimit+1))
+	if err != nil {
+		fail(http.StatusBadRequest, err.Error(), "")
+		return
+	}
+	if !h.take(role, service, access.DailyRequests, start) {
+		fail(http.StatusTooManyRequests, "daily limit reached", "")
+		return
+	}
+	if limit := access.SealCap(op); limit > 0 {
+		if status, why := h.seal.count(role, service, op, limit, h.now); status != http.StatusOK {
+			fail(status, why, sealNote(op, c, c.keyID, "refused"))
+			return
+		}
+	}
+	values := policy.SealValues(svc, snap.keys, snap.order[svc.Key])
+	unavailable := func(name string) {
+		h.refund(role, service, access.DailyRequests, start)
+		fail(http.StatusServiceUnavailable, "seal key unavailable: "+name+" is not a seal key the keyring generated", sealNote(op, c, name, "unavailable"))
+	}
+	if len(values) == 0 {
+		h.refund(role, service, access.DailyRequests, start)
+		fail(http.StatusServiceUnavailable, "seal key unavailable: "+svc.Key+" has no value; the owner generates one on the service's page", sealNote(op, c, "", "unavailable"))
+		return
+	}
+	current := values[0]
+	var plain []byte
+	defer func() { clear(plain) }()
+	if op != policy.SealEncrypt {
+		if !slices.Contains(values, c.keyID) {
+			fail(http.StatusUnprocessableEntity, "unknown key_id", sealNote(op, c, c.keyID, "unknown-key-id"))
+			return
+		}
+		value := snap.keys[c.keyID]
+		if !seal.IsKey(value) {
+			unavailable(c.keyID)
+			return
+		}
+		if plain, err = seal.Open(value, service, c.aad, c.ct, c.nonce); err != nil {
+			fail(http.StatusUnprocessableEntity, "cannot open", sealNote(op, c, c.keyID, "cannot-open"))
+			return
+		}
+	}
+	rec.Key = c.keyID
+	switch op {
+	case policy.SealMatch:
+		matched := seal.Match(string(plain), c.candidate)
+		rec.Note = sealNote(op, c, c.keyID, fmt.Sprint(matched))
+		reply(http.StatusOK, map[string]bool{"match": matched})
+	case policy.SealReveal:
+		if err := h.seal.addReveal(SealReveal{Role: role, Service: service, Ticket: c.ticket, AAD: c.aad, KeyID: c.keyID,
+			CT: base64.StdEncoding.EncodeToString(c.ct), Nonce: base64.StdEncoding.EncodeToString(c.nonce)}, h.now()); err != nil {
+			fail(http.StatusServiceUnavailable, err.Error(), sealNote(op, c, c.keyID, "unsaved"))
+			return
+		}
+		rec.Note = sealNote(op, c, c.keyID, "revealed")
+		reply(http.StatusOK, map[string]bool{"revealed_to_owner": true})
+	default: // encrypt, rewrap
+		value := snap.keys[current]
+		if !seal.IsKey(value) {
+			unavailable(current)
+			return
+		}
+		text := plain
+		if op == policy.SealEncrypt {
+			text = []byte(c.plaintext)
+			defer clear(text)
+		}
+		ct, nonce, err := seal.Encrypt(value, service, c.aad, text)
+		if err != nil {
+			h.refund(role, service, access.DailyRequests, start)
+			fail(http.StatusServiceUnavailable, "seal unavailable", sealNote(op, c, current, "failed"))
+			return
+		}
+		rec.Key = current
+		rec.Note = sealNote(op, c, current, "ok")
+		reply(http.StatusOK, map[string]string{"ct": base64.StdEncoding.EncodeToString(ct), "nonce": base64.StdEncoding.EncodeToString(nonce), "key_id": current})
+	}
+}
+
+// SealReveal is a reveal waiting for the owner: what the caller sent,
+// never the plaintext, which the dashboard opens when it shows the reveal.
+type SealReveal struct {
+	ID      string    `json:"id"`
+	Time    time.Time `json:"time"`
+	Role    string    `json:"role"`
+	Service string    `json:"service"`
+	Ticket  string    `json:"ticket"`
+	AAD     string    `json:"aad"`
+	KeyID   string    `json:"key_id"`
+	CT      string    `json:"ct"`
+	Nonce   string    `json:"nonce"`
+}
+
+// sealBook keeps the daily seal counts (per role, service and capped
+// operation, per UTC day) and the reveals waiting for the owner, each in
+// its own file (OpenSeal).
+type sealBook struct {
+	mu sync.Mutex
+	// countsPath and revealsPath are "" until OpenSeal; a file that could
+	// not be read leaves its part unavailable: no capped operation, or no
+	// reveal, until it is fixed.
+	countsPath, revealsPath               string
+	countsUnavailable, revealsUnavailable bool
+	day                                   string
+	counts                                map[[3]string]int
+	reveals                               []SealReveal
+}
+
+type sealCountsFile struct {
+	Version int         `json:"version"`
+	Day     string      `json:"day"`
+	Counts  []sealCount `json:"counts"`
+}
+
+type sealCount struct {
+	Role    string `json:"role"`
+	Service string `json:"service"`
+	Op      string `json:"op"`
+	Count   int    `json:"count"`
+}
+
+type sealRevealsFile struct {
+	Version int          `json:"version"`
+	Reveals []SealReveal `json:"reveals"`
+}
+
+// OpenSeal keeps the daily seal counts and the reveals of the keyring whose
+// store (or instance state) is base in SealCountsPath(base) and
+// SealRevealsPath(base); call it once before serving. A file that cannot be
+// trusted is left as it is, and every capped operation (or every reveal) is
+// refused until it is fixed.
+func (h *Handler) OpenSeal(base string) error {
+	b := &h.seal
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.countsPath, b.revealsPath = SealCountsPath(base), SealRevealsPath(base)
+	b.countsUnavailable, b.revealsUnavailable = true, true
+	var errs []error
+	var counts sealCountsFile
+	if found, err := readSealState(b.countsPath, "seal counts", &counts); err != nil {
+		errs = append(errs, err)
+	} else {
+		b.countsUnavailable = false
+		if found {
+			if _, err := time.Parse(time.DateOnly, counts.Day); err != nil || counts.Version != 1 {
+				b.countsUnavailable = true
+				errs = append(errs, errors.New("seal counts file is not valid"))
+			} else {
+				b.day, b.counts = counts.Day, map[[3]string]int{}
+				for _, c := range counts.Counts {
+					b.counts[[3]string{c.Role, c.Service, c.Op}] = max(c.Count, 0)
+				}
+			}
+		}
+	}
+	var reveals sealRevealsFile
+	if found, err := readSealState(b.revealsPath, "seal reveals", &reveals); err != nil {
+		errs = append(errs, err)
+	} else if found && reveals.Version != 1 {
+		errs = append(errs, errors.New("seal reveals file is not valid"))
+	} else {
+		b.revealsUnavailable, b.reveals = false, reveals.Reveals
+	}
+	return errors.Join(errs...)
+}
+
+// readSealState reads a seal state file into v, as OpenBitcoinSpend does:
+// its directory not writable by others, the file regular, 0600 at most and
+// within sealStateBytes, strict JSON. A missing file is no error.
+func readSealState(path, what string, v any) (bool, error) {
+	parent, err := os.Stat(filepath.Dir(path))
+	if err != nil || !parent.IsDir() || parent.Mode().Perm()&0o022 != 0 {
+		return false, errors.New(what + " directory is unavailable or writable by other users")
+	}
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 || info.Size() > sealStateBytes {
+		return false, errors.New(what + " file is unavailable, unsafe or oversized")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false, errors.New(what + " file cannot be read")
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if dec.Decode(v) != nil {
+		return false, errors.New(what + " file is not valid")
+	}
+	return true, nil
+}
+
+func writeSealState(path string, v any) error {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return fileutil.WriteAtomic(path, append(raw, '\n'), 0o600)
+}
+
+// count counts one capped call of op if the day's count stays within
+// limit, saving the count before the call goes on: attempts count, so a
+// caller cannot try candidates past the cap.
+func (b *sealBook) count(role, service, op string, limit int, now func() time.Time) (int, string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.countsPath == "" || b.countsUnavailable {
+		return http.StatusServiceUnavailable, sealCapName(op) + " needs the daily seal counts on disk, which are unavailable"
+	}
+	if day := now().UTC().Format(time.DateOnly); day > b.day {
+		b.day, b.counts = day, nil
+	}
+	if b.counts == nil {
+		b.counts = map[[3]string]int{}
+	}
+	k := [3]string{role, service, op}
+	if b.counts[k] >= limit {
+		return http.StatusTooManyRequests, fmt.Sprintf("%s: %d calls today, the daily limit", sealCapName(op), b.counts[k])
+	}
+	b.counts[k]++
+	file := sealCountsFile{Version: 1, Day: b.day, Counts: []sealCount{}}
+	for k, n := range b.counts {
+		file.Counts = append(file.Counts, sealCount{Role: k[0], Service: k[1], Op: k[2], Count: n})
+	}
+	if err := writeSealState(b.countsPath, file); err != nil {
+		b.counts[k]--
+		return http.StatusServiceUnavailable, "the daily seal count could not be saved"
+	}
+	return http.StatusOK, ""
+}
+
+func sealCapName(op string) string {
+	if op == policy.SealMatch {
+		return "seal_max_matches_per_day"
+	}
+	return "seal_max_" + op + "s_per_day"
+}
+
+// prune drops reveals older than sealRevealDays; callers hold b.mu.
+func (b *sealBook) prune(now time.Time) bool {
+	cutoff := now.Add(-sealRevealDays * 24 * time.Hour)
+	n := len(b.reveals)
+	b.reveals = slices.DeleteFunc(b.reveals, func(r SealReveal) bool { return r.Time.Before(cutoff) })
+	return len(b.reveals) != n
+}
+
+func (b *sealBook) saveReveals() error {
+	reveals := b.reveals
+	if reveals == nil {
+		reveals = []SealReveal{}
+	}
+	return writeSealState(b.revealsPath, sealRevealsFile{Version: 1, Reveals: reveals})
+}
+
+// addReveal keeps reveal for the owner, saved before the caller hears it
+// was.
+func (b *sealBook) addReveal(reveal SealReveal, now time.Time) error {
+	var id [16]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return errors.New("the reveal could not be saved")
+	}
+	reveal.ID, reveal.Time = hex.EncodeToString(id[:]), now.UTC()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.revealsPath == "" || b.revealsUnavailable {
+		return errors.New("reveals need the reveals file on disk, which is unavailable")
+	}
+	before := b.reveals
+	b.prune(now)
+	b.reveals = append(slices.Clip(b.reveals), reveal)
+	if err := b.saveReveals(); err != nil {
+		b.reveals = before
+		return errors.New("the reveal could not be saved")
+	}
+	return nil
+}
+
+// SealRevealView is a waiting reveal as the owner's dashboard shows it,
+// with its plaintext opened now; Problem says why it is empty.
+type SealRevealView struct {
+	SealReveal
+	Plaintext string
+	Problem   string
+}
+
+// SealReveals lists the reveals waiting for the owner on service, oldest
+// first, each opened with the service's keys as they are now. Only the
+// owner's dashboard calls it: it is the one place a plaintext goes.
+func (h *Handler) SealReveals(service string) []SealRevealView {
+	snap := h.snap.Load()
+	svc, ok := snap.config.Services[service]
+	h.seal.mu.Lock()
+	var list []SealReveal
+	for _, r := range h.seal.reveals {
+		if r.Service == service && !r.Time.Before(h.now().Add(-sealRevealDays*24*time.Hour)) {
+			list = append(list, r)
+		}
+	}
+	h.seal.mu.Unlock()
+	values := policy.SealValues(svc, snap.keys, snap.order[svc.Key])
+	views := make([]SealRevealView, 0, len(list))
+	for _, r := range list {
+		v := SealRevealView{SealReveal: r}
+		ct, errCT := base64.StdEncoding.DecodeString(r.CT)
+		nonce, errNonce := base64.StdEncoding.DecodeString(r.Nonce)
+		switch {
+		case !ok || svc.Auth != policy.AuthAESGCMSeal:
+			v.Problem = "the service is no longer a seal service"
+		case !slices.Contains(values, r.KeyID):
+			v.Problem = "its key " + r.KeyID + " was removed"
+		case errCT != nil || errNonce != nil:
+			v.Problem = "cannot open"
+		default:
+			plain, err := seal.Open(snap.keys[r.KeyID], service, r.AAD, ct, nonce)
+			if err != nil {
+				v.Problem = "cannot open"
+			} else {
+				v.Plaintext = string(plain)
+				clear(plain)
+			}
+		}
+		views = append(views, v)
+	}
+	return views
+}
+
+// ErrNoSealReveal is SealRevealDone's answer for an id it does not keep.
+var ErrNoSealReveal = errors.New("no such reveal")
+
+// SealRevealDone removes the reveal id of service once the owner dealt
+// with it.
+func (h *Handler) SealRevealDone(service, id string) error {
+	b := &h.seal
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	i := slices.IndexFunc(b.reveals, func(r SealReveal) bool { return r.ID == id && r.Service == service })
+	if i < 0 {
+		return ErrNoSealReveal
+	}
+	before := b.reveals
+	b.reveals = slices.Delete(slices.Clone(b.reveals), i, i+1)
+	b.prune(h.now())
+	if b.revealsPath != "" && !b.revealsUnavailable {
+		if err := b.saveReveals(); err != nil {
+			b.reveals = before
+			return errors.New("the reveals file could not be saved")
+		}
+	}
+	return nil
+}

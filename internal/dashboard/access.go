@@ -313,9 +313,48 @@ type cellForm struct {
 	Expires       string // YYYY-MM-DD, UTC
 	// MaxSatsTx and MaxSatsDay are a bitcoin-psbt-sign grant's limits.
 	MaxSatsTx, MaxSatsDay string
+	// SealOps, MaxMatches and MaxReveals are an aes-gcm-seal grant's ops
+	// and daily caps (#221).
+	SealOps                []string
+	MaxMatches, MaxReveals string
 }
 
 func (f cellForm) Has(method string) bool { return slices.Contains(f.Methods, method) }
+
+// HasSeal reports whether the form ticks seal operation op.
+func (f cellForm) HasSeal(op string) bool { return slices.Contains(f.SealOps, op) }
+
+// sealAccess puts the form's seal ops and caps in acc, a grant on a seal
+// service; a cap goes only with its op. It returns the message for a form
+// that does not make a grant, or "".
+func (f cellForm) sealAccess(acc *policy.Access) string {
+	for _, op := range policy.SealOps {
+		if f.HasSeal(op) {
+			acc.SealOps = append(acc.SealOps, op)
+		}
+	}
+	switch {
+	case len(acc.SealOps) != len(f.SealOps):
+		return "Pick seal ops from the list."
+	case len(acc.SealOps) == 0:
+		return "Tick at least one seal op (encrypt, match, reveal or rewrap): a grant on a seal service allows only the ops ticked here."
+	}
+	if acc.AllowsSeal(policy.SealMatch) {
+		n, err := strconv.Atoi(strings.TrimSpace(f.MaxMatches))
+		if err != nil || n < 1 {
+			return "Give the matches per day, a whole number of 1 or more: match is capped."
+		}
+		acc.SealMaxMatchesPerDay = n
+	}
+	if acc.AllowsSeal(policy.SealReveal) {
+		n, err := strconv.Atoi(strings.TrimSpace(f.MaxReveals))
+		if err != nil || n < 1 || n > policy.SealMaxRevealsCeiling {
+			return fmt.Sprintf("Give the reveals per day, from 1 to %d: each shows you a plaintext here.", policy.SealMaxRevealsCeiling)
+		}
+		acc.SealMaxRevealsPerDay = n
+	}
+	return ""
+}
 
 func formFromAccess(role, service string, acc policy.Access, on bool) cellForm {
 	// A service not granted yet opens ready for full access: switched on,
@@ -333,6 +372,13 @@ func formFromAccess(role, service string, acc policy.Access, on bool) cellForm {
 	}
 	if acc.BitcoinMaxSatsPerDay > 0 {
 		f.MaxSatsDay = strconv.FormatInt(acc.BitcoinMaxSatsPerDay, 10)
+	}
+	f.SealOps = slices.Clone(acc.SealOps)
+	if acc.SealMaxMatchesPerDay > 0 {
+		f.MaxMatches = strconv.Itoa(acc.SealMaxMatchesPerDay)
+	}
+	if acc.SealMaxRevealsPerDay > 0 {
+		f.MaxReveals = strconv.Itoa(acc.SealMaxRevealsPerDay)
 	}
 	if acc.Expires != nil {
 		f.Expires = acc.Expires.UTC().Format(time.DateOnly)
@@ -438,7 +484,8 @@ func (b *Backend) renderCell(w http.ResponseWriter, sid string, status int, f ce
 	}
 	b.render(w, status, "cell", sid, map[string]any{"Form": f, "Error": msg, "AllMethods": fullMethods, "Via": via,
 		"Bitcoin": cfg.Services[f.Service].Auth == policy.AuthBitcoinPSBTSign, "Mainnet": cfg.Services[f.Service].BitcoinMainnet(),
-		"MainnetMaxTx": policy.BitcoinMainnetMaxSatsPerTx, "MainnetMaxDay": policy.BitcoinMainnetMaxSatsPerDay})
+		"MainnetMaxTx": policy.BitcoinMainnetMaxSatsPerTx, "MainnetMaxDay": policy.BitcoinMainnetMaxSatsPerDay,
+		"Seal": cfg.Services[f.Service].Auth == policy.AuthAESGCMSeal, "SealOps": policy.SealOps, "SealMaxReveals": policy.SealMaxRevealsCeiling})
 }
 
 func (b *Backend) saveCell(w http.ResponseWriter, r *http.Request, sid string) {
@@ -447,6 +494,7 @@ func (b *Backend) saveCell(w http.ResponseWriter, r *http.Request, sid string) {
 		Mode: r.PostFormValue("mode"), Methods: r.PostForm["method"], Paths: r.PostFormValue("paths"),
 		Daily: r.PostFormValue("daily"), Expires: r.PostFormValue("expires"),
 		MaxSatsTx: r.PostFormValue("max_sats_tx"), MaxSatsDay: r.PostFormValue("max_sats_day"),
+		SealOps: r.PostForm["seal_op"], MaxMatches: r.PostFormValue("max_matches"), MaxReveals: r.PostFormValue("max_reveals"),
 	}
 	if !b.Admin.Confirm(sid, r.PostFormValue("password")) {
 		b.renderCell(w, sid, http.StatusForbidden, f, "Enter your dashboard password to change access.")
@@ -474,6 +522,12 @@ func (b *Backend) saveCell(w http.ResponseWriter, r *http.Request, sid string) {
 	}
 	if rl.Access == nil {
 		rl.Access = map[string]policy.Access{}
+	}
+	if f.On && next.Services[f.Service].Auth == policy.AuthAESGCMSeal {
+		if msg := f.sealAccess(&acc); msg != "" {
+			b.renderCell(w, sid, http.StatusBadRequest, f, msg)
+			return
+		}
 	}
 	before, had := rl.Access[f.Service]
 	if f.On {
@@ -504,6 +558,9 @@ func (b *Backend) saveCell(w http.ResponseWriter, r *http.Request, sid string) {
 		fields["methods"], fields["paths"], fields["daily_requests"] = acc.Methods, acc.Paths, acc.DailyRequests
 		if acc.BitcoinMaxSatsPerTx > 0 || acc.BitcoinMaxSatsPerDay > 0 {
 			fields["bitcoin_max_sats_per_tx"], fields["bitcoin_max_sats_per_day"] = acc.BitcoinMaxSatsPerTx, acc.BitcoinMaxSatsPerDay
+		}
+		if len(acc.SealOps) > 0 {
+			fields["seal_ops"], fields["seal_max_matches_per_day"], fields["seal_max_reveals_per_day"] = acc.SealOps, acc.SealMaxMatchesPerDay, acc.SealMaxRevealsPerDay
 		}
 		if acc.Expires != nil {
 			fields["expires"] = acc.Expires.Format(time.DateOnly)

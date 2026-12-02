@@ -290,6 +290,9 @@ func (in *Instance) commit(next *State, key []byte) error {
 			if err := in.proxy.OpenBitcoinSpend(server.BitcoinSpendPath(in.opt.StatePath)); err != nil {
 				fmt.Fprintf(in.opt.Log, "bitcoin daily totals unavailable: %v\n", err)
 			}
+			if err := in.proxy.OpenSeal(in.opt.StatePath); err != nil {
+				fmt.Fprintf(in.opt.Log, "seal counts or reveals unavailable: %v\n", err)
+			}
 		}
 		in.consent = consent.New(in.proxy.Config, instanceKeys{in}, in.opt.Audit)
 		if in.google != nil {

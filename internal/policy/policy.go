@@ -28,6 +28,7 @@ import (
 	"github.com/gitmoot/keyring/internal/fileutil"
 	"github.com/gitmoot/keyring/internal/minisign"
 	"github.com/gitmoot/keyring/internal/plainhttp"
+	"github.com/gitmoot/keyring/internal/seal"
 	"github.com/gitmoot/keyring/internal/store"
 )
 
@@ -48,6 +49,10 @@ const (
 	// AuthBitcoinPSBTSign signs Bitcoin PSBTs with an imported key on the
 	// service's network and paths (#187); the key never leaves.
 	AuthBitcoinPSBTSign = "bitcoin-psbt-sign"
+	// AuthAESGCMSeal seals short texts (names) with AES-256-GCM keys the
+	// keyring generates, and compares or reveals them inside (#221); the
+	// key never leaves and a plaintext never goes back to a caller.
+	AuthAESGCMSeal = "aes-gcm-seal"
 	// AuthOAuth2 sends Authorization: Bearer <access token>, minted from the
 	// refresh token stored under Key; the refresh token never goes upstream.
 	AuthOAuth2 = "oauth2"
@@ -252,13 +257,14 @@ type Project struct {
 
 // AccessFor is role's access to the named service: its own grant for the
 // service if it has one, otherwise its grant for the service's project. A
-// project grant has no sats limits, so it never reaches a mainnet Bitcoin
-// service: only the role's own grant does.
+// project grant has no sats limits or seal operations, so it never reaches
+// a mainnet Bitcoin service or a seal service: only the role's own grant
+// does.
 func (a AccessList) AccessFor(role Role, name string) (Access, bool) {
 	if acc, ok := role.Access[name]; ok {
 		return acc, true
 	}
-	if svc, ok := a.Services[name]; ok && svc.Project != "" && !svc.BitcoinMainnet() {
+	if svc, ok := a.Services[name]; ok && svc.Project != "" && !svc.BitcoinMainnet() && svc.Auth != AuthAESGCMSeal {
 		acc, ok := role.Projects[svc.Project]
 		return acc, ok
 	}
@@ -552,37 +558,65 @@ func (a AccessList) BitcoinKeyOnOtherNetwork(name string, keys map[string]string
 // (RefuseBitcoinKeys).
 var ErrBitcoinKeyRefused = errors.New("bitcoin key refused")
 
+// ErrSealKeyRefused refuses to send a stored seal key anywhere
+// (RefuseBitcoinKeys).
+var ErrSealKeyRefused = errors.New("seal key refused")
+
 // RefuseBitcoinKeys is the one check every outbound use of stored
 // credentials passes, other than a Bitcoin signing service's: the values
 // about to be sent (a service's key, pool value or extra header to its
 // upstream or in its test request; a refresh token or client secret to an
 // OAuth provider for a refresh, a code exchange or a revoke). It returns
 // ErrBitcoinKeyRefused, before anything is sent, when one of them is a
-// Bitcoin private key. Changes may not add such a use (CheckBitcoinKeys),
-// but settings and keys loaded as they are can hold one; this stops it.
+// Bitcoin private key, and ErrSealKeyRefused when one is a seal key (#221),
+// which nothing ever sends. Changes may not add such a use
+// (CheckBitcoinKeys), but settings and keys loaded as they are can hold
+// one; this stops it.
 func RefuseBitcoinKeys(values ...string) error {
 	for _, v := range values {
 		if bitcoin.IsKey(v) {
 			return ErrBitcoinKeyRefused
 		}
+		if seal.IsKey(v) {
+			return ErrSealKeyRefused
+		}
 	}
 	return nil
 }
 
+// Kinds of BitcoinKeyError besides a Bitcoin key ("").
+const (
+	// KeyUseSeal: a service other than the key's seal service would use a
+	// seal key.
+	KeyUseSeal = "seal"
+	// KeyUseNotSeal: a seal service names a value that is not a seal key
+	// the keyring generated.
+	KeyUseNotSeal = "not-seal"
+)
+
 // BitcoinKeyError refuses settings in which a service other than a Bitcoin
 // signing service would use a stored Bitcoin private key: a proxy service
 // would send it upstream as its credential, a Workspace account to Google
-// as its refresh token.
+// as its refresh token. With Kind it refuses the same for seal keys (#221):
+// a seal key used by any other service (KeyUseSeal), or a seal service's
+// key holding a value the keyring did not generate (KeyUseNotSeal).
 type BitcoinKeyError struct {
 	Service string // the service that would use the key, or
 	Account string // the alias of the Workspace account that would
 	Key     string // the store name of the key, never its value
+	Kind    string // "" (a Bitcoin key), KeyUseSeal or KeyUseNotSeal
 }
 
 func (e *BitcoinKeyError) Error() string {
 	who := "service " + e.Service
 	if e.Account != "" {
 		who = "Workspace account " + e.Account
+	}
+	switch e.Kind {
+	case KeyUseSeal:
+		return fmt.Sprintf("%s: %s is a seal key; it can only be used by its seal service", who, e.Key)
+	case KeyUseNotSeal:
+		return fmt.Sprintf("%s: %s is not a seal key the keyring generated; a seal service uses only generated keys (rotate on its page for a new one)", who, e.Key)
 	}
 	return fmt.Sprintf("%s: %s is a Bitcoin key; it can only be used by a Bitcoin signing service", who, e.Key)
 }
@@ -627,32 +661,46 @@ func AddedBitcoinKeyUse(uses []BitcoinKeyError, keys map[string]string, kept []B
 }
 
 // BitcoinKeyUses lists, by service then key name, every use of a stored
-// Bitcoin private key by a service other than a bitcoin-psbt-sign one: one
-// of its KeyNames, or, for a key pool, any value of its key.
+// Bitcoin private key by a service other than a bitcoin-psbt-sign one, and
+// of a seal key by a service other than an aes-gcm-seal one: one of its
+// KeyNames, or, for a key pool, any value of its key. It also lists each
+// value of a seal service's key that is not a seal key (KeyUseNotSeal).
 func (a AccessList) BitcoinKeyUses(keys map[string]string) []BitcoinKeyError {
-	var found []string
+	var found, sealed []string
 	for name, value := range keys {
 		if bitcoin.IsKey(value) {
 			found = append(found, name)
 		}
-	}
-	if len(found) == 0 {
-		return nil
+		if seal.IsKey(value) {
+			sealed = append(sealed, name)
+		}
 	}
 	slices.Sort(found)
+	slices.Sort(sealed)
 	var uses []BitcoinKeyError
 	for _, name := range slices.Sorted(maps.Keys(a.Services)) {
 		svc := a.Services[name]
-		if svc.Auth == AuthBitcoinPSBTSign {
+		if svc.Auth == AuthAESGCMSeal {
+			for _, key := range slices.Sorted(maps.Keys(keys)) {
+				if base, _ := store.SplitPart(key); base == svc.Key && keys[key] != "" && !seal.IsKey(keys[key]) {
+					uses = append(uses, BitcoinKeyError{Service: name, Key: key, Kind: KeyUseNotSeal})
+				}
+			}
 			continue
 		}
 		names := svc.KeyNames()
-		for _, key := range found {
-			base, _ := store.SplitPart(key)
-			if slices.Contains(names, key) || svc.KeyPool && base == svc.Key {
-				uses = append(uses, BitcoinKeyError{Service: name, Key: key})
+		add := func(list []string, kind string) {
+			for _, key := range list {
+				base, _ := store.SplitPart(key)
+				if slices.Contains(names, key) || svc.KeyPool && base == svc.Key {
+					uses = append(uses, BitcoinKeyError{Service: name, Key: key, Kind: kind})
+				}
 			}
 		}
+		if svc.Auth != AuthBitcoinPSBTSign {
+			add(found, "")
+		}
+		add(sealed, KeyUseSeal)
 	}
 	return uses
 }
@@ -933,7 +981,7 @@ var tunnelName = regexp.MustCompile(`^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9]
 
 // SignOnly services never send their private key to an upstream.
 func (s Service) SignOnly() bool {
-	return s.Auth == AuthAppleAdsSign || s.Auth == AuthAppStoreConnectSign || s.Auth == AuthEd25519Sign || s.Auth == AuthMinisignSign || s.Auth == AuthSignInWithAppleSign || s.Auth == AuthBitcoinPSBTSign
+	return s.Auth == AuthAppleAdsSign || s.Auth == AuthAppStoreConnectSign || s.Auth == AuthEd25519Sign || s.Auth == AuthMinisignSign || s.Auth == AuthSignInWithAppleSign || s.Auth == AuthBitcoinPSBTSign || s.Auth == AuthAESGCMSeal
 }
 
 type Role struct {
@@ -967,6 +1015,13 @@ type Access struct {
 	// a mainnet grant sets both, CheckBitcoinMainnetGrant).
 	BitcoinMaxSatsPerTx  int64 `json:"bitcoin_max_sats_per_tx,omitempty"`
 	BitcoinMaxSatsPerDay int64 `json:"bitcoin_max_sats_per_day,omitempty"`
+	// SealOps are the operations a grant on an aes-gcm-seal service allows
+	// (encrypt, match, reveal, rewrap; CheckSealGrant), with daily caps on
+	// match and reveal per UTC day. Only a role's own grant reaches a seal
+	// service, never a project grant.
+	SealOps              []string `json:"seal_ops,omitempty"`
+	SealMaxMatchesPerDay int      `json:"seal_max_matches_per_day,omitempty"`
+	SealMaxRevealsPerDay int      `json:"seal_max_reveals_per_day,omitempty"`
 	// Expires ends this access (the role keeps its others); nil means never.
 	Expires *time.Time `json:"expires,omitempty"`
 }
@@ -1265,6 +1320,13 @@ func (c *Config) Validate() error {
 					return fmt.Errorf("role %s, service %s: %w", name, svcName, err)
 				}
 			}
+			if c.Services[svcName].Auth == AuthAESGCMSeal {
+				if err := CheckSealGrant(access); err != nil {
+					return fmt.Errorf("role %s, service %s: %w", name, svcName, err)
+				}
+			} else if access.hasSealFields() {
+				return fmt.Errorf("role %s, service %s: seal_ops and the seal caps apply only to aes-gcm-seal services", name, svcName)
+			}
 		}
 		for project, access := range role.Projects {
 			if !serviceName.MatchString(project) {
@@ -1278,6 +1340,9 @@ func (c *Config) Validate() error {
 			}
 			if access.BitcoinMaxSatsPerTx != 0 || access.BitcoinMaxSatsPerDay != 0 {
 				return fmt.Errorf("role %s, project %s: bitcoin limits apply only to a single bitcoin-psbt-sign service", name, project)
+			}
+			if access.hasSealFields() {
+				return fmt.Errorf("role %s, project %s: seal_ops and the seal caps apply only to a single aes-gcm-seal service", name, project)
 			}
 		}
 	}
@@ -1474,6 +1539,13 @@ func (s *Service) validate() error {
 			}
 			if !minisign.ValidPrefix(s.Minisign.TrustedCommentPrefix) {
 				return errors.New("minisign trusted_comment_prefix must be 1-64 bytes of printable ASCII, not starting with a space")
+			}
+		case AuthAESGCMSeal:
+			if s.AppleAds != nil || s.AppStoreConnect != nil || s.SignInWithApple != nil || s.Minisign != nil || s.Bitcoin != nil || s.APNs != nil || s.EgressProxy != nil || len(s.FixedHeaders) > 0 || len(s.ExtraHeaders) > 0 || s.KeyPool || s.Scheme != "" {
+				return errors.New("aes-gcm-seal takes no other settings")
+			}
+			if _, part := store.SplitPart(s.Key); part != "" {
+				return errors.New("aes-gcm-seal names a key, not one of its values: its values are the seal keys")
 			}
 		case AuthBitcoinPSBTSign:
 			if s.AppleAds != nil || s.AppStoreConnect != nil || s.SignInWithApple != nil || s.Bitcoin == nil {
@@ -1681,7 +1753,7 @@ func (a Access) validate() error {
 			return fmt.Errorf("path %q must start with / and contain no .. or %%", p)
 		}
 	}
-	if a.DailyRequests < 0 || a.DailyBytes < 0 || a.BitcoinMaxSatsPerTx < 0 || a.BitcoinMaxSatsPerDay < 0 {
+	if a.DailyRequests < 0 || a.DailyBytes < 0 || a.BitcoinMaxSatsPerTx < 0 || a.BitcoinMaxSatsPerDay < 0 || a.SealMaxMatchesPerDay < 0 || a.SealMaxRevealsPerDay < 0 {
 		return errors.New("daily_requests, daily_bytes or a bitcoin limit is negative")
 	}
 	if a.BitcoinMaxSatsPerTx > bitcoin.MaxSats || a.BitcoinMaxSatsPerDay > bitcoin.MaxSats {
@@ -1806,6 +1878,21 @@ func checkKeySharing(services map[string]Service, notifyToken string) error {
 			for _, k := range svc.KeyNames() {
 				if k == base || strings.HasPrefix(k, base+".") {
 					return fmt.Errorf("service %s: the values of %s form a key pool and cannot also be used by %s", poolName, base, name)
+				}
+			}
+		}
+	}
+	for sealName, sealSvc := range services {
+		if sealSvc.Auth != AuthAESGCMSeal {
+			continue
+		}
+		for name, svc := range services {
+			if name == sealName {
+				continue
+			}
+			for _, key := range svc.KeyNames() {
+				if base, _ := store.SplitPart(key); base == sealSvc.Key {
+					return errors.New("a seal key cannot be shared with another service")
 				}
 			}
 		}

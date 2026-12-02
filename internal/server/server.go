@@ -75,6 +75,7 @@ type Handler struct {
 	google        googleCache
 	googleHistory googleHistory
 	bitcoinSpend  bitcoinSpend
+	seal          sealBook
 	// Set before serving: the container seals SDK changes before token use.
 	googleCommand func(context.Context, policy.GoogleAccount, *gcloudexec.RenewalTrace) (string, error)
 	// Set before serving in the container: seals Google's answer to call
@@ -117,9 +118,9 @@ type snapshot struct {
 	// are unchanged is carried over by Swap, cached token included.
 	apns map[string]*apnsSigner
 	// refusedValues are the values of keys that policy.RefuseBitcoinKeys
-	// refuses (refusedValues): a service other than a Bitcoin signing
+	// refuses (refusedValues), with the note of a call refused for one: a
 	// service never sends one (sendsBitcoinKey).
-	refusedValues map[string]bool
+	refusedValues map[string]string
 	// bitcoinKeyClash names, per Bitcoin signing service whose key also
 	// signs on the other side of mainnet, that other service
 	// (policy.AccessList.BitcoinKeyOnOtherNetwork): it signs nothing.
@@ -404,7 +405,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var bitcoinAction string
 	var bitcoinSign bitcoinSignRequest
 	var bitcoinQuery bitcoinAddressQuery
-	var signingAuth string
+	var signingAuth, sealOp string
 	switch r.URL.Path {
 	case appleAdsSignPath:
 		service, rest, ok = "apple-ads", "/", true
@@ -431,6 +432,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// "/addresses".
 		service, rest, ok = signService, "/"+action, true
 		signingAuth, bitcoinAction = policy.AuthBitcoinPSBTSign, action
+	}
+	if signService, op := sealRoute(r.URL.Path); signService != "" && signingAuth == "" {
+		// The operation is the path a grant may limit: "/encrypt", ...
+		service, rest, ok = signService, "/"+op, true
+		signingAuth, sealOp = policy.AuthAESGCMSeal, op
 	}
 	signing := signingAuth != ""
 	rec.Service, rec.Path = service, rest
@@ -512,6 +518,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				fail(http.StatusBadRequest, reqErr.Error())
 				return
 			}
+		} else if signingAuth == policy.AuthAESGCMSeal {
+			// serveSeal reads the body once the operation is known granted.
 		} else {
 			var probe [1]byte
 			if n, err := io.ReadFull(r.Body, probe[:]); n != 0 || err != io.EOF {
@@ -583,6 +591,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(http.StatusForbidden, "path not allowed for this role")
 		return
 	}
+	if signingAuth == policy.AuthAESGCMSeal {
+		h.serveSeal(w, r, snap, svc, roleName, service, access, sealOp, start, &rec)
+		return
+	}
 	var selected *workspace.Selection
 	if h.workspace != nil && workspace.Service(service) {
 		var err error
@@ -639,8 +651,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// a Bitcoin key (policy.CheckBitcoinKeys), but settings and a store
 	// loaded as they are (serve, a reload, an unlocked instance) may: such
 	// a call is refused here, before anything is sent or charged.
-	if snap.sendsBitcoinKey(svc, key, members) {
-		fail(http.StatusServiceUnavailable, bitcoinKeyRefused)
+	if note := snap.sendsBitcoinKey(svc, key, members); note != "" {
+		fail(http.StatusServiceUnavailable, note)
 		return
 	}
 	// A key that goes in a header must be a legal header value. Go refuses to
@@ -1102,8 +1114,11 @@ func (h *Handler) testRequest(ctx context.Context, snap *snapshot, svc policy.Se
 	if svc.SignOnly() {
 		return nil, errors.New("sign-only service has no upstream test")
 	}
-	if snap.sendsBitcoinKey(svc, key, nil) {
-		return nil, policy.ErrBitcoinKeyRefused
+	if note := snap.sendsBitcoinKey(svc, key, nil); note != "" {
+		if note == bitcoinKeyRefused {
+			return nil, policy.ErrBitcoinKeyRefused
+		}
+		return nil, policy.ErrSealKeyRefused
 	}
 	if svc.TestPath == "" {
 		return nil, errors.New("the service has no test request")

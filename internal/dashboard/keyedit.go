@@ -42,6 +42,11 @@ var keyEditErrors = map[string]string{
 	"seed-derive":          "could not derive master key from seed phrase",
 	"label":                fmt.Sprintf("A label is at most %d characters, on one line.", maxLabel),
 	"too-many":             fmt.Sprintf("A key has at most %d values. Remove one first.", maxParts),
+	"seal-key":             "{service} would use {value}, which is a seal key: only its seal service uses it. Nothing was saved.",
+	"not-seal-key":         "{service} is a seal service: its key holds only seal keys the keyring generated, and {value} would not be one. Use Rotate on the service's page for a new seal key. Nothing was saved.",
+	"seal-pasted":          "A seal key is never typed or pasted: the keyring generates seal keys (create a seal service, or use Rotate on its page). Nothing was saved.",
+	"seal-rename":          "Seal keys and their values keep their names: every ciphertext names its value (key_id). Nothing was saved.",
+	"seal-remove-confirm":  "Removing a seal value makes every ciphertext under it unreadable: rewrap them first, then tick the box to confirm. Nothing was removed.",
 }
 
 // bitcoinErrorCodes maps each sentinel error from internal/bitcoin to its
@@ -120,14 +125,25 @@ func redirectSeedError(w http.ResponseWriter, r *http.Request, name string, err 
 }
 
 // refusedBitcoinKey sends the browser back to key name's page with the
-// message for err when it is a *policy.BitcoinKeyError, and reports whether
-// it did.
+// message for err when it is a *policy.BitcoinKeyError (a Bitcoin or seal
+// key where it may not be) or errSealRename, and reports whether it did.
 func refusedBitcoinKey(w http.ResponseWriter, r *http.Request, name string, err error) bool {
+	if errors.Is(err, errSealRename) {
+		http.Redirect(w, r, "/keys/"+name+"?error=seal-rename", http.StatusSeeOther)
+		return true
+	}
 	var refused *policy.BitcoinKeyError
 	if !errors.As(err, &refused) {
 		return false
 	}
-	http.Redirect(w, r, "/keys/"+name+"?"+url.Values{"error": {"bitcoin-key"}, "service": {refused.Service}, "value": {refused.Key}}.Encode(), http.StatusSeeOther)
+	code := "bitcoin-key"
+	switch refused.Kind {
+	case policy.KeyUseSeal:
+		code = "seal-key"
+	case policy.KeyUseNotSeal:
+		code = "not-seal-key"
+	}
+	http.Redirect(w, r, "/keys/"+name+"?"+url.Values{"error": {code}, "service": {refused.Service}, "value": {refused.Key}}.Encode(), http.StatusSeeOther)
 	return true
 }
 
@@ -195,6 +211,12 @@ func (b *Backend) moveValues(moves, add map[string]string, notes func(meta map[s
 	next, err := policy.LoadAccess(b.rules().AccessFile)
 	if err != nil {
 		return nil, err
+	}
+	// A ciphertext names its seal value (key_id): seal values never move.
+	for from := range moves {
+		if b.Proxy.Config().SealKeyOf(from) != "" || next.SealKeyOf(from) != "" {
+			return nil, errSealRename
+		}
 	}
 	services := renameRefs(&next, moves)
 	if len(services) > 0 {
@@ -365,6 +387,9 @@ func (b *Backend) addValue(w http.ResponseWriter, r *http.Request, sid string) {
 	switch {
 	case errors.Is(err, errValueControl):
 		back("value-control")
+		return
+	case errors.Is(err, errSealPasted):
+		back("seal-pasted")
 		return
 	case err != nil:
 		back("value")
@@ -615,6 +640,10 @@ func (b *Backend) removeValue(w http.ResponseWriter, r *http.Request, sid string
 	}
 	full := name + "." + part
 	cfg := b.Proxy.Config()
+	if cfg.SealKeyOf(full) != "" && r.PostFormValue("confirm_seal") != "yes" {
+		back("seal-remove-confirm")
+		return
+	}
 	for _, sname := range sortedNames(cfg.Services) {
 		if slices.Contains(cfg.Services[sname].KeyNames(), full) {
 			http.Redirect(w, r, "/keys/"+name+"?"+url.Values{"error": {"value-used"}, "service": {sname}}.Encode(), http.StatusSeeOther)

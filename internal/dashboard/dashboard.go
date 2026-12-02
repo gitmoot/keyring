@@ -33,6 +33,7 @@ import (
 	"github.com/gitmoot/keyring/internal/fileutil"
 	"github.com/gitmoot/keyring/internal/policy"
 	"github.com/gitmoot/keyring/internal/requests"
+	"github.com/gitmoot/keyring/internal/seal"
 	"github.com/gitmoot/keyring/internal/server"
 	"github.com/gitmoot/keyring/internal/store"
 )
@@ -259,6 +260,7 @@ func Register(b *Backend) {
 	a.Handle("POST /keys/{name}/label", b.labelValue)
 	a.Handle("POST /keys/{name}/move-up", b.moveValueUp)
 	registerServices(b)
+	registerSeal(b)
 	registerProjects(b)
 	registerActivity(b)
 	registerAccess(b)
@@ -1025,6 +1027,9 @@ func checkValue(raw string) (string, error) {
 	if !server.HeaderSafe(v) {
 		return "", errValueControl
 	}
+	if seal.HasPrefix(v) {
+		return "", errSealPasted
+	}
 	return v, nil
 }
 
@@ -1097,6 +1102,9 @@ func readRows(r *http.Request) ([]valueRow, string) {
 			what := "the value"
 			if rows[i].Name != "" {
 				what = "the value for " + rows[i].Name
+			}
+			if errors.Is(err, errSealPasted) {
+				return nil, keyEditErrors["seal-pasted"]
 			}
 			if errors.Is(err, errValueControl) {
 				return nil, "The" + strings.TrimPrefix(what, "the") + " has a line break or control character inside it. Paste only the key itself."
@@ -1572,6 +1580,10 @@ func (b *Backend) connectKey(w http.ResponseWriter, r *http.Request, sid string)
 		again(http.StatusBadRequest, formProblem)
 		return
 	}
+	if f.Auth == policy.AuthAESGCMSeal {
+		again(http.StatusBadRequest, "A seal service makes its own keys: create it under Add key, Seal service. Nothing was saved.")
+		return
+	}
 	if f.Service == "" {
 		again(http.StatusBadRequest, "Name the service.")
 		return
@@ -1767,7 +1779,7 @@ func (b *Backend) renderKey(w http.ResponseWriter, r *http.Request, sid string, 
 		"Row": row, "Meta": meta[name], "Testable": b.testService(b.Proxy.Config(), name) != "",
 		"Notice": r.URL.Query().Get("done"), "NoticeFingerprint": noticeFP, "Error": r.URL.Query().Get("error"), "EditError": b.keyEditError(r.URL.Query()), "ConnectError": msg,
 		"Connect": f, "Presets": presetOptions(), "Bitcoin": info, "NeverShown": never, "NoticeToken": name == b.Proxy.Config().NotifyTokenKey(),
-		"BitcoinForm": btc, "BitcoinKeyPart": btcPart, "BitcoinReplace": btcReplace,
+		"BitcoinForm": btc, "BitcoinKeyPart": btcPart, "BitcoinReplace": btcReplace, "SealService": b.Proxy.Config().SealKeyOf(name),
 	})
 }
 
@@ -2011,8 +2023,11 @@ func (b *Backend) replaceKey(w http.ResponseWriter, r *http.Request, sid string)
 		v, valErr := checkValue(raw)
 		if valErr != nil {
 			code := "value"
-			if errors.Is(valErr, errValueControl) {
+			switch {
+			case errors.Is(valErr, errValueControl):
 				code = "value-control"
+			case errors.Is(valErr, errSealPasted):
+				code = "seal-pasted"
 			}
 			http.Redirect(w, r, "/keys/"+name+"?error="+code, http.StatusSeeOther)
 			return

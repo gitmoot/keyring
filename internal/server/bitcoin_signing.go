@@ -76,42 +76,52 @@ func BitcoinSpendPath(base string) string {
 var bitcoinKeyRefused = policy.ErrBitcoinKeyRefused.Error()
 
 // refusedValues are the values of keys that policy.RefuseBitcoinKeys refuses
-// to send, nil when there are none; Swap finds them once per snapshot, so a
-// call only looks its values up.
-func refusedValues(keys map[string]string) map[string]bool {
-	var refused map[string]bool
+// to send, with the note of a call refused for one ("bitcoin key refused",
+// "seal key refused"), nil when there are none; Swap finds them once per
+// snapshot, so a call only looks its values up.
+func refusedValues(keys map[string]string) map[string]string {
+	var refused map[string]string
 	for _, value := range keys {
-		if policy.RefuseBitcoinKeys(value) != nil {
+		if err := policy.RefuseBitcoinKeys(value); err != nil {
 			if refused == nil {
-				refused = map[string]bool{}
+				refused = map[string]string{}
 			}
-			refused[value] = true
+			refused[value] = err.Error()
 		}
 	}
 	return refused
 }
 
-// sendsBitcoinKey reports whether svc, other than a Bitcoin signing service,
-// would send a value policy.RefuseBitcoinKeys refuses: key, a value of pool,
-// or a value it names (extra headers, OAuth client secret).
-func (s *snapshot) sendsBitcoinKey(svc policy.Service, key string, pool []string) bool {
-	if len(s.refusedValues) == 0 || svc.Auth == policy.AuthBitcoinPSBTSign {
-		return false
+// sendsBitcoinKey is the note to refuse a call with when svc would send a
+// value policy.RefuseBitcoinKeys refuses: key, a value of pool, or a value
+// it names (extra headers, OAuth client secret); "" when it would not. A
+// Bitcoin signing service uses its Bitcoin key and a seal service its seal
+// keys, without sending either.
+func (s *snapshot) sendsBitcoinKey(svc policy.Service, key string, pool []string) string {
+	if len(s.refusedValues) == 0 || svc.Auth == policy.AuthAESGCMSeal {
+		return ""
 	}
-	if s.refusedValues[key] {
-		return true
+	refused := func(value string) string {
+		note := s.refusedValues[value]
+		if note == bitcoinKeyRefused && svc.Auth == policy.AuthBitcoinPSBTSign {
+			return ""
+		}
+		return note
+	}
+	if note := refused(key); note != "" {
+		return note
 	}
 	for _, name := range pool {
-		if s.refusedValues[s.keys[name]] {
-			return true
+		if note := refused(s.keys[name]); note != "" {
+			return note
 		}
 	}
 	for _, name := range svc.KeyNames() {
-		if s.refusedValues[s.keys[name]] {
-			return true
+		if note := refused(s.keys[name]); note != "" {
+			return note
 		}
 	}
-	return false
+	return ""
 }
 
 type bitcoinSignRequest struct {

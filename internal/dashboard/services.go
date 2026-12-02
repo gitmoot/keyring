@@ -159,6 +159,9 @@ func (b *Backend) renderService(w http.ResponseWriter, sid string, status int, f
 		// The stored service tells a WIF key (script) from an extended one.
 		data["BitcoinForm"] = bitcoinFormOf(shown, svc.Bitcoin != nil && svc.Bitcoin.Script != "", false)
 	}
+	if svc.Auth == policy.AuthAESGCMSeal {
+		maps.Copy(data, b.sealPage(sid, f.Name, svc))
+	}
 	b.render(w, status, "service", sid, data)
 }
 
@@ -253,6 +256,10 @@ func (b *Backend) saveService(w http.ResponseWriter, r *http.Request, sid string
 	// with the key, and this key is never sent anywhere.
 	if (cur.Auth == policy.AuthBitcoinPSBTSign) != (f.Auth == policy.AuthBitcoinPSBTSign) {
 		again(http.StatusBadRequest, "A Bitcoin signing service stays one, and another service does not become one. Connect a new service for the other kind.")
+		return
+	}
+	if f.Auth == policy.AuthAESGCMSeal {
+		again(http.StatusBadRequest, "A service does not become a seal service: a seal service makes its own keys. Create one under Add key, Seal service.")
 		return
 	}
 	pool := cur.KeyPool

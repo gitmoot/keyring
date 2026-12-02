@@ -15,6 +15,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/gitmoot/keyring/internal/seal"
 	"github.com/gitmoot/keyring/internal/store"
 )
 
@@ -56,6 +57,9 @@ func inspectKeyFile(filename string, raw []byte) (keyFile, string) {
 		}
 		if strings.HasSuffix(lower, ".pem") || strings.HasSuffix(lower, ".key") {
 			return keyFile{}, "This file has no PEM private key in it. Check you picked the right file."
+		}
+		if seal.HasPrefix(string(raw)) {
+			return keyFile{}, errSealPasted.Error()
 		}
 		// No fingerprint: a hash of a secret confirms a guess at it (#128).
 		return keyFile{Kind: "text value"}, ""

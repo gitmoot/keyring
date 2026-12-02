@@ -317,9 +317,10 @@ func check(configPath, storePath string, stdout io.Writer) error {
 func missingKeys(cfg *policy.Config, keys map[string]string) []string {
 	var missing []string
 	for _, svc := range cfg.Services {
-		if svc.KeyPool {
-			// A pool names its key; any stored value of it will do.
-			if len(policy.PoolMembers(svc, keys, nil)) == 0 {
+		if svc.KeyPool || svc.Auth == policy.AuthAESGCMSeal {
+			// A pool names its key; any stored value of it will do. A seal
+			// service's values are its seal keys.
+			if len(policy.PoolMembers(svc, keys, nil)) == 0 && len(policy.SealValues(svc, keys, nil)) == 0 {
 				missing = append(missing, svc.Key)
 			}
 			continue
@@ -367,6 +368,11 @@ func serve(configPath, storePath string, stderr io.Writer) error {
 		// Kept closed: grants with bitcoin_max_sats_per_day sign nothing
 		// until the file is fixed; the file is never replaced.
 		fmt.Fprintf(stderr, "bitcoin daily totals unavailable: %v\n", err)
+	}
+	if err := handler.OpenSeal(storePath); err != nil {
+		// Kept closed likewise: capped seal operations and reveals are
+		// refused until the files are fixed.
+		fmt.Fprintf(stderr, "seal counts or reveals unavailable: %v\n", err)
 	}
 	usageFile := usagePath(storePath)
 	if rows, err := loadUsage(usageFile); err != nil {

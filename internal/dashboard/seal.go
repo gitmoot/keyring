@@ -1,0 +1,328 @@
+package dashboard
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"net/http"
+	"slices"
+	"strings"
+
+	"github.com/gitmoot/keyring/internal/policy"
+	"github.com/gitmoot/keyring/internal/seal"
+	"github.com/gitmoot/keyring/internal/server"
+	"github.com/gitmoot/keyring/internal/store"
+)
+
+// Seal services (gitmoot/keyring#221): the keyring generates their keys
+// here, on the owner's dashboard, and never shows them; a seal key is never
+// typed or pasted. Rotate puts a new key first, and the owner reads the
+// reveals agents asked for on the service's page, the one place their
+// plaintext is shown.
+
+// errSealPasted: a value pasted or typed anywhere starts with the seal key
+// prefix.
+var errSealPasted = errors.New("a seal key is never typed or pasted; the keyring generates seal keys")
+
+// errSealRename: an edit would rename or move a seal key's value, which
+// every ciphertext under it names as its key_id.
+var errSealRename = errors.New("seal keys and their values keep their names")
+
+func registerSeal(b *Backend) {
+	b.Admin.Handle("POST /new/seal", b.addSeal)
+	b.Admin.Handle("POST /services/{name}/seal-rotate", b.rotateSeal)
+	b.Admin.Handle("POST /services/{name}/seal-reveals/{id}/done", b.sealRevealDone)
+}
+
+// sealSettings are the settings an agent may hand the owner to paste.
+type sealSettings struct {
+	Service string `json:"service"`
+	Auth    string `json:"auth"`
+	Key     string `json:"key,omitempty"`
+	Project string `json:"project,omitempty"`
+}
+
+// sealKeyName is the key a seal service gets when none is named:
+// openapi-names gets OPENAPI_NAMES.
+func sealKeyName(service string) string {
+	name := strings.ToUpper(strings.ReplaceAll(service, "-", "_"))
+	if name != "" && name[0] >= '0' && name[0] <= '9' {
+		name = "SEAL_" + name
+	}
+	return name
+}
+
+func (b *Backend) renderNewSeal(w http.ResponseWriter, sid string, status int, f sealSettings, msg string) {
+	b.render(w, status, "newkey", sid, map[string]any{"MaxParts": maxParts,
+		"SealName": f.Service, "SealKey": f.Key, "SealProject": f.Project, "SealError": msg})
+}
+
+// addSeal creates a seal service with a new key of its own, KEY.<n>.
+func (b *Backend) addSeal(w http.ResponseWriter, r *http.Request, sid string) {
+	f := sealSettings{Service: strings.TrimSpace(r.PostFormValue("service")), Key: strings.TrimSpace(r.PostFormValue("key")),
+		Project: strings.TrimSpace(r.PostFormValue("project"))}
+	again := func(status int, msg string) { b.renderNewSeal(w, sid, status, f, msg) }
+	if !b.Admin.Confirm(sid, r.PostFormValue("password")) {
+		again(http.StatusForbidden, "Enter your dashboard password to create the seal service.")
+		return
+	}
+	if pasted := strings.TrimSpace(r.PostFormValue("pasted")); pasted != "" {
+		var p sealSettings
+		dec := json.NewDecoder(strings.NewReader(pasted))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&p); err != nil || dec.Decode(&struct{}{}) != io.EOF || p.Auth != policy.AuthAESGCMSeal {
+			f = sealSettings{}
+			again(http.StatusBadRequest, `Paste one JSON object with "service", "auth": "aes-gcm-seal" and optionally "key" and "project". Nothing was saved.`)
+			return
+		}
+		f = sealSettings{Service: strings.TrimSpace(p.Service), Key: strings.TrimSpace(p.Key), Project: strings.TrimSpace(p.Project)}
+	}
+	if f.Service == "" {
+		again(http.StatusBadRequest, "Name the service.")
+		return
+	}
+	if f.Key == "" {
+		f.Key = sealKeyName(f.Service)
+	}
+	if base, part := store.SplitPart(f.Key); part != "" || !store.ValidName(base) {
+		again(http.StatusBadRequest, "The key name must be letters, digits and _, not starting with a digit: the service's seal keys are its values.")
+		return
+	}
+	b.Mu.Lock()
+	defer b.Mu.Unlock()
+	next, err := policy.LoadAccess(b.rules().AccessFile)
+	if err != nil {
+		b.fail(w, sid, err)
+		return
+	}
+	if _, taken := next.Services[f.Service]; taken {
+		again(http.StatusConflict, "A service named "+f.Service+" exists already. Pick another name.")
+		return
+	}
+	keys, err := store.Load(b.StorePath)
+	if err != nil {
+		b.fail(w, sid, err)
+		return
+	}
+	for stored := range keys {
+		if base, _ := store.SplitPart(stored); base == f.Key {
+			again(http.StatusConflict, "A key named "+f.Key+" exists already: a seal service gets a new key of its own. Pick another key name.")
+			return
+		}
+	}
+	next.Services[f.Service] = policy.Service{Key: f.Key, Auth: policy.AuthAESGCMSeal, Project: f.Project}
+	cfg := &policy.Config{Rules: b.rules(), AccessList: next}
+	if err := cfg.Validate(); err != nil {
+		again(http.StatusBadRequest, err.Error())
+		return
+	}
+	before, err := b.loadMeta()
+	if err != nil {
+		b.fail(w, sid, err)
+		return
+	}
+	// Numbers go on from an earlier key of this name, so an old
+	// ciphertext's key_id never names the new key.
+	last := before[f.Key].LastNumber
+	part := nextNumber(&last, map[string]bool{})
+	full := f.Key + "." + part
+	value, err := seal.Generate()
+	if err != nil {
+		b.fail(w, sid, err)
+		return
+	}
+	keys[full] = value
+	if err := b.Proxy.CheckBitcoinChange(next, keys); err != nil {
+		again(http.StatusBadRequest, err.Error())
+		return
+	}
+	meta := maps.Clone(before)
+	if meta == nil {
+		meta = map[string]KeyMeta{}
+	}
+	now := b.Now().UTC()
+	meta[f.Key] = KeyMeta{UpdatedAt: &now, CreatedAt: &now, Values: []ValueNote{{Name: part}}, LastNumber: last}
+	if err := writeMeta(b.MetaPath, meta); err != nil {
+		b.fail(w, sid, err)
+		return
+	}
+	undoMeta := func(err error) error {
+		if metaErr := writeMeta(b.MetaPath, before); metaErr != nil {
+			err = errors.Join(err, fmt.Errorf("putting the key notes back failed too: %w", metaErr))
+		}
+		return err
+	}
+	if err := store.Move(b.StorePath, nil, map[string]string{full: value}); err != nil {
+		b.fail(w, sid, undoMeta(err))
+		return
+	}
+	saved, err := policy.SaveAccess(b.rules(), next)
+	if err != nil {
+		if delErr := store.Delete(b.StorePath, full); delErr != nil {
+			err = errors.Join(err, fmt.Errorf("removing the new seal key failed too: %w", delErr))
+		}
+		b.fail(w, sid, undoMeta(err))
+		return
+	}
+	b.Proxy.SwapWithOrder(saved, keys, valueOrder(meta))
+	b.Admin.Audit("seal_service_created", sid, map[string]any{"service": f.Service, "key": full})
+	http.Redirect(w, r, "/services/"+f.Service+"?done=seal-created", http.StatusSeeOther)
+}
+
+// sealService is the seal service name, or false after a 404.
+func (b *Backend) sealService(w http.ResponseWriter, r *http.Request, sid string) (string, policy.Service, bool) {
+	name := r.PathValue("name")
+	svc, ok := b.Proxy.Config().Services[name]
+	if !ok || svc.Auth != policy.AuthAESGCMSeal {
+		b.notFound(w, sid)
+		return "", svc, false
+	}
+	return name, svc, true
+}
+
+// rotateSeal makes a new seal key and puts it first in its key's list:
+// encrypt and rewrap use it from now on, and the older keys still open
+// their ciphertexts.
+func (b *Backend) rotateSeal(w http.ResponseWriter, r *http.Request, sid string) {
+	confirmed := b.Admin.Confirm(sid, r.PostFormValue("password"))
+	b.Mu.Lock()
+	defer b.Mu.Unlock()
+	name, svc, ok := b.sealService(w, r, sid)
+	if !ok {
+		return
+	}
+	if !confirmed {
+		b.renderService(w, sid, http.StatusForbidden, formOf(name, svc), "", "Enter your dashboard password to rotate the seal key.", "")
+		return
+	}
+	row, _, err := b.row(svc.Key)
+	if err != nil {
+		b.fail(w, sid, err)
+		return
+	}
+	if len(row.Parts) >= maxParts {
+		b.renderService(w, sid, http.StatusConflict, formOf(name, svc), "",
+			fmt.Sprintf("%s has %d values, the most a key holds: rewrap the ciphertexts under the oldest one, remove it on the key's page, then rotate.", svc.Key, maxParts), "")
+		return
+	}
+	keys, err := store.Load(b.StorePath)
+	if err != nil {
+		b.fail(w, sid, err)
+		return
+	}
+	before, err := b.loadMeta()
+	if err != nil {
+		b.fail(w, sid, err)
+		return
+	}
+	last := before[svc.Key].LastNumber
+	taken := map[string]bool{}
+	var notes []ValueNote
+	for _, p := range row.Parts {
+		taken[p.Name] = true
+		noteNumber(&last, p.Name)
+	}
+	if len(row.Parts) > 0 {
+		notes = row.notes()
+	}
+	part := nextNumber(&last, taken)
+	full := svc.Key + "." + part
+	value, err := seal.Generate()
+	if err != nil {
+		b.fail(w, sid, err)
+		return
+	}
+	keys[full] = value
+	cfg := b.Proxy.Config()
+	if err := b.Proxy.CheckBitcoinChange(cfg.AccessList, keys); err != nil {
+		b.renderService(w, sid, http.StatusBadRequest, formOf(name, svc), "", err.Error(), "")
+		return
+	}
+	meta := maps.Clone(before)
+	if meta == nil {
+		meta = map[string]KeyMeta{}
+	}
+	m := meta[svc.Key]
+	m.Values = append([]ValueNote{{Name: part}}, notes...)
+	m.LastNumber = max(m.LastNumber, last)
+	now := b.Now().UTC()
+	m.UpdatedAt = &now
+	meta[svc.Key] = m
+	if err := writeMeta(b.MetaPath, meta); err != nil {
+		b.fail(w, sid, err)
+		return
+	}
+	if err := store.Move(b.StorePath, nil, map[string]string{full: value}); err != nil {
+		if metaErr := writeMeta(b.MetaPath, before); metaErr != nil {
+			err = errors.Join(err, fmt.Errorf("putting the key notes back failed too: %w", metaErr))
+		}
+		b.fail(w, sid, err)
+		return
+	}
+	b.Proxy.SwapWithOrder(cfg, keys, valueOrder(meta))
+	b.Admin.Audit("seal_key_rotated", sid, map[string]any{"service": name, "key": full})
+	http.Redirect(w, r, "/services/"+name+"?done=seal-rotated", http.StatusSeeOther)
+}
+
+// sealRevealDone removes a reveal the owner dealt with.
+func (b *Backend) sealRevealDone(w http.ResponseWriter, r *http.Request, sid string) {
+	confirmed := b.Admin.Confirm(sid, r.PostFormValue("password"))
+	name, svc, ok := b.sealService(w, r, sid)
+	if !ok {
+		return
+	}
+	if !confirmed {
+		b.renderService(w, sid, http.StatusForbidden, formOf(name, svc), "", "Enter your dashboard password to mark the reveal done.", "")
+		return
+	}
+	id := r.PathValue("id")
+	if err := b.Proxy.SealRevealDone(name, id); errors.Is(err, server.ErrNoSealReveal) {
+		b.renderService(w, sid, http.StatusNotFound, formOf(name, svc), "", "That reveal is not waiting any more.", "")
+		return
+	} else if err != nil {
+		b.fail(w, sid, err)
+		return
+	}
+	b.Admin.Audit("seal_reveal_done", sid, map[string]any{"service": name, "reveal": id})
+	http.Redirect(w, r, "/services/"+name+"?done=seal-done", http.StatusSeeOther)
+}
+
+// sealPage is what the service page shows for a seal service: its keys by
+// name (never a value) and the reveals waiting for the owner, with their
+// plaintext. Showing them is audited, by reveal id.
+func (b *Backend) sealPage(sid, name string, svc policy.Service) map[string]any {
+	data := map[string]any{}
+	keys, err := store.Load(b.StorePath)
+	if err != nil {
+		data["SealKeyError"] = "The key store could not be read."
+	} else if meta, err := b.loadMeta(); err != nil {
+		data["SealKeyError"] = "The key notes could not be read."
+	} else {
+		ids := policy.SealValues(svc, keys, valueOrder(meta)[svc.Key])
+		if len(ids) == 0 {
+			data["SealKeyError"] = "No seal key is stored, so every call is refused: rotate to make one."
+		} else {
+			data["SealCurrent"], data["SealOlder"] = ids[0], ids[1:]
+		}
+		var broken []string
+		for _, id := range ids {
+			if !seal.IsKey(keys[id]) {
+				broken = append(broken, id)
+			}
+		}
+		data["SealBroken"] = broken
+	}
+	reveals := b.Proxy.SealReveals(name)
+	data["SealReveals"] = reveals
+	if len(reveals) > 0 {
+		ids := make([]string, 0, len(reveals))
+		for _, rv := range reveals {
+			ids = append(ids, rv.ID)
+		}
+		slices.Sort(ids)
+		b.Admin.Audit("seal_reveals_shown", sid, map[string]any{"service": name, "reveals": ids})
+	}
+	return data
+}

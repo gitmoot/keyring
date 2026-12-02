@@ -11,6 +11,7 @@ import (
 	"github.com/gitmoot/keyring/internal/bitcoin"
 	"github.com/gitmoot/keyring/internal/policy"
 	"github.com/gitmoot/keyring/internal/requests"
+	"github.com/gitmoot/keyring/internal/seal"
 	"github.com/gitmoot/keyring/internal/server"
 	"github.com/gitmoot/keyring/internal/store"
 )
@@ -40,6 +41,7 @@ func (b *Backend) pendingRequests() ([]requests.Request, error) {
 var requestNotices = map[string]string{
 	"approved":         "Approved. The agent can call those APIs now.",
 	"approved-waiting": "Approved. The new service works once you add its key on the Keys page.",
+	"approved-seal":    "Approved, except for seal services: a request never gives seal ops. Open the agent's grant for each seal service on this page and tick the ops it needs.",
 	"declined":         "Request declined.",
 }
 
@@ -61,7 +63,7 @@ const newKeyChoice = "+new"
 // with several values, is not in the store and never offered.
 func keyFits(access policy.AccessList, notifyToken string, keys map[string]string, svc *requests.NewService, name string) bool {
 	value, stored := keys[name]
-	if !stored || value == "" || svc.Auth != policy.AuthQuery && !server.HeaderSafe(value) || bitcoin.IsKey(value) {
+	if !stored || value == "" || svc.Auth != policy.AuthQuery && !server.HeaderSafe(value) || bitcoin.IsKey(value) || seal.IsKey(value) {
 		return false
 	}
 	return access.CheckKeySharing(svc.Name, svc.Service(name), notifyToken) == nil
@@ -226,7 +228,14 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 	// A mainnet Bitcoin service gets the sats limits posted for it, which
 	// its typed name and daily limit confirm (owner, 2026-11-26).
 	limits := map[string][2]int64{}
+	// A seal service is never granted by a request: its grant lists seal
+	// ops and caps only the owner picks, in the grant editor (#221).
+	var sealSkipped []string
 	for _, svc := range req.Services {
+		if next.Services[svc].Auth == policy.AuthAESGCMSeal {
+			sealSkipped = append(sealSkipped, svc)
+			continue
+		}
 		acc := fullAccess()
 		if next.Services[svc].BitcoinMainnet() {
 			var msg string
@@ -274,13 +283,19 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 		fields["bitcoin_limits"] = limits
 	}
 	fields["new_agent"] = !exists
+	if len(sealSkipped) > 0 {
+		fields["seal_not_granted"] = sealSkipped
+	}
 	b.Admin.Audit("request_approved", sid, fields)
 	if _, _, err := b.Requests.Take(id); err != nil {
 		b.fail(w, sid, fmt.Errorf("the access was granted, but the request could not be removed from the queue: %w", err))
 		return
 	}
 	done := "approved"
-	if waiting {
+	switch {
+	case len(sealSkipped) > 0:
+		done = "approved-seal"
+	case waiting:
 		done = "approved-waiting"
 	}
 	http.Redirect(w, r, "/access?done="+done, http.StatusSeeOther)
