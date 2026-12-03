@@ -1257,14 +1257,21 @@ func (b *Backend) addKey(w http.ResponseWriter, r *http.Request, sid string) {
 		b.fail(w, sid, err)
 		return
 	}
-	if err := store.Move(b.StorePath, nil, values); err != nil {
+	// Fenced, as every publication is: the store published can hold a hand
+	// edit that retires a seal value.
+	if err := b.Proxy.SealFence(func() error {
+		if err := store.Move(b.StorePath, nil, values); err != nil {
+			return err
+		}
+		b.Proxy.SwapWithOrder(b.Proxy.Config(), keys, valueOrder(meta))
+		return nil
+	}); err != nil {
 		if metaErr := writeMeta(b.MetaPath, before); metaErr != nil {
 			err = errors.Join(err, fmt.Errorf("putting the key notes back failed too: %w", metaErr))
 		}
 		b.fail(w, sid, err)
 		return
 	}
-	b.Proxy.SwapWithOrder(b.Proxy.Config(), keys, valueOrder(meta))
 	fields := map[string]any{"key": name}
 	if _, plain := values[name]; !plain {
 		var parts []string
@@ -1731,8 +1738,11 @@ func (b *Backend) apply() error {
 	if err != nil {
 		return err
 	}
-	b.Proxy.Swap(cfg, keys)
-	return nil
+	// Fenced: the files read can remove a seal value or service.
+	return b.Proxy.SealFence(func() error {
+		b.Proxy.Swap(cfg, keys)
+		return nil
+	})
 }
 
 func (b *Backend) keyPage(w http.ResponseWriter, r *http.Request, sid string) {
@@ -2067,13 +2077,19 @@ func (b *Backend) replaceKey(w http.ResponseWriter, r *http.Request, sid string)
 			return
 		}
 	}
-	if err := store.Set(b.StorePath, target, value); err != nil {
+	// Live at once with the running config, as upload does: nothing can fail
+	// after the value is stored, so the store and the keyring agree (#128).
+	// Fenced: replacing a value can retire a seal value.
+	if err := b.Proxy.SealFence(func() error {
+		if err := store.Set(b.StorePath, target, value); err != nil {
+			return err
+		}
+		b.Proxy.Swap(cfg, keys)
+		return nil
+	}); err != nil {
 		b.fail(w, sid, err)
 		return
 	}
-	// Live at once with the running config, as upload does: nothing can fail
-	// after the value is stored, so the store and the keyring agree (#128).
-	b.Proxy.Swap(cfg, keys)
 	if meta, err := b.loadMeta(); err == nil {
 		now := b.Now().UTC()
 		meta[name] = meta[name].renewed(now) // new value: not tested, no longer leaked
@@ -2208,16 +2224,23 @@ func (b *Backend) deleteKey(w http.ResponseWriter, r *http.Request, sid string) 
 		purgeErr = b.dropSealReveals(removedSeal)
 	}
 	// Fenced: once the values are gone, no seal call still answers with
-	// them.
+	// them. One store write: if it fails, no value is deleted and the proxy
+	// keeps what the store still holds.
 	if err := b.Proxy.SealFence(func() error {
-		for _, kn := range stored {
-			if err := store.Delete(b.StorePath, kn); err != nil {
-				return err
+		after, err := store.Update(b.StorePath, func(keys map[string]string) error {
+			for _, kn := range stored {
+				if _, ok := keys[kn]; !ok {
+					return fmt.Errorf("no key named %q", kn)
+				}
+				delete(keys, kn)
 			}
-			delete(keys, kn)
+			return nil
+		})
+		if err != nil {
+			return err
 		}
 		// Dropping metadata must not keep the deleted value live in the proxy.
-		b.Proxy.Swap(b.Proxy.Config(), keys)
+		b.Proxy.Swap(b.Proxy.Config(), after)
 		return nil
 	}); err != nil {
 		b.fail(w, sid, err)

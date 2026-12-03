@@ -203,8 +203,24 @@ func (b *Backend) addSeal(w http.ResponseWriter, r *http.Request, sid string) {
 		return err
 	}
 	// Checked again under the store's lock, so a value written under the
-	// key since it was loaded is never joined by a seal key.
-	published, err := store.Update(b.StorePath, sealKeyClaim(f.Key, full, value))
+	// key since it was loaded is never joined by a seal key. Fenced: the
+	// access file and store published can remove or replace another seal
+	// service (a hand edit not yet applied).
+	err = b.Proxy.SealFence(func() error {
+		published, err := store.Update(b.StorePath, sealKeyClaim(f.Key, full, value))
+		if err != nil {
+			return err
+		}
+		saved, err := policy.SaveAccess(b.ownRules(), next)
+		if err != nil {
+			if delErr := store.Delete(b.StorePath, full); delErr != nil {
+				err = errors.Join(err, fmt.Errorf("removing the new seal key failed too: %w", delErr))
+			}
+			return err
+		}
+		b.Proxy.SwapWithOrder(saved, published, valueOrder(meta))
+		return nil
+	})
 	if errors.Is(err, errSealKeyTaken) {
 		if metaErr := writeMeta(b.MetaPath, before); metaErr != nil {
 			b.fail(w, sid, metaErr)
@@ -217,15 +233,6 @@ func (b *Backend) addSeal(w http.ResponseWriter, r *http.Request, sid string) {
 		b.fail(w, sid, undoMeta(err))
 		return
 	}
-	saved, err := policy.SaveAccess(b.ownRules(), next)
-	if err != nil {
-		if delErr := store.Delete(b.StorePath, full); delErr != nil {
-			err = errors.Join(err, fmt.Errorf("removing the new seal key failed too: %w", delErr))
-		}
-		b.fail(w, sid, undoMeta(err))
-		return
-	}
-	b.Proxy.SwapWithOrder(saved, published, valueOrder(meta))
 	b.Admin.Audit("seal_service_created", sid, map[string]any{"service": f.Service, "key": full})
 	http.Redirect(w, r, "/services/"+f.Service+"?done=seal-created", http.StatusSeeOther)
 }

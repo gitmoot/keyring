@@ -185,14 +185,20 @@ func (b *Backend) uploadKey(w http.ResponseWriter, r *http.Request, sid string) 
 		again(http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := store.Set(b.StorePath, name, value); err != nil {
+	// The running config with the new value: keys parsed at load (APNs,
+	// signers) pick it up. Nothing here can fail after the value is stored,
+	// so the store and the running keyring never disagree. Fenced, as every
+	// publication is.
+	if err := b.Proxy.SealFence(func() error {
+		if err := store.Set(b.StorePath, name, value); err != nil {
+			return err
+		}
+		b.Proxy.Swap(b.Proxy.Config(), keys)
+		return nil
+	}); err != nil {
 		b.fail(w, sid, err)
 		return
 	}
-	// The running config with the new value: keys parsed at load (APNs,
-	// signers) pick it up. Nothing here can fail after the value is stored,
-	// so the store and the running keyring never disagree.
-	b.Proxy.Swap(b.Proxy.Config(), keys)
 	if meta, err := b.loadMeta(); err == nil {
 		now := b.Now().UTC()
 		created := meta[name].CreatedAt
