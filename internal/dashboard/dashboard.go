@@ -472,10 +472,6 @@ type StoreChange struct {
 	// Order, when not nil, is the value order published with the map;
 	// otherwise the order in force stays.
 	Order map[string][]string
-	// Then, when set, runs once the map is written and before it is
-	// published, and returns the settings it is published with. On an
-	// error nothing is published: Then undoes what must be.
-	Then func() (*policy.Config, error)
 }
 
 // errRefused: a StoreChange.Edit refused the map it read; nothing was
@@ -488,7 +484,10 @@ var errRefused = errors.New("change refused")
 // stored meanwhile is kept and put in force, and once CommitStore returns
 // no seal call answers with a value the change removed or replaced. It
 // returns the map published. Every key change of the dashboard and of
-// consent links goes through it; never call it inside another SealFence.
+// consent links that is one store write goes through it; one that saves
+// the access file too (moveValues, addSeal) runs its writes, rollback and
+// one publication in its own seal fence. Never call it inside another
+// SealFence.
 func CommitStore(proxy *server.Handler, path string, c StoreChange) (map[string]string, error) {
 	var published map[string]string
 	err := proxy.SealFence(func() error {
@@ -496,11 +495,6 @@ func CommitStore(proxy *server.Handler, path string, c StoreChange) (map[string]
 		keys, err := store.Update(path, func(keys map[string]string) error { return c.Edit(cfg, keys) })
 		if err != nil {
 			return err
-		}
-		if c.Then != nil {
-			if cfg, err = c.Then(); err != nil {
-				return err
-			}
 		}
 		if c.Order != nil {
 			proxy.SwapWithOrder(cfg, keys, c.Order)
@@ -561,7 +555,7 @@ func (b *Backend) rowsOf(keys map[string]string) ([]keyRow, error) {
 	}
 	cfg := b.Proxy.Config()
 	usage := b.Proxy.Usage()
-	has := keyNamesOf(cfg, keys)
+	has := keyNamesOf(cfg, keys, "")
 	// One row per key: MODAL.id and MODAL.secret are the parts of MODAL.
 	parts := groupParts(has, meta)
 	var bases []string
@@ -665,16 +659,23 @@ func (b *Backend) rowsOf(keys map[string]string) ([]keyRow, error) {
 	return rows, nil
 }
 
-// keyNamesOf is every name the keys table shows: each stored name (true)
-// and each name a service sends that has no value (false).
-func keyNamesOf(cfg *policy.Config, keys map[string]string) map[string]bool {
-	has := make(map[string]bool, len(keys))
+// keyNamesOf is every name the keys table shows, of key base alone unless
+// base is "": each stored name (true) and each name a service sends that
+// has no value (false).
+func keyNamesOf(cfg *policy.Config, keys map[string]string, base string) map[string]bool {
+	of := func(name string) bool {
+		b, _ := store.SplitPart(name)
+		return base == "" || b == base
+	}
+	has := map[string]bool{}
 	for name := range keys {
-		has[name] = true
+		if of(name) {
+			has[name] = true
+		}
 	}
 	for _, svc := range cfg.Services {
 		for _, kn := range svc.KeyNames() {
-			if !has[kn] {
+			if !has[kn] && of(kn) {
 				has[kn] = false
 			}
 		}
@@ -702,7 +703,7 @@ func groupParts(has map[string]bool, meta map[string]KeyMeta) map[string][]keyPa
 // under a part and those a service names, in its list order m, and whether
 // a value is stored under the bare name.
 func keyParts(cfg *policy.Config, keys map[string]string, name string, m KeyMeta) (parts []keyPart, baseStored bool) {
-	has := keyNamesOf(cfg, keys)
+	has := keyNamesOf(cfg, keys, name)
 	return groupParts(has, map[string]KeyMeta{name: m})[name], has[name]
 }
 

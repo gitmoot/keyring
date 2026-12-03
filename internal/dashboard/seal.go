@@ -204,14 +204,14 @@ func (b *Backend) addSeal(w http.ResponseWriter, r *http.Request, sid string) {
 		b.fail(w, sid, err)
 		return
 	}
-	// Claimed and checked on the store read the write makes, so a value
-	// written under the key since it was loaded is never joined by a seal
-	// key. The access file is saved once the key is stored, and both are
+	// Inside one seal fence: the key is claimed and checked on the store
+	// read the write makes, so a value written under the key since it was
+	// loaded is never joined by a seal key; the access file is saved once
+	// the key is stored (and the key removed again if that fails); both are
 	// published together.
 	var refusal string
-	_, err = CommitStore(b.Proxy, b.StorePath, StoreChange{
-		Order: valueOrder(meta),
-		Edit: func(_ *policy.Config, keys map[string]string) error {
+	err = b.Proxy.SealFence(func() error {
+		keys, err := store.Update(b.StorePath, func(keys map[string]string) error {
 			if err := sealKeyClaim(f.Key, full, value)(keys); err != nil {
 				return err
 			}
@@ -220,17 +220,19 @@ func (b *Backend) addSeal(w http.ResponseWriter, r *http.Request, sid string) {
 				return errRefused
 			}
 			return nil
-		},
-		Then: func() (*policy.Config, error) {
-			saved, err := policy.SaveAccess(b.ownRules(), next)
-			if err != nil {
-				if delErr := store.Delete(b.StorePath, full); delErr != nil {
-					err = errors.Join(err, fmt.Errorf("removing the new seal key failed too: %w", delErr))
-				}
-				return nil, err
+		})
+		if err != nil {
+			return err
+		}
+		saved, err := policy.SaveAccess(b.ownRules(), next)
+		if err != nil {
+			if delErr := store.Delete(b.StorePath, full); delErr != nil {
+				err = errors.Join(err, fmt.Errorf("removing the new seal key failed too: %w", delErr))
 			}
-			return saved, nil
-		},
+			return err
+		}
+		b.Proxy.SwapWithOrder(saved, keys, valueOrder(meta))
+		return nil
 	})
 	if err != nil {
 		if metaErr := b.metaBack(before); metaErr != nil {

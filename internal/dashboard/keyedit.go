@@ -128,8 +128,8 @@ func redirectSeedError(w http.ResponseWriter, r *http.Request, name string, err 
 
 // refusedStoredKey sends the browser back to key name's page with the
 // message for err when it is a *policy.StoredKeyError (a Bitcoin or seal
-// key where it may not be), errSealRename or errSealEdit, and reports
-// whether it did.
+// key where it may not be), errSealRename, errSealEdit or a moveRefused,
+// and reports whether it did.
 func refusedStoredKey(w http.ResponseWriter, r *http.Request, name string, err error) bool {
 	if errors.Is(err, errSealRename) {
 		http.Redirect(w, r, "/keys/"+name+"?error=seal-rename", http.StatusSeeOther)
@@ -137,6 +137,10 @@ func refusedStoredKey(w http.ResponseWriter, r *http.Request, name string, err e
 	}
 	if errors.Is(err, errSealEdit) {
 		http.Redirect(w, r, "/keys/"+name+"?error=seal-edit", http.StatusSeeOther)
+		return true
+	}
+	if refused := (moveRefused{}); errors.As(err, &refused) {
+		http.Redirect(w, r, "/keys/"+name+"?error="+refused.code, http.StatusSeeOther)
 		return true
 	}
 	var refused *policy.StoredKeyError
@@ -241,7 +245,11 @@ func (b *Backend) moveValues(moves, add map[string]string, notes func(meta map[s
 	// stored: the moves of values the write found stored; put: the values
 	// under their new names and the added ones.
 	var stored, put map[string]string
-	plan := func(cfg *policy.Config, keys map[string]string) error {
+	// stage checks the change on keys, the store read inside the fence, and
+	// edits them: the values under their new names (the old names go too
+	// when no service moves). Every check that decides the change runs here,
+	// on that read; the callers' earlier reads only pick an early error page.
+	stage := func(cfg *policy.Config, keys map[string]string) error {
 		// A ciphertext names its seal value (key_id): seal values never
 		// move, and a seal key gets no value here. The stored values
 		// decide, so a seal key no service names is held too.
@@ -256,6 +264,9 @@ func (b *Backend) moveValues(moves, add map[string]string, notes func(meta map[s
 				return errSealEdit
 			}
 		}
+		if err := checkMoves(keyNamesOf(cfg, keys, ""), keys, moves, add); err != nil {
+			return err
+		}
 		stored, put = map[string]string{}, maps.Clone(add)
 		if put == nil {
 			put = map[string]string{}
@@ -265,14 +276,6 @@ func (b *Backend) moveValues(moves, add map[string]string, notes func(meta map[s
 				stored[from] = to
 				put[to] = v
 			}
-		}
-		return nil
-	}
-	// stage checks the change on keys and edits them: the values under
-	// their new names (the old names go too when no service moves).
-	stage := func(cfg *policy.Config, keys map[string]string) error {
-		if err := plan(cfg, keys); err != nil {
-			return err
 		}
 		if len(services) == 0 {
 			if err := store.MoveIn(keys, stored, add); err != nil {
@@ -304,22 +307,27 @@ func (b *Backend) moveValues(moves, add map[string]string, notes func(meta map[s
 	var cleanup error
 	err = b.Proxy.SealFence(func() error {
 		cfg := b.Proxy.Config()
-		// Planned first on a read without the store lock: a change that
-		// puts no value writes no store, so needs none (its directory may
-		// not even exist).
 		keys, err := store.Load(b.StorePath)
 		if err != nil {
 			return err
 		}
-		switch err := stage(cfg, keys); {
-		case errors.Is(err, store.ErrUnchanged):
-			// Nothing to write: keys stay the store as read.
-		case err != nil:
+		// This read only decides whether the store is written. A change
+		// that puts no value (nothing it moves is stored, nothing added)
+		// writes no store, so takes no store lock (its directory may not
+		// even exist): it is staged on this read. Otherwise it is staged on
+		// the map the write reads, under the store's lock.
+		writes := len(add) > 0
+		for from := range moves {
+			_, ok := keys[from]
+			writes = writes || ok
+		}
+		if writes {
+			keys, err = store.Update(b.StorePath, func(keys map[string]string) error { return stage(cfg, keys) })
+		} else {
+			err = stage(cfg, keys)
+		}
+		if err != nil && !errors.Is(err, store.ErrUnchanged) {
 			return err
-		default:
-			if keys, err = store.Update(b.StorePath, func(keys map[string]string) error { return stage(cfg, keys) }); err != nil {
-				return err
-			}
 		}
 		if len(services) > 0 {
 			if cfg, err = policy.SaveAccess(b.rules(), next); err != nil {
@@ -351,6 +359,55 @@ func (b *Backend) moveValues(moves, add map[string]string, notes func(meta map[s
 		return nil, errors.Join(err, b.metaBack(before))
 	}
 	return services, cleanup
+}
+
+// moveRefused: the store read inside the seal fence no longer has a name a
+// change moves, or has a name it would give; nothing is written and the
+// key's page shows code.
+type moveRefused struct{ code string }
+
+func (e moveRefused) Error() string { return "change refused: " + e.code }
+
+// checkMoves checks moves (old name -> new name) and the names add gives
+// against names (keyNamesOf: every name stored or sent by a service) and
+// keys, the store read inside the fence. Every moved name is still its
+// key's (a key's bare name may be moved without being stored while its key
+// has a name), and no new name is taken: neither the name itself nor, for a
+// key renamed, any name of its new key, bare or part. Names the change
+// moves away do not count as taken.
+func checkMoves(names map[string]bool, keys, moves, add map[string]string) error {
+	held := map[string]bool{}  // bases with a name
+	taken := map[string]bool{} // bases with a name that stays
+	for n := range names {
+		base, _ := store.SplitPart(n)
+		held[base] = true
+		if _, moved := moves[n]; !moved {
+			taken[base] = true
+		}
+	}
+	for from, to := range moves {
+		fromBase, part := store.SplitPart(from)
+		if _, ok := names[from]; !ok && (part != "" || !held[fromBase]) {
+			return moveRefused{"value-unknown"}
+		}
+		toBase, _ := store.SplitPart(to)
+		if toBase != fromBase && taken[toBase] {
+			return moveRefused{"name-taken"}
+		}
+		if _, ok := names[to]; ok {
+			if _, away := moves[to]; !away {
+				return moveRefused{"value-taken"}
+			}
+		}
+	}
+	for to := range add {
+		if _, ok := keys[to]; ok {
+			if _, away := moves[to]; !away {
+				return moveRefused{"value-taken"}
+			}
+		}
+	}
+	return nil
 }
 
 // moveNotes moves the dashboard's notes (status, dates, file kind, value

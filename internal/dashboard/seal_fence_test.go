@@ -258,6 +258,10 @@ func TestAccessSavePublishesTheStoreOnDisk(t *testing.T) {
 	if _, err := policy.SaveAccess(e.backend.rules(), access); err != nil {
 		t.Fatal(err)
 	}
+	e.reload(t)
+	if _, ok := e.proxy.Config().Roles["deimos"]; !ok {
+		t.Fatal("the agent to revoke is not in force")
+	}
 	w := e.whileFenced(func() *httptest.ResponseRecorder {
 		return e.request("POST", "/agents/deimos/revoke", url.Values{"password": {password}, "confirm": {"yes"}})
 	}, func() {
@@ -273,6 +277,60 @@ func TestAccessSavePublishesTheStoreOnDisk(t *testing.T) {
 	}
 	if code := e.proxyCall(); code != 200 || e.seenAuth.Load() != "Bearer "+newValue {
 		t.Fatalf("the proxy does not serve the store on disk: %d %v", code, e.seenAuth.Load())
+	}
+}
+
+// A rename checks its source and destination on the store read inside the
+// seal fence: when another writer removed the key's value and stored a
+// value under the new name while the rename waited, it is refused and
+// writes nothing, so no service is pointed at that other credential.
+func TestRenameChecksNamesOnTheStoreItPublishes(t *testing.T) {
+	e := newEnv(t)
+	const other = "sk-other-credential-0123456789"
+	before, _ := os.ReadFile(e.backend.rules().AccessFile)
+	w := e.whileFenced(func() *httptest.ResponseRecorder {
+		return e.request("POST", "/keys/API_KEY/rename", url.Values{"new_name": {"RENAMED"}, "password": {password}})
+	}, func() {
+		if err := store.Delete(e.backend.StorePath, "API_KEY"); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Set(e.backend.StorePath, "RENAMED", other); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if loc := w.Header().Get("Location"); w.Code != http.StatusSeeOther || loc != "/keys/API_KEY?error=name-taken" {
+		t.Fatalf("rename: %d %s", w.Code, loc)
+	}
+	if after, _ := os.ReadFile(e.backend.rules().AccessFile); string(after) != string(before) {
+		t.Fatal("a refused rename changed the access file")
+	}
+	if key := e.proxy.Config().Services["api"].Key; key != "API_KEY" {
+		t.Fatalf("the service in force sends %q", key)
+	}
+	if e.proxyCall(); e.seenAuth.Load() == "Bearer "+other {
+		t.Fatal("the proxy sends the other credential")
+	}
+}
+
+// A value renamed is still stored, on the read inside the seal fence: one
+// removed while the rename waited is refused, and nothing is written.
+func TestRenameValueRefusesAValueRemovedMeanwhile(t *testing.T) {
+	e := newEnv(t)
+	e.request("POST", "/keys", url.Values{"name": {"CLAUDE_KEYS"}, "value": {"sk-ant-a-0000", "sk-ant-b-1111"}, "password": {password}})
+	var keys map[string]string
+	w := e.whileFenced(func() *httptest.ResponseRecorder {
+		return e.request("POST", "/keys/CLAUDE_KEYS/rename-value", url.Values{"part": {"1"}, "new_part": {"main"}, "password": {password}})
+	}, func() {
+		if err := store.Delete(e.backend.StorePath, "CLAUDE_KEYS.1"); err != nil {
+			t.Fatal(err)
+		}
+		keys = e.storeAt()
+	})
+	if loc := w.Header().Get("Location"); w.Code != http.StatusSeeOther || loc != "/keys/CLAUDE_KEYS?error=value-unknown" {
+		t.Fatalf("rename value: %d %s", w.Code, loc)
+	}
+	if after := e.storeAt(); !maps.Equal(after, keys) {
+		t.Fatalf("a refused rename wrote the store: %v", slices.Sorted(maps.Keys(after)))
 	}
 }
 
