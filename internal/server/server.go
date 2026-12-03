@@ -607,7 +607,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if signingAuth == policy.AuthAESGCMSeal {
-		h.serveSeal(w, r, snap, svc, roleName, service, access, sealOp, &rec)
+		h.serveSeal(w, r, roleName, service, access, sealOp, &rec)
 		return
 	}
 	var selected *workspace.Selection
@@ -1459,10 +1459,7 @@ func (h *Handler) openTunnel(w http.ResponseWriter, r *http.Request, svc policy.
 func (h *Handler) addBytes(role, service string, n, limit int64, now time.Time) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	day := now.UTC().Format("2006-01-02")
-	if day != h.day {
-		h.day, h.counts, h.bytes = day, map[[2]string]int{}, map[[2]string]int64{}
-	}
+	h.chargeDay(now)
 	k := [2]string{role, service}
 	if h.bytes[k]+n > limit || (n == 0 && h.bytes[k] >= limit) {
 		return false
@@ -1471,15 +1468,36 @@ func (h *Handler) addBytes(role, service string, n, limit int64, now time.Time) 
 	return true
 }
 
+// chargeDay is the UTC day a call that read the clock at now is counted
+// on: now's, moving the counts to it, or the day the counts are on when
+// now's is before it, so a call that read the clock just before midnight
+// never takes the counts back a day. h.mu is held.
+func (h *Handler) chargeDay(now time.Time) string {
+	day := now.UTC().Format(time.DateOnly)
+	if day < h.day {
+		return h.day
+	}
+	if day != h.day {
+		h.day, h.counts, h.bytes = day, map[[2]string]int{}, map[[2]string]int64{}
+	}
+	return day
+}
+
 // refund gives back a call that never reached the service.
 func (h *Handler) refund(role, service string, limit int, now time.Time) {
+	h.refundOn(role, service, limit, now.UTC().Format(time.DateOnly))
+}
+
+// refundOn gives back a call counted on UTC day, if the counts are still
+// on it.
+func (h *Handler) refundOn(role, service string, limit int, day string) {
 	if limit <= 0 {
 		return
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	k := [2]string{role, service}
-	if now.UTC().Format("2006-01-02") == h.day && h.counts[k] > 0 {
+	if day == h.day && h.counts[k] > 0 {
 		h.counts[k]--
 	}
 }
@@ -1491,10 +1509,23 @@ func (h *Handler) take(role, service string, limit int, now time.Time) bool {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	day := now.UTC().Format("2006-01-02")
-	if day != h.day {
-		h.day, h.counts, h.bytes = day, map[[2]string]int{}, map[[2]string]int64{}
-	}
+	h.chargeDay(now)
+	return h.countCall(role, service, limit)
+}
+
+// takeToday is take on the clock read under the counts' lock, and returns
+// the UTC day the call is counted on (chargeDay), for its other daily
+// counts.
+func (h *Handler) takeToday(role, service string, limit int) (string, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	day := h.chargeDay(h.now())
+	return day, limit <= 0 || h.countCall(role, service, limit)
+}
+
+// countCall counts one call on the counts' day if it stays within limit.
+// h.mu is held.
+func (h *Handler) countCall(role, service string, limit int) bool {
 	k := [2]string{role, service}
 	if h.counts[k] >= limit {
 		return false

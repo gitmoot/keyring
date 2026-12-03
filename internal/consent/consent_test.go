@@ -357,6 +357,29 @@ func TestValueLinkRefusesSealKey(t *testing.T) {
 	}
 }
 
+// Every posted field is checked, not only the ones read into a value: a
+// seal key in any other field, or in a field's name, is refused too.
+func TestValueLinkRefusesSealKeyInAnyField(t *testing.T) {
+	e := newEnv(t)
+	path := e.link("proxy")
+	key, err := seal.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, form := range map[string]url.Values{
+		"value": {"value": {"proxy-secret-value"}, "note": {key}},
+		"name":  {"value": {"proxy-secret-value"}, key: {"x"}},
+	} {
+		w := e.page("POST", path, form, fromPage)
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "seal key is never pasted") || strings.Contains(w.Body.String(), key) {
+			t.Fatalf("%s: %d %s", name, w.Code, w.Body)
+		}
+	}
+	if e.keys.get("PROXY_KEY") != "" {
+		t.Fatal("a form with a seal key was stored")
+	}
+}
+
 func TestLinkExpires(t *testing.T) {
 	e := newEnv(t)
 	path := e.link("proxy")

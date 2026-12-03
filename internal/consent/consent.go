@@ -719,19 +719,12 @@ func (s *Server) linkSubmit(w http.ResponseWriter, r *http.Request, id string, p
 			}
 			values[key] = extra
 		}
-		// A seal key is never pasted, wherever in a value it is: the
-		// keyring generates seal keys (#221). The proxy form's fields are
-		// checked as typed, before proxyValue encodes them into a URL
-		// where the prefix would no longer read as one.
-		typed := make([]string, 0, len(values)+3)
-		if svc.Auth == policy.AuthEgressProxy {
-			typed = append(typed, r.PostFormValue("username"), r.PostFormValue("password"), r.PostFormValue("proxy"))
-		}
-		for _, v := range values {
-			typed = append(typed, v)
-		}
-		for _, v := range typed {
-			if strings.Contains(v, seal.Prefix) {
+		// A seal key is never pasted, wherever in the form it is: the
+		// keyring generates seal keys (#221). Every posted field is
+		// checked as typed, names included: a value read from them may no
+		// longer show the prefix (proxyValue encodes into a URL).
+		for field, typed := range r.PostForm {
+			if strings.Contains(field, seal.Prefix) || slices.ContainsFunc(typed, func(v string) bool { return strings.Contains(v, seal.Prefix) }) {
 				err = errors.New("a seal key")
 				retry.Message = "Not saved: a seal key is never pasted; the keyring generates seal keys."
 			}

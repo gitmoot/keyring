@@ -124,9 +124,9 @@ First failure: {{.FirstFailure.UTC.Format "2006-01-02T15:04:05Z"}}; last failure
 <p class="hint">For short private text agents must not hold, such as a person's name: agents encrypt it and get a ciphertext back, check a candidate against one (match), ask you to read one (reveal) and move one to the newest key (rewrap). The keyring generates the service's key now; a seal key is never typed, pasted or shown. Agents get no op until you tick it in their grant.</p>
 {{with .SealError}}<p class="error">{{.}}</p>{{end}}
 <form method="post" action="/new/seal"><input type="hidden" name="csrf" value="{{.CSRF}}">
-<label>Service<input name="service" value="{{.SealName}}" pattern="[a-z0-9][a-z0-9\-]*" placeholder="openapi-names" autocapitalize="none" autocomplete="off" spellcheck="false"></label>
-<label>Key name <span class="mute">optional, from the service name</span><input name="key" value="{{.SealKey}}" pattern="[A-Za-z_][A-Za-z0-9_]*" placeholder="OPENAPI_NAMES" autocapitalize="characters" autocomplete="off" spellcheck="false"></label>
-<label>Project <span class="mute">optional</span><input name="project" value="{{.SealProject}}" pattern="[a-z0-9][a-z0-9\-]*" autocapitalize="none" autocomplete="off" spellcheck="false"></label>
+<label>Service<input name="service" pattern="[a-z0-9][a-z0-9\-]*" placeholder="openapi-names" autocapitalize="none" autocomplete="off" spellcheck="false"></label>
+<label>Key name <span class="mute">optional, from the service name</span><input name="key" pattern="[A-Za-z_][A-Za-z0-9_]*" placeholder="OPENAPI_NAMES" autocapitalize="characters" autocomplete="off" spellcheck="false"></label>
+<label>Project <span class="mute">optional</span><input name="project" pattern="[a-z0-9][a-z0-9\-]*" autocapitalize="none" autocomplete="off" spellcheck="false"></label>
 <label>Or paste the settings an agent gave you<textarea name="pasted" rows="2" spellcheck="false" placeholder='{"service":"openapi-names","auth":"aes-gcm-seal"}'></textarea></label>
 {{template "password" .}}
 <div class="actions"><button>Create seal service</button></div>

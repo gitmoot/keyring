@@ -484,6 +484,34 @@ func TestSealIsHostModeOnly(t *testing.T) {
 	}
 }
 
+// A restored state holding a seal key, whole or inside a longer value, is
+// refused by /unlock: the instance stays locked.
+func TestUnlockRefusesSealValue(t *testing.T) {
+	up := upstreamEcho(t)
+	value, err := sealkey.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	x := newInst(t, "")
+	key := newKey(t)
+	x.setUp("fern", key, up.URL, "fern-value")
+	var blobs []string
+	for _, v := range []string{value, `{"token":"` + value + `"}`} {
+		blobs = append(blobs, sealedWith(t, x.in, func(s *State) { s.Keys["OTHER"] = v }))
+	}
+	x.in.Close()
+	for i, blob := range blobs {
+		y := newInst(t, "")
+		code, out := y.call("POST", "/unlock", map[string]any{"data_key": key, "state": blob})
+		if msg, _ := out["error"].(string); code != http.StatusBadRequest || !strings.Contains(msg, "key OTHER: a seal key value is not stored in an instance") || strings.Contains(msg, value) {
+			t.Fatalf("unlock %d with a seal value: %d %v", i, code, out)
+		}
+		if _, out := y.call("GET", "/status", nil); out["unlocked"] != false {
+			t.Fatalf("unlocked with a seal value: %v", out)
+		}
+	}
+}
+
 func TestNetworkMoveRebindsTheProxy(t *testing.T) {
 	up := upstreamEcho(t)
 	x := newInst(t, "")

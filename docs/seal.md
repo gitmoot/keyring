@@ -13,7 +13,8 @@ error message or a log line.
 
 Seal services run in host mode only (`keyring serve`, with its dashboard). An
 instance (see [instance-mode.md](instance-mode.md)) refuses settings with an
-`aes-gcm-seal` service, and refuses any key value holding a seal key.
+`aes-gcm-seal` service, and refuses any key value holding a seal key, also in
+a state it is unlocked with.
 
 ## 1. Create the service
 
@@ -145,7 +146,7 @@ any input.
 | 422 `{"error":"unknown key_id"}` | `key_id` is not a value the service has now (for example, it was removed). |
 | 422 `{"error":"cannot open"}` | The ciphertext does not open with that key, `aad` and service. |
 | 429 | `daily_requests`, `seal_max_matches_per_day` or `seal_max_reveals_per_day` reached. |
-| 503 | The service has no seal key; any value under its key is not a numbered seal key keyring generated (the value is damaged: every op is refused until it is removed on the key's page, even when no good value is left); the daily counts or reveals cannot be saved; the reveal inbox is full (`reveal inbox full`, 1000 waiting); or, for reveal, no dashboard shows the reveals (`keyring serve` without the dashboard) or the service was removed while the call ran (`service removed`). |
+| 503 | The service has no seal key; any value under its key is not a numbered seal key keyring generated (the value is damaged: every op is refused until it is removed on the key's page, even when no good value is left); the daily counts or reveals cannot be saved; the reveal inbox is full (`reveal inbox full`, 1000 waiting); the service was removed, or is no longer a seal service, by the time the body was read (`no longer served`); or, for reveal, no dashboard shows the reveals (`keyring serve` without the dashboard) or the service was removed while the call ran (`service removed`). |
 
 A capped call counts when it is accepted, before decryption. A call answered
 with 422 or 503 still counts against its seal cap. A call refused by a seal
@@ -166,7 +167,9 @@ current.
 
 To rotate, open the service's page and use **Rotate** (it asks for your
 password). Keyring generates the next value, which becomes current, and
-keeps the older ones. Rewrap each stored ciphertext, then remove the old
+keeps the older ones; a call uses the values in force once its body is read.
+Rotate is refused while any value under the key is damaged: remove those on
+the key's page first. Rewrap each stored ciphertext, then remove the old
 value on the key's page. Removing a seal value, or deleting a key that holds
 seal values (**Delete value only** or **Remove completely**), needs a ticked
 confirmation, because every ciphertext still under it stops opening
@@ -215,4 +218,6 @@ Neither holds a plaintext. If either file is unreadable, or is not one
 keyring would write (for example a negative count, or the same role, service
 and op counted twice), keyring leaves it as it is and refuses capped ops (or
 reveals) with 503 until you fix it. A call's `daily_requests` and its seal
-cap count the same UTC day: the one the call was charged on.
+cap count the same UTC day: the one the call was charged on. A call that read
+the clock just before midnight, charged after one of the next day, counts on
+that next day: the counts never go back a day.

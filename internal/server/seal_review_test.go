@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -497,5 +499,77 @@ func TestSealAllValuesDamagedSaysRemove(t *testing.T) {
 	w := sealPost(h, "encrypt", map[string]string{"plaintext": "x", "aad": "a"})
 	if body := w.Body.String(); w.Code != 503 || !strings.Contains(body, "NAMES.1 is damaged") || !strings.Contains(body, "removes it") || strings.Contains(body, "generates one") || strings.Contains(body, "junk") {
 		t.Fatalf("encrypt with only damaged values = %d %s", w.Code, body)
+	}
+}
+
+// A call whose body arrives slowly uses the keys in use once the body is
+// read: the key rotated in meanwhile, the old one removed, encrypts; a
+// service removed meanwhile answers nothing.
+func TestSealUsesKeysCurrentAfterBody(t *testing.T) {
+	k1, _ := seal.Generate()
+	k2, _ := seal.Generate()
+	cfg := sealConfig(t, sealAll)
+	h, _, _ := sealHandler(t, cfg, map[string]string{"NAMES.1": k1, "API_KEY": "sk"})
+	slow := func(meanwhile func()) *httptest.ResponseRecorder {
+		pr, pw := io.Pipe()
+		r := httptest.NewRequest("POST", "/_keyring/seal/names/encrypt", pr)
+		r.RemoteAddr = caller + ":51000"
+		r.Header.Set(TokenHeader, testToken)
+		w := httptest.NewRecorder()
+		done := make(chan struct{})
+		go func() { defer close(done); h.ServeHTTP(w, r) }()
+		// Write returns once the handler has read this half of the body.
+		if _, err := pw.Write([]byte(`{"plaintext": "Ada",`)); err != nil {
+			t.Fatal(err)
+		}
+		meanwhile()
+		_, _ = pw.Write([]byte(` "aad": "a"}`))
+		pw.Close()
+		<-done
+		return w
+	}
+	w := slow(func() {
+		h.Swap(cfg, map[string]string{"NAMES.1": k1, "NAMES.2": k2, "API_KEY": "sk"})
+		h.SetValueOrder(map[string][]string{"NAMES": {"2", "1"}})
+		h.SwapWithOrder(cfg, map[string]string{"NAMES.2": k2, "API_KEY": "sk"}, map[string][]string{"NAMES": {"2"}})
+	})
+	var s sealed
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &s) != nil || s.KeyID != seal.KeyID("NAMES.2", k2) {
+		t.Fatalf("encrypt across a rotation = %d %s", w.Code, w.Body)
+	}
+	removed := sealConfig(t, sealAll)
+	delete(removed.Services, "names")
+	delete(removed.Roles["phobos"].Access, "names")
+	w = slow(func() { h.Swap(removed, map[string]string{"NAMES.2": k2, "API_KEY": "sk"}) })
+	if w.Code != 503 || !strings.Contains(w.Body.String(), "no longer served") {
+		t.Fatalf("encrypt across the service's removal = %d %s", w.Code, w.Body)
+	}
+}
+
+// A call that read the clock before midnight, charged after calls of the
+// next day, counts on that day: it never takes the daily counts back a
+// day, which would start them again.
+func TestSealChargeNeverGoesBackADay(t *testing.T) {
+	k1, _ := seal.Generate()
+	cfg := sealConfig(t, policy.Access{SealOps: []string{"encrypt", "match"}, SealMaxMatchesPerDay: 2, DailyRequests: 3})
+	h, _, _ := sealHandler(t, cfg, map[string]string{"NAMES.1": k1, "API_KEY": "sk"})
+	today := time.Date(2031, 3, 5, 0, 0, 1, 0, time.UTC)
+	h.now = func() time.Time { return today }
+	s := sealEncrypt(t, h, "Ada", "a")
+	sealMatch(t, h, s, "a", "ada")
+	h.now = func() time.Time { return today.Add(-2 * time.Second) }
+	sealMatch(t, h, s, "a", "ada")
+	h.now = func() time.Time { return today }
+	if w := sealPost(h, "encrypt", map[string]string{"plaintext": "x", "aad": "a"}); w.Code != 429 {
+		t.Fatalf("fourth call of the day = %d %s", w.Code, w.Body)
+	}
+	h.mu.Lock()
+	day := h.day
+	h.mu.Unlock()
+	h.seal.mu.Lock()
+	sealDay := h.seal.day
+	h.seal.mu.Unlock()
+	if day != "2031-03-05" || sealDay != day {
+		t.Fatalf("daily_requests on %s, the seal cap on %s", day, sealDay)
 	}
 }

@@ -93,18 +93,18 @@ func sealKeyName(service string) string {
 	return name
 }
 
-func (b *Backend) renderNewSeal(w http.ResponseWriter, sid string, status int, f sealSettings, msg string) {
-	b.render(w, status, "newkey", sid, map[string]any{"MaxParts": maxParts,
-		"SealName": f.Service, "SealKey": f.Key, "SealProject": f.Project, "SealError": msg})
+// renderNewSeal shows the new key page with msg on the seal form, which
+// always comes back empty: whatever was typed or pasted (a seal key, say)
+// is never written back into the page.
+func (b *Backend) renderNewSeal(w http.ResponseWriter, sid string, status int, msg string) {
+	b.render(w, status, "newkey", sid, map[string]any{"MaxParts": maxParts, "SealError": msg})
 }
 
 // addSeal creates a seal service with a new key of its own, KEY.<n>.
 func (b *Backend) addSeal(w http.ResponseWriter, r *http.Request, sid string) {
 	f := sealSettings{Service: strings.TrimSpace(r.PostFormValue("service")), Key: strings.TrimSpace(r.PostFormValue("key")),
 		Project: strings.TrimSpace(r.PostFormValue("project"))}
-	// A refused form comes back empty: whatever was typed or pasted (a
-	// seal key, say) is never written back into the page.
-	again := func(status int, msg string) { b.renderNewSeal(w, sid, status, sealSettings{}, msg) }
+	again := func(status int, msg string) { b.renderNewSeal(w, sid, status, msg) }
 	if !b.Admin.Confirm(sid, r.PostFormValue("password")) {
 		again(http.StatusForbidden, "Enter your dashboard password to create the seal service.")
 		return
@@ -288,6 +288,13 @@ func (b *Backend) rotateSeal(w http.ResponseWriter, r *http.Request, sid string)
 	keys, err := store.Load(b.StorePath)
 	if err != nil {
 		b.fail(w, sid, err)
+		return
+	}
+	// A damaged value refuses every call whatever key is first: rotating
+	// would only add a key no call can use until it is removed.
+	if broken := policy.SealBroken(svc, keys); len(broken) > 0 {
+		b.renderService(w, sid, http.StatusConflict, formOf(name, svc), "",
+			"Not rotated: "+svc.Key+" has damaged values ("+strings.Join(broken, ", ")+"), not seal keys the keyring generated, so every call is refused. Remove the damaged values on the key's page first, then rotate.", "")
 		return
 	}
 	before, err := b.loadMeta()

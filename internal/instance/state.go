@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"maps"
 	"regexp"
+	"slices"
 
 	"github.com/gitmoot/keyring/internal/googlelogin"
 	"github.com/gitmoot/keyring/internal/policy"
@@ -101,6 +102,13 @@ func (s *State) config(auditName string, container bool) (*policy.Config, error)
 		}
 		if svc.Auth == policy.AuthAESGCMSeal {
 			return nil, fmt.Errorf("service %s: aes-gcm-seal services are not available in instance mode (host mode only)", name)
+		}
+	}
+	// Nor does it hold a seal key, checked on every state it commits, one
+	// restored by /unlock included.
+	for _, name := range slices.Sorted(maps.Keys(s.Keys)) {
+		if err := refuseSealValue(s.Keys[name]); err != nil {
+			return nil, fmt.Errorf("key %s: %w", name, err)
 		}
 	}
 	// Round-trip through JSON so the config never shares maps or pointers

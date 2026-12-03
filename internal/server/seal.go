@@ -299,7 +299,7 @@ func sealNote(op string, c sealCall, keyID, result string) string {
 // checked: the operation must be granted (403), the body valid (400), the
 // daily limits not reached (429) and the keys usable (503); a ciphertext
 // that does not open, or names a key_id the service no longer has, is 422.
-func (h *Handler) serveSeal(w http.ResponseWriter, r *http.Request, snap *snapshot, svc policy.Service, role, service string, access policy.Access,
+func (h *Handler) serveSeal(w http.ResponseWriter, r *http.Request, role, service string, access policy.Access,
 	op string, rec *auditRecord) {
 	reply := func(status int, v any) {
 		w.Header().Set("Content-Type", "application/json")
@@ -326,28 +326,38 @@ func (h *Handler) serveSeal(w http.ResponseWriter, r *http.Request, snap *snapsh
 		fail(http.StatusBadRequest, err.Error(), "")
 		return
 	}
+	// The keys in use once the body is read decide, not the ones when the
+	// call came in: a slow body never encrypts under a key rotated out or
+	// removed meanwhile.
+	snap := h.snap.Load()
+	svc, ok := snap.config.Services[service]
+	if !ok || svc.Auth != policy.AuthAESGCMSeal {
+		fail(http.StatusServiceUnavailable, "seal service "+service+" is no longer served", sealNote(op, c, c.keyID, "removed"))
+		return
+	}
 	if op == policy.SealReveal && !h.seal.inbox.Load() {
 		fail(http.StatusServiceUnavailable, "reveal shows the plaintext on the owner's dashboard, and this keyring serves none", sealNote(op, c, c.keyID, "no-inbox"))
 		return
 	}
-	// One time, taken when the call is charged, for every daily count it
-	// touches: daily_requests and the seal cap count the same UTC day.
-	now := h.now()
-	if !h.take(role, service, access.DailyRequests, now) {
+	// One UTC day, read from the clock when the call is charged, for every
+	// daily count it touches: daily_requests and the seal cap.
+	day, ok := h.takeToday(role, service, access.DailyRequests)
+	if !ok {
 		fail(http.StatusTooManyRequests, "daily limit reached", "")
 		return
 	}
+	refund := func() { h.refundOn(role, service, access.DailyRequests, day) }
 	if limit := access.SealCap(op); limit > 0 {
-		if status, why := h.seal.count(role, service, op, limit, now); status != http.StatusOK {
+		if status, why := h.seal.count(role, service, op, limit, day); status != http.StatusOK {
 			// A refused call spends no daily request, as for a 503.
-			h.refund(role, service, access.DailyRequests, now)
+			refund()
 			fail(status, why, sealNote(op, c, c.keyID, "refused"))
 			return
 		}
 	}
 	idx := snap.seal[service]
 	unavailable := func(name string) {
-		h.refund(role, service, access.DailyRequests, now)
+		refund()
 		fail(http.StatusServiceUnavailable, "seal key unavailable: "+name+" is damaged (not a seal key the keyring generated under a number); the owner removes it on the service's page", sealNote(op, c, name, "unavailable"))
 	}
 	// A damaged key set fails closed: no op runs while any value of the
@@ -358,7 +368,7 @@ func (h *Handler) serveSeal(w http.ResponseWriter, r *http.Request, snap *snapsh
 		return
 	}
 	if len(idx.ids) == 0 {
-		h.refund(role, service, access.DailyRequests, now)
+		refund()
 		fail(http.StatusServiceUnavailable, "seal key unavailable: "+svc.Key+" has no value; the owner generates one on the service's page", sealNote(op, c, "", "unavailable"))
 		return
 	}
@@ -385,8 +395,8 @@ func (h *Handler) serveSeal(w http.ResponseWriter, r *http.Request, snap *snapsh
 		reply(http.StatusOK, map[string]bool{"match": matched})
 	case policy.SealReveal:
 		if err := h.addReveal(SealReveal{Role: role, Service: service, Ticket: c.ticket, AAD: c.aad, KeyID: c.keyID,
-			CT: base64.StdEncoding.EncodeToString(c.ct), Nonce: base64.StdEncoding.EncodeToString(c.nonce)}, now); err != nil {
-			h.refund(role, service, access.DailyRequests, now)
+			CT: base64.StdEncoding.EncodeToString(c.ct), Nonce: base64.StdEncoding.EncodeToString(c.nonce)}, h.now()); err != nil {
+			refund()
 			fail(http.StatusServiceUnavailable, err.Error(), sealNote(op, c, c.keyID, "unsaved"))
 			return
 		}
@@ -401,7 +411,7 @@ func (h *Handler) serveSeal(w http.ResponseWriter, r *http.Request, snap *snapsh
 		}
 		ct, nonce, err := seal.Encrypt(value, service, c.aad, text)
 		if err != nil {
-			h.refund(role, service, access.DailyRequests, now)
+			refund()
 			fail(http.StatusServiceUnavailable, "seal unavailable", sealNote(op, c, currentID, "failed"))
 			return
 		}
@@ -661,16 +671,18 @@ func writeSealState(path string, v any) error {
 	return fileutil.WriteAtomic(path, append(raw, '\n'), 0o600)
 }
 
-// count counts one capped call of op on now's UTC day if the day's count
-// stays within limit, saving the count before the call goes on: attempts
-// count, so a caller cannot try candidates past the cap.
-func (b *sealBook) count(role, service, op string, limit int, now time.Time) (int, string) {
+// count counts one capped call of op on UTC day ("2006-01-02") if the
+// day's count stays within limit, saving the count before the call goes
+// on: attempts count, so a caller cannot try candidates past the cap. A
+// day before the one the counts are on counts on theirs: the counts never
+// go back a day.
+func (b *sealBook) count(role, service, op string, limit int, day string) (int, string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.countsPath == "" || b.countsUnavailable {
 		return http.StatusServiceUnavailable, sealCapName(op) + " needs the daily seal counts on disk, which are unavailable"
 	}
-	if day := now.UTC().Format(time.DateOnly); day > b.day {
+	if day > b.day {
 		b.day, b.counts = day, nil
 	}
 	if b.counts == nil {

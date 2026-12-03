@@ -161,6 +161,24 @@ func TestSealPageSaysDamagedValuesGo(t *testing.T) {
 	}
 }
 
+// Rotate is refused while any value under the seal key is damaged: the
+// owner removes the damaged values first.
+func TestSealRotateRefusedWhileDamaged(t *testing.T) {
+	e := newEnv(t)
+	e.newSeal()
+	if err := store.Set(e.backend.StorePath, "NAMES.old", "junk"); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := store.Load(e.backend.StorePath)
+	w := e.request("POST", "/services/names/seal-rotate", url.Values{"password": {password}})
+	if body := w.Body.String(); w.Code != http.StatusConflict || !strings.Contains(body, "NAMES.old") || !strings.Contains(body, "Remove the damaged values on the key&#39;s page first") || strings.Contains(body, "junk") {
+		t.Fatalf("rotate with a damaged value: %d %s", w.Code, body)
+	}
+	if after, _ := store.Load(e.backend.StorePath); len(after) != len(before) {
+		t.Fatalf("rotate with a damaged value stored a key: %d values, %d before", len(after), len(before))
+	}
+}
+
 // Approving a request that skips a seal service and adds a service waiting
 // for its key says both.
 func TestApprovingMixedRequestSaysBoth(t *testing.T) {
