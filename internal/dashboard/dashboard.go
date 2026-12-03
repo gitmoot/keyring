@@ -465,8 +465,9 @@ func (b *Backend) metaBack(before map[string]KeyMeta) error {
 type StoreChange struct {
 	// Edit validates and edits keys, the map the write read under the
 	// store's lock, against cfg, the settings in force; an error writes
-	// nothing. It runs under the store's lock: it must not write the
-	// store nor wait on slow I/O.
+	// nothing, but store.ErrUnchanged (keys left as read) writes nothing
+	// and still publishes keys. It runs under the store's lock: it must
+	// not write the store nor wait on slow I/O.
 	Edit func(cfg *policy.Config, keys map[string]string) error
 	// Order, when not nil, is the value order published with the map;
 	// otherwise the order in force stays.
@@ -1815,29 +1816,6 @@ func (b *Backend) connectKey(w http.ResponseWriter, r *http.Request, sid string)
 	}
 	b.Admin.Audit("key_connected", sid, fields)
 	http.Redirect(w, r, "/keys/"+name+"?done=connected", http.StatusSeeOther)
-}
-
-// apply loads the saved access file and keys and swaps them into the proxy,
-// with the running rules, as a reload does: a stored Bitcoin key a proxy
-// service would use is refused at request time. Callers hold b.Mu.
-func (b *Backend) apply() error {
-	access, err := policy.LoadAccess(b.rules().AccessFile)
-	if err != nil {
-		return err
-	}
-	cfg := &policy.Config{Rules: b.rules(), AccessList: access}
-	if err := cfg.Validate(); err != nil {
-		return err
-	}
-	keys, err := store.Load(b.StorePath)
-	if err != nil {
-		return err
-	}
-	// Fenced: the files read can remove a seal value or service.
-	return b.Proxy.SealFence(func() error {
-		b.Proxy.Swap(cfg, keys)
-		return nil
-	})
 }
 
 func (b *Backend) keyPage(w http.ResponseWriter, r *http.Request, sid string) {

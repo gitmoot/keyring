@@ -105,15 +105,23 @@ func TestSetAllRejectsPartialCredentialBundle(t *testing.T) {
 	}
 }
 
-// SetChecked writes and returns the very map its check saw, and writes
-// nothing when the check refuses.
-func TestSetChecked(t *testing.T) {
+// Update writes and returns the very map its change saw, writes nothing
+// when the change refuses, and returns the map read without writing it on
+// ErrUnchanged.
+func TestUpdate(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "keys.json")
+	if keys, err := Update(path, func(map[string]string) error { return ErrUnchanged }); err != nil || len(keys) != 0 {
+		t.Fatalf("unchanged empty store: %v, %v", keys, err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("an unchanged update wrote the store: %v", err)
+	}
 	if err := Set(path, "A", "a"); err != nil {
 		t.Fatal(err)
 	}
 	var checked map[string]string
-	written, err := SetChecked(path, map[string]string{"B": "b"}, func(keys map[string]string) error {
+	written, err := Update(path, func(keys map[string]string) error {
+		keys["B"] = "b"
 		checked = keys
 		return nil
 	})
@@ -122,11 +130,14 @@ func TestSetChecked(t *testing.T) {
 		t.Fatalf("written %v, checked %v, on disk %v, %v", written, checked, disk, err)
 	}
 	refusal := os.ErrPermission
-	if _, err := SetChecked(path, map[string]string{"C": "c"}, func(map[string]string) error { return refusal }); err != refusal {
+	if _, err := Update(path, func(keys map[string]string) error { keys["C"] = "c"; return refusal }); err != refusal {
 		t.Fatalf("refused: %v", err)
 	}
 	if after, _ := Load(path); !reflect.DeepEqual(after, disk) {
 		t.Fatalf("a refused update wrote %v", after)
+	}
+	if read, err := Update(path, func(map[string]string) error { return ErrUnchanged }); err != nil || !reflect.DeepEqual(read, disk) {
+		t.Fatalf("unchanged: %v, %v", read, err)
 	}
 }
 
@@ -147,8 +158,7 @@ func TestConcurrentWritesAreAllKept(t *testing.T) {
 				errs <- Set(path, name, "v")
 				return
 			}
-			_, err := SetChecked(path, map[string]string{name: "v"}, func(map[string]string) error { return nil })
-			errs <- err
+			errs <- SetAll(path, map[string]string{name: "v"})
 		}()
 	}
 	wg.Wait()

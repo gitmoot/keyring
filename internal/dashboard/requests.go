@@ -231,8 +231,8 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 		refuse(err.Error())
 		return
 	}
-	// One store snapshot: the key picked is checked against the values put
-	// in force.
+	// The key is picked on this read; the save checks it again on the keys
+	// it puts in force (saveAndApply).
 	keys, err := store.Load(b.StorePath)
 	if err != nil {
 		b.fail(w, sid, err)
@@ -291,7 +291,7 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 		return
 	}
 	// Saved first, so a failed save leaves the request pending as it was.
-	if err := b.saveAndApplyKeys(next, keys); err != nil {
+	if err := b.saveAndApply(next); err != nil {
 		if refused := (*policy.StoredKeyError)(nil); errors.As(err, &refused) {
 			refuse(refused.Error())
 			return

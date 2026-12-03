@@ -578,30 +578,40 @@ func (b *Backend) saveCell(w http.ResponseWriter, r *http.Request, sid string) {
 	http.Redirect(w, r, "/access?done=saved", http.StatusSeeOther)
 }
 
-// saveAndApply writes the access file and swaps it into the proxy. The keys
-// are read first: once the file is written nothing can fail, so the file and
-// the running config never disagree, and a token shown after a rotation is
-// the one in force. Callers hold b.Mu.
+// saveAndApply writes the access file and swaps it into the proxy with the
+// keys as they are on disk. Callers hold b.Mu.
 func (b *Backend) saveAndApply(next policy.AccessList) error {
-	keys, err := store.Load(b.StorePath)
-	if err != nil {
-		return err
-	}
-	return b.saveAndApplyKeys(next, keys)
+	return b.saveAndApplyChecked(next, nil)
 }
 
-// saveAndApplyKeys is saveAndApply with keys already loaded, for a caller
-// that checked the very values it puts in force. It saves nothing and
-// returns a *policy.StoredKeyError when the change would have a service
-// use a stored key it may not, such as a Bitcoin key outside a Bitcoin
-// signing service (server.Handler.CheckStoredKeyChange). The save and swap
-// run inside the seal fence: a change can remove or replace a seal service
-// or withdraw a grant on one. Callers hold b.Mu, outside any SealFence.
-func (b *Backend) saveAndApplyKeys(next policy.AccessList, keys map[string]string) error {
-	if err := b.Proxy.CheckStoredKeyChange(next, keys); err != nil {
-		return err
-	}
+// saveAndApplyChecked is saveAndApply with check, when set, run first on
+// the keys it puts in force; a check error saves nothing. It saves nothing
+// either and returns a *policy.StoredKeyError when the change would have a
+// service use a stored key it may not, such as a Bitcoin key outside a
+// Bitcoin signing service (server.Handler.CheckStoredKeyChange). The keys
+// are read, checked, and put in force with the saved file inside the seal
+// fence, where every key write of the keyring publishes: the proxy gets the
+// store on disk, never a read from before a write that came meanwhile
+// (and a reader needs no store lock: a write replaces the file whole).
+// Once the file is written nothing can fail, so the file and the running
+// config never disagree, and a token shown after a rotation is the one in
+// force. The fence also covers the change itself: it can remove or replace
+// a seal service or withdraw a grant on one. Callers hold b.Mu, outside any
+// SealFence.
+func (b *Backend) saveAndApplyChecked(next policy.AccessList, check func(keys map[string]string) error) error {
 	return b.Proxy.SealFence(func() error {
+		keys, err := store.Load(b.StorePath)
+		if err != nil {
+			return err
+		}
+		if check != nil {
+			if err := check(keys); err != nil {
+				return err
+			}
+		}
+		if err := b.Proxy.CheckStoredKeyChange(next, keys); err != nil {
+			return err
+		}
 		cfg, err := policy.SaveAccess(b.rules(), next)
 		if err != nil {
 			return err
@@ -612,25 +622,26 @@ func (b *Backend) saveAndApplyKeys(next policy.AccessList, keys map[string]strin
 }
 
 // saveChecked saves next like saveAndApply when the service name, as next
-// has it, works with its keys in the same store snapshot it puts in force;
-// otherwise it returns the message to show and saves nothing. Refused are a
-// service other than a Bitcoin signing service that would use a Bitcoin key,
-// and a bitcoin-psbt-sign service whose key does not fit it (another
-// network, a WIF key given paths) or that another service signs with on the
-// other side of mainnet: validation does not read the store, so
-// that would otherwise show only on the first PSBT. Callers hold b.Mu and
-// have validated next.
+// has it, works with the keys it puts in force; otherwise it returns the
+// message to show and saves nothing. Refused are a service other than a
+// Bitcoin signing service that would use a Bitcoin key, and a
+// bitcoin-psbt-sign service whose key does not fit it (another network, a
+// WIF key given paths) or that another service signs with on the other side
+// of mainnet: validation does not read the store, so that would otherwise
+// show only on the first PSBT. Callers hold b.Mu and have validated next.
 func (b *Backend) saveChecked(next policy.AccessList, name string) (string, error) {
-	keys, err := store.Load(b.StorePath)
-	if err != nil {
-		return "", err
-	}
-	if svc := next.Services[name]; svc.Auth == policy.AuthBitcoinPSBTSign {
-		if msg := bitcoinKeyProblem(next, name, keys); msg != "" {
-			return msg, nil
+	var msg string
+	err := b.saveAndApplyChecked(next, func(keys map[string]string) error {
+		if next.Services[name].Auth == policy.AuthBitcoinPSBTSign {
+			if msg = bitcoinKeyProblem(next, name, keys); msg != "" {
+				return errRefused
+			}
 		}
+		return nil
+	})
+	if errors.Is(err, errRefused) {
+		return msg, nil
 	}
-	err = b.saveAndApplyKeys(next, keys)
 	if refused := (*policy.StoredKeyError)(nil); errors.As(err, &refused) {
 		return refused.Error(), nil
 	}

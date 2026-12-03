@@ -95,33 +95,17 @@ func Names(path string) ([]string, error) {
 
 // Set adds or replaces one key.
 func Set(path, name, value string) error {
-	_, err := SetChecked(path, map[string]string{name: value}, nil)
-	return err
-}
-
-// SetChecked adds or replaces values in one store update. check, when set,
-// gets the whole map that will be written and can refuse it; that same map
-// is written and returned, so a caller can put in force exactly what was
-// checked and stored. The store's lock is held from the read to the rename
-// (update), so no other writer, in this process or another, comes between.
-// check runs under that lock: it must not write the store (the write would
-// wait for the lock forever) nor wait on slow I/O.
-func SetChecked(path string, values map[string]string, check func(map[string]string) error) (map[string]string, error) {
-	for name, value := range values {
-		if !ValidName(name) {
-			return nil, fmt.Errorf("invalid key name %q: use letters, digits and _", name)
-		}
-		if value == "" {
-			return nil, errors.New("empty value")
-		}
+	if !ValidName(name) {
+		return fmt.Errorf("invalid key name %q: use letters, digits and _", name)
 	}
-	return Update(path, func(keys map[string]string) error {
-		maps.Copy(keys, values)
-		if check == nil {
-			return nil
-		}
-		return check(keys)
+	if value == "" {
+		return errors.New("empty value")
+	}
+	_, err := Update(path, func(keys map[string]string) error {
+		keys[name] = value
+		return nil
 	})
+	return err
 }
 
 // Delete removes one key. Deleting a missing key is an error, so a typo is
@@ -144,7 +128,10 @@ func SetAll(path string, values map[string]string) error {
 			return errors.New("invalid credential bundle")
 		}
 	}
-	_, err := SetChecked(path, values, nil)
+	_, err := Update(path, func(keys map[string]string) error {
+		maps.Copy(keys, values)
+		return nil
+	})
 	return err
 }
 
@@ -201,9 +188,13 @@ func MoveIn(keys, moves, add map[string]string) error {
 	return nil
 }
 
+// ErrUnchanged, returned by an Update change, says it left the map as read:
+// Update then writes nothing and returns that map.
+var ErrUnchanged = errors.New("store unchanged")
+
 // Update is every store write: under the store's lock it reads the store,
-// lets change edit the map (or refuse, writing nothing), writes that map and
-// returns it.
+// lets change edit the map (or refuse, writing nothing; or return
+// ErrUnchanged, writing nothing), writes that map and returns it.
 func Update(path string, change func(keys map[string]string) error) (map[string]string, error) {
 	unlock, err := lock(path)
 	if err != nil {
@@ -214,7 +205,9 @@ func Update(path string, change func(keys map[string]string) error) (map[string]
 	if err != nil {
 		return nil, err
 	}
-	if err := change(keys); err != nil {
+	if err := change(keys); errors.Is(err, ErrUnchanged) {
+		return keys, nil
+	} else if err != nil {
 		return nil, err
 	}
 	if err := save(path, keys); err != nil {

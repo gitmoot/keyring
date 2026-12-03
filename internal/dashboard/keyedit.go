@@ -207,7 +207,9 @@ func renameRefs(access *policy.AccessList, moves map[string]string) []string {
 // store change is checked (seal values never move nor gain values; a
 // *policy.StoredKeyError if a service other than a Bitcoin signing service
 // would use a Bitcoin key) on the map the write reads, and that map is what
-// the proxy gets (CommitStore). When no service reference moves, the store
+// the proxy gets (CommitStore); a change that puts no value (renamed names
+// with nothing stored) writes no store but is still published, with its
+// value order. When no service reference moves, the store
 // changes in one atomic write. Otherwise the store gets the values under
 // their new names while keeping the old ones, then the access list is
 // written, and only then are the old names removed: at every step the
@@ -276,7 +278,10 @@ func (b *Backend) moveValues(moves, add map[string]string, notes func(meta map[s
 			}
 			// No service but a Bitcoin signing service may use a Bitcoin
 			// key (an added value joins a key pool).
-			return b.Proxy.CheckStoredKeyChange(cfg.AccessList, keys)
+			if err := b.Proxy.CheckStoredKeyChange(cfg.AccessList, keys); err != nil {
+				return err
+			}
+			return unchangedIfEmpty(put)
 		}})
 		if err != nil {
 			return nil, errors.Join(err, b.metaBack(before))
@@ -296,7 +301,10 @@ func (b *Backend) moveValues(moves, add map[string]string, notes func(meta map[s
 			for from := range stored {
 				delete(after, from)
 			}
-			return b.Proxy.CheckStoredKeyChange(next, after)
+			if err := b.Proxy.CheckStoredKeyChange(next, after); err != nil {
+				return err
+			}
+			return unchangedIfEmpty(put)
 		},
 		Then: func() (*policy.Config, error) {
 			cfg, err := policy.SaveAccess(b.rules(), next)
@@ -323,6 +331,15 @@ func (b *Backend) moveValues(moves, add map[string]string, notes func(meta map[s
 		}
 	}
 	return services, err
+}
+
+// unchangedIfEmpty is store.ErrUnchanged when moveValues puts no value: a
+// rename of names with nothing stored writes no store, yet is published.
+func unchangedIfEmpty(put map[string]string) error {
+	if len(put) == 0 {
+		return store.ErrUnchanged
+	}
+	return nil
 }
 
 // moveNotes moves the dashboard's notes (status, dates, file kind, value

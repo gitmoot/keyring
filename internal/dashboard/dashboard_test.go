@@ -144,6 +144,26 @@ func (e *env) proxyCall() int {
 	return w.Code
 }
 
+// reload puts the access file and the store on disk in force with the
+// running rules, as serve does on SIGHUP: a stored Bitcoin key a proxy
+// service would use is refused at request time.
+func (e *env) reload(t *testing.T) {
+	t.Helper()
+	access, err := policy.LoadAccess(e.backend.rules().AccessFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &policy.Config{Rules: e.backend.rules(), AccessList: access}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	keys, err := store.Load(e.backend.StorePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.proxy.Swap(cfg, keys)
+}
+
 func TestKeysPageListsWithoutValues(t *testing.T) {
 	e := newEnv(t)
 	e.proxyCall()
@@ -491,9 +511,7 @@ func TestRemoveCompletely(t *testing.T) {
 				t.Fatalf("wrong metadata left: %+v %v", meta, err)
 			}
 			// Reload from disk as serve/SIGHUP would: the row must not return.
-			if err := e.backend.apply(); err != nil {
-				t.Fatal(err)
-			}
+			e.reload(t)
 			if w := e.request("GET", "/keys/API_KEY", nil); w.Code != http.StatusNotFound {
 				t.Fatalf("removed detail page: %d", w.Code)
 			}
@@ -556,11 +574,7 @@ func TestTestResultOfAReplacedValueIsDropped(t *testing.T) {
 	if _, err := policy.SaveAccess(e.proxy.Config().Rules, access); err != nil {
 		t.Fatal(err)
 	}
-	e.backend.Mu.Lock()
-	if err := e.backend.apply(); err != nil {
-		t.Fatal(err)
-	}
-	e.backend.Mu.Unlock()
+	e.reload(t)
 	done := make(chan *httptest.ResponseRecorder)
 	go func() { done <- e.request("POST", "/keys/API_KEY/test", url.Values{}) }()
 	<-started

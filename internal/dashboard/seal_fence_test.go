@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gitmoot/keyring/internal/policy"
 	"github.com/gitmoot/keyring/internal/store"
 )
 
@@ -236,5 +238,62 @@ func TestRemoveCompletelyWithoutValuesSkipsTheStore(t *testing.T) {
 	}
 	if _, ok := e.proxy.Config().Services["api"]; ok {
 		t.Fatal("the service that used the key is still in force")
+	}
+}
+
+// An access change reads the keys it puts in force inside the seal fence:
+// a key another writer stores while the change waits on the fence is what
+// the proxy sends afterwards, not the value read before it.
+func TestAccessSavePublishesTheStoreOnDisk(t *testing.T) {
+	e := newEnv(t)
+	access, err := policy.LoadAccess(e.backend.rules().AccessFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, sha, err := policy.NewToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	access.Roles["deimos"] = policy.Role{TokenSHA256: sha, Access: map[string]policy.Access{"api": {Paths: []string{"/v1"}}}}
+	if _, err := policy.SaveAccess(e.backend.rules(), access); err != nil {
+		t.Fatal(err)
+	}
+	w := e.whileFenced(func() *httptest.ResponseRecorder {
+		return e.request("POST", "/agents/deimos/revoke", url.Values{"password": {password}, "confirm": {"yes"}})
+	}, func() {
+		if err := store.Set(e.backend.StorePath, "API_KEY", newValue); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/access?done=revoked" {
+		t.Fatalf("revoke: %d %s", w.Code, w.Header().Get("Location"))
+	}
+	if _, ok := e.proxy.Config().Roles["deimos"]; ok {
+		t.Fatal("the revoked agent is still in force")
+	}
+	if code := e.proxyCall(); code != 200 || e.seenAuth.Load() != "Bearer "+newValue {
+		t.Fatalf("the proxy does not serve the store on disk: %d %v", code, e.seenAuth.Load())
+	}
+}
+
+// Renaming a key no value of which is stored moves service references
+// only: the store is not rewritten, and the rename is in force.
+func TestRenameWithoutValuesLeavesTheStore(t *testing.T) {
+	e := newEnv(t)
+	e.withService("waiting", policy.Service{Base: e.proxy.Config().Services["api"].Base, Key: "LATER", Auth: policy.AuthBearer})
+	before, err := os.Stat(e.backend.StorePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := e.request("POST", "/keys/LATER/rename", url.Values{"new_name": {"RENAMED"}, "password": {password}})
+	if w.Code != http.StatusSeeOther || strings.Contains(w.Header().Get("Location"), "error") {
+		t.Fatalf("rename: %d %s %s", w.Code, w.Header().Get("Location"), w.Body)
+	}
+	after, err := os.Stat(e.backend.StorePath)
+	if err != nil || !os.SameFile(before, after) {
+		t.Fatalf("the store was rewritten: %v", err)
+	}
+	if key := e.proxy.Config().Services["waiting"].Key; key != "RENAMED" {
+		t.Fatalf("the service in force sends %q", key)
 	}
 }
