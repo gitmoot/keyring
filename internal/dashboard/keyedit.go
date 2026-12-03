@@ -128,10 +128,19 @@ func redirectSeedError(w http.ResponseWriter, r *http.Request, name string, err 
 
 // refusedStoredKey sends the browser back to key name's page with the
 // message for err when it is a *policy.StoredKeyError (a Bitcoin or seal
-// key where it may not be) or errSealRename, and reports whether it did.
+// key where it may not be), errSealRename, errSealEdit or a moveRefused,
+// and reports whether it did.
 func refusedStoredKey(w http.ResponseWriter, r *http.Request, name string, err error) bool {
 	if errors.Is(err, errSealRename) {
 		http.Redirect(w, r, "/keys/"+name+"?error=seal-rename", http.StatusSeeOther)
+		return true
+	}
+	if errors.Is(err, errSealEdit) {
+		http.Redirect(w, r, "/keys/"+name+"?error=seal-edit", http.StatusSeeOther)
+		return true
+	}
+	if refused := (moveRefused{}); errors.As(err, &refused) {
+		http.Redirect(w, r, "/keys/"+name+"?error="+refused.code, http.StatusSeeOther)
 		return true
 	}
 	var refused *policy.StoredKeyError
@@ -197,34 +206,26 @@ func renameRefs(access *policy.AccessList, moves map[string]string) []string {
 // moveValues renames stored values (old name -> new name), adds new ones
 // (name -> value), points every service reference at the new names and
 // applies notes to the key notes, which hold each key's value order; it
-// returns the services changed. The new access list, and the keys it puts
-// in force (a *policy.StoredKeyError if a service other than a Bitcoin
-// signing service would use a Bitcoin key), are checked before anything is
-// written. The key notes are written first. When no service
-// reference moves, the store then changes in one atomic write. Otherwise
-// the store gets the values under their new names while keeping the old
-// ones, then the access list is written, and only then are the old names
-// removed: at every step the access list names stored values. A failure
-// before the access list is written undoes what was written before it; one
-// after it leaves at most a stale copy under an old name that no service
-// sends (a pool follows its renamed key). The proxy then gets the new
-// settings, keys and order together. Callers hold b.Mu.
+// returns the services changed. The new access list is checked first; the
+// key notes are written next and put back if the change fails before the
+// access list is written. The whole change runs inside one seal fence and
+// is published once, at its end, with its value order. The store change is
+// checked (seal values never move nor gain values; a *policy.StoredKeyError
+// if a service other than a Bitcoin signing service would use a Bitcoin key)
+// on the map the write reads, and the proxy gets the map on disk. A change
+// that puts no value (renamed names with nothing stored) changes the access
+// list only: it takes no store lock. When no service reference moves, the
+// store changes in one atomic write. Otherwise the store gets the values
+// under their new names while keeping the old ones, then the access list is
+// written, and only then are the old names removed: at every step the
+// access list names stored values. A failure before the access list is
+// written undoes what was written before it; one after it leaves at most a
+// stale copy under an old name that no service sends (a pool follows its
+// renamed key), and publishes the map with both names. Callers hold b.Mu.
 func (b *Backend) moveValues(moves, add map[string]string, notes func(meta map[string]KeyMeta)) ([]string, error) {
 	next, err := policy.LoadAccess(b.rules().AccessFile)
 	if err != nil {
 		return nil, err
-	}
-	// A ciphertext names its seal value (key_id): seal values never move.
-	// The stored values decide, so a seal key no service names is held too.
-	keys, err := store.Load(b.StorePath)
-	if err != nil {
-		return nil, err
-	}
-	for from := range moves {
-		base, _ := store.SplitPart(from)
-		if b.sealKey(keys, base) || next.SealKeyOf(from) != "" {
-			return nil, errSealRename
-		}
 	}
 	services := renameRefs(&next, moves)
 	if len(services) > 0 {
@@ -232,86 +233,181 @@ func (b *Backend) moveValues(moves, add map[string]string, notes func(meta map[s
 			return nil, err
 		}
 	}
-	stored := map[string]string{}
-	put := maps.Clone(add)
-	if put == nil {
-		put = map[string]string{}
-	}
-	for from, to := range moves {
-		if v, ok := keys[from]; ok {
-			stored[from] = to
-			put[to] = v
-		}
-	}
-	// The keys the proxy gets: no service but a Bitcoin signing service may
-	// use a Bitcoin key in them (an added value joins a key pool).
-	after := maps.Clone(keys)
-	for from := range stored {
-		delete(after, from)
-	}
-	maps.Copy(after, put)
-	inForce := b.Proxy.Config().AccessList
-	if len(services) > 0 {
-		inForce = next
-	}
-	if err := b.Proxy.CheckStoredKeyChange(inForce, after); err != nil {
-		return nil, err
-	}
 	before, err := b.loadMeta()
 	if err != nil {
 		return nil, err
 	}
 	meta := maps.Clone(before)
 	notes(meta)
-	// Fenced: new names and a new value order can retire a seal value.
-	var moved []string
-	err = b.Proxy.SealFence(func() error {
-		if err := writeMeta(b.MetaPath, meta); err != nil {
+	if err := writeMeta(b.MetaPath, meta); err != nil {
+		return nil, err
+	}
+	// stored: the moves of values the write found stored; put: the values
+	// under their new names and the added ones.
+	var stored, put map[string]string
+	// stage checks the change on keys, the store read inside the fence, and
+	// edits them: the values under their new names (the old names go too
+	// when no service moves). Every check that decides the change runs here,
+	// on that read; the callers' earlier reads only pick an early error page.
+	stage := func(cfg *policy.Config, keys map[string]string) error {
+		// A ciphertext names its seal value (key_id): seal values never
+		// move, and a seal key gets no value here. The stored values
+		// decide, so a seal key no service names is held too.
+		for from := range moves {
+			base, _ := store.SplitPart(from)
+			if sealHeld(keys, base) || cfg.SealKeyOf(base) != "" || next.SealKeyOf(from) != "" {
+				return errSealRename
+			}
+		}
+		for to := range add {
+			if base, _ := store.SplitPart(to); sealHeld(keys, base) || cfg.SealKeyOf(base) != "" {
+				return errSealEdit
+			}
+		}
+		if err := checkMoves(keyNamesOf(cfg, keys, ""), keys, moves, add); err != nil {
 			return err
 		}
-		undo := func(err error) error {
-			if metaErr := writeMeta(b.MetaPath, before); metaErr != nil {
-				err = errors.Join(err, fmt.Errorf("putting the key notes back failed too: %w", metaErr))
+		stored, put = map[string]string{}, maps.Clone(add)
+		if put == nil {
+			put = map[string]string{}
+		}
+		for from, to := range moves {
+			if v, ok := keys[from]; ok {
+				stored[from] = to
+				put[to] = v
 			}
-			return err
 		}
 		if len(services) == 0 {
-			if len(put) > 0 {
-				if err := store.Move(b.StorePath, stored, add); err != nil {
-					return undo(err)
-				}
+			if err := store.MoveIn(keys, stored, add); err != nil {
+				return err
 			}
-			b.Proxy.SwapWithOrder(b.Proxy.Config(), after, valueOrder(meta))
-			return nil
-		}
-		if len(put) > 0 {
-			if err := store.Move(b.StorePath, nil, put); err != nil {
-				return undo(err)
+			// No service but a Bitcoin signing service may use a Bitcoin
+			// key (an added value joins a key pool).
+			if err := b.Proxy.CheckStoredKeyChange(cfg.AccessList, keys); err != nil {
+				return err
+			}
+		} else {
+			if err := store.MoveIn(keys, nil, put); err != nil {
+				return err
+			}
+			after := maps.Clone(keys)
+			for from := range stored {
+				delete(after, from)
+			}
+			if err := b.Proxy.CheckStoredKeyChange(next, after); err != nil {
+				return err
 			}
 		}
-		cfg, err := policy.SaveAccess(b.rules(), next)
+		if len(put) == 0 {
+			return store.ErrUnchanged
+		}
+		return nil
+	}
+	order := valueOrder(meta)
+	var cleanup error
+	err = b.Proxy.SealFence(func() error {
+		cfg := b.Proxy.Config()
+		keys, err := store.Load(b.StorePath)
 		if err != nil {
-			if delErr := store.DeleteAll(b.StorePath, slices.Collect(maps.Keys(put))); delErr != nil {
-				err = errors.Join(err, fmt.Errorf("removing the values under their new names failed too: %w", delErr))
-			}
-			return undo(err)
+			return err
 		}
-		moved = services
-		maps.Copy(keys, put)
-		var oldErr error
-		if len(stored) > 0 {
-			if oldErr = store.DeleteAll(b.StorePath, slices.Collect(maps.Keys(stored))); oldErr == nil {
-				for from := range stored {
-					delete(keys, from)
+		// This read only decides whether the store is written. A change
+		// that puts no value (nothing it moves is stored, nothing added)
+		// writes no store, so takes no store lock (its directory may not
+		// even exist): it is staged on this read. Otherwise it is staged on
+		// the map the write reads, under the store's lock.
+		writes := len(add) > 0
+		for from := range moves {
+			_, ok := keys[from]
+			writes = writes || ok
+		}
+		if writes {
+			keys, err = store.Update(b.StorePath, func(keys map[string]string) error { return stage(cfg, keys) })
+		} else {
+			err = stage(cfg, keys)
+		}
+		if err != nil && !errors.Is(err, store.ErrUnchanged) {
+			return err
+		}
+		if len(services) > 0 {
+			if cfg, err = policy.SaveAccess(b.rules(), next); err != nil {
+				if len(put) > 0 {
+					if delErr := store.DeleteAll(b.StorePath, slices.Collect(maps.Keys(put))); delErr != nil {
+						err = errors.Join(err, fmt.Errorf("removing the values under their new names failed too: %w", delErr))
+					}
 				}
-			} else {
-				oldErr = fmt.Errorf("the values have their new names, but removing the old names failed: %w", oldErr)
+				return err
+			}
+			if len(stored) > 0 {
+				cleaned, err := store.Update(b.StorePath, func(keys map[string]string) error {
+					for from := range stored {
+						delete(keys, from)
+					}
+					return nil
+				})
+				if err != nil {
+					cleanup = fmt.Errorf("the values have their new names, but removing the old names failed: %w", err)
+				} else {
+					keys = cleaned
+				}
 			}
 		}
-		b.Proxy.SwapWithOrder(cfg, keys, valueOrder(meta))
-		return oldErr
+		b.Proxy.SwapWithOrder(cfg, keys, order)
+		return nil
 	})
-	return moved, err
+	if err != nil {
+		return nil, errors.Join(err, b.metaBack(before))
+	}
+	return services, cleanup
+}
+
+// moveRefused: the store read inside the seal fence no longer has a name a
+// change moves, or has a name it would give; nothing is written and the
+// key's page shows code.
+type moveRefused struct{ code string }
+
+func (e moveRefused) Error() string { return "change refused: " + e.code }
+
+// checkMoves checks moves (old name -> new name) and the names add gives
+// against names (keyNamesOf: every name stored or sent by a service) and
+// keys, the store read inside the fence. Every moved name is still its
+// key's (a key's bare name may be moved without being stored while its key
+// has a name), and no new name is taken: neither the name itself nor, for a
+// key renamed, any name of its new key, bare or part. Names the change
+// moves away do not count as taken.
+func checkMoves(names map[string]bool, keys, moves, add map[string]string) error {
+	held := map[string]bool{}  // bases with a name
+	taken := map[string]bool{} // bases with a name that stays
+	for n := range names {
+		base, _ := store.SplitPart(n)
+		held[base] = true
+		if _, moved := moves[n]; !moved {
+			taken[base] = true
+		}
+	}
+	for from, to := range moves {
+		fromBase, part := store.SplitPart(from)
+		if _, ok := names[from]; !ok && (part != "" || !held[fromBase]) {
+			return moveRefused{"value-unknown"}
+		}
+		toBase, _ := store.SplitPart(to)
+		if toBase != fromBase && taken[toBase] {
+			return moveRefused{"name-taken"}
+		}
+		if _, ok := names[to]; ok {
+			if _, away := moves[to]; !away {
+				return moveRefused{"value-taken"}
+			}
+		}
+	}
+	for to := range add {
+		if _, ok := keys[to]; ok {
+			if _, away := moves[to]; !away {
+				return moveRefused{"value-taken"}
+			}
+		}
+	}
+	return nil
 }
 
 // moveNotes moves the dashboard's notes (status, dates, file kind, value
@@ -345,28 +441,39 @@ func (b *Backend) saveNotes(key string, notes []ValueNote, last int) error {
 	return b.saveMeta(meta)
 }
 
-// editStart is the common start of these forms, called with b.Mu held: the
-// password, then the key's row. ok is false when a response was written. The
-// signature notice token is named by the rules file, which the dashboard
-// cannot change, so its name and values stay as they are (it can be
-// replaced).
-func (b *Backend) editStart(w http.ResponseWriter, r *http.Request, sid string) (row keyRow, back func(code string), ok bool) {
+// editGate checks what every key edit form checks first, called with b.Mu
+// held: the password, and that the key is not the signature notice token,
+// which the rules file names and the dashboard cannot change, so its name
+// and values stay as they are (it can be replaced). back sends the browser
+// to the key's page with an error code; ok is false when a response was
+// written.
+func (b *Backend) editGate(w http.ResponseWriter, r *http.Request, sid string) (back func(code string), ok bool) {
 	name := r.PathValue("name")
 	back = func(code string) { http.Redirect(w, r, "/keys/"+name+"?error="+code, http.StatusSeeOther) }
 	if !b.Admin.Confirm(sid, r.PostFormValue("password")) {
 		back("password")
-		return row, back, false
+		return back, false
 	}
 	if name == b.Proxy.Config().NotifyTokenKey() {
 		back("notice-token")
-		return row, back, false
+		return back, false
 	}
-	row, found, err := b.row(name)
+	return back, true
+}
+
+// editStart is the common start of these forms, called with b.Mu held:
+// editGate, then the key's row and the store read it was built from. ok is
+// false when a response was written.
+func (b *Backend) editStart(w http.ResponseWriter, r *http.Request, sid string) (row keyRow, keys map[string]string, back func(code string), ok bool) {
+	if back, ok = b.editGate(w, r, sid); !ok {
+		return row, nil, back, false
+	}
+	row, keys, found, err := b.storedRow(r.PathValue("name"))
 	if err != nil || !found {
 		b.unknownKey(w, r, sid, err)
-		return row, back, false
+		return row, nil, back, false
 	}
-	return row, back, true
+	return row, keys, back, true
 }
 
 // partIndex is the position of value part in the row's list, or -1.
@@ -386,7 +493,7 @@ func (b *Backend) addValue(w http.ResponseWriter, r *http.Request, sid string) {
 	label, labelMsg := checkLabel(r.PostFormValue("label"))
 	b.Mu.Lock()
 	defer b.Mu.Unlock()
-	row, back, ok := b.editStart(w, r, sid)
+	row, keys, back, ok := b.editStart(w, r, sid)
 	if !ok {
 		return
 	}
@@ -394,10 +501,7 @@ func (b *Backend) addValue(w http.ResponseWriter, r *http.Request, sid string) {
 		back("seed-phrase")
 		return
 	}
-	if keys, err := store.Load(b.StorePath); err != nil {
-		b.fail(w, sid, err)
-		return
-	} else if b.sealKey(keys, name) {
+	if b.sealKey(keys, name) {
 		back("seal-edit")
 		return
 	}
@@ -476,7 +580,7 @@ func (b *Backend) labelValue(w http.ResponseWriter, r *http.Request, sid string)
 	label, msg := checkLabel(r.PostFormValue("label"))
 	b.Mu.Lock()
 	defer b.Mu.Unlock()
-	row, back, ok := b.editStart(w, r, sid)
+	row, _, back, ok := b.editStart(w, r, sid)
 	if !ok {
 		return
 	}
@@ -510,7 +614,7 @@ func (b *Backend) moveValueUp(w http.ResponseWriter, r *http.Request, sid string
 	part := strings.TrimSpace(r.PostFormValue("part"))
 	b.Mu.Lock()
 	defer b.Mu.Unlock()
-	row, back, ok := b.editStart(w, r, sid)
+	row, _, back, ok := b.editStart(w, r, sid)
 	if !ok {
 		return
 	}
@@ -542,7 +646,7 @@ func (b *Backend) renameKey(w http.ResponseWriter, r *http.Request, sid string) 
 	newName := strings.TrimSpace(r.PostFormValue("new_name"))
 	b.Mu.Lock()
 	defer b.Mu.Unlock()
-	row, back, ok := b.editStart(w, r, sid)
+	row, _, back, ok := b.editStart(w, r, sid)
 	if !ok {
 		return
 	}
@@ -584,7 +688,7 @@ func (b *Backend) renameValue(w http.ResponseWriter, r *http.Request, sid string
 	newPart := strings.ToLower(strings.TrimSpace(r.PostFormValue("new_part")))
 	b.Mu.Lock()
 	defer b.Mu.Unlock()
-	row, back, ok := b.editStart(w, r, sid)
+	row, _, back, ok := b.editStart(w, r, sid)
 	if !ok {
 		return
 	}
@@ -626,85 +730,92 @@ func (b *Backend) renameValue(w http.ResponseWriter, r *http.Request, sid string
 // removeValue deletes one value of a key with several. A value a service
 // names is kept: its key, an extra header or an OAuth client secret. A key
 // pool names the key, so a pooled value just leaves the pool. The key's last
-// value goes with Delete.
+// value goes with Delete. The value is chosen, checked (last value, seal
+// key, services) and deleted on the store read the deletion writes, and
+// that store is what the proxy gets.
 func (b *Backend) removeValue(w http.ResponseWriter, r *http.Request, sid string) {
 	name := r.PathValue("name")
 	part := strings.TrimSpace(r.PostFormValue("part"))
+	confirmed := r.PostFormValue("confirm_seal") == "yes"
 	b.Mu.Lock()
 	defer b.Mu.Unlock()
-	row, back, ok := b.editStart(w, r, sid)
+	back, ok := b.editGate(w, r, sid)
 	if !ok {
 		return
 	}
-	keys, err := store.Load(b.StorePath)
-	if err != nil {
-		b.fail(w, sid, err)
-		return
-	}
-	cfg := b.Proxy.Config()
-	isSeal := b.sealKey(keys, name)
-	// Under a seal key, "-" is its plain value: never a seal key (those
-	// are numbered), so removing it repairs a key that fails closed.
-	bare := isSeal && part == "-" && row.baseStored
-	if len(row.Parts) == 0 {
-		back("value-only")
-		return
-	}
-	i := partIndex(row, part)
-	if !bare && (i < 0 || !row.Parts[i].HasValue) {
-		back("value-unknown")
-		return
-	}
-	stored := 0
-	for _, p := range row.Parts {
-		if p.HasValue {
-			stored++
+	// The notes only order the key's values: unreadable, the value is still
+	// removed and the notes are left as they are.
+	meta, metaErr := b.loadMeta()
+	var (
+		parts   []keyPart
+		full    string
+		bare    bool
+		refusal string // the error code shown on the key's page
+		usedBy  string // the service that names the value
+	)
+	refuse := func(code string) error { refusal = code; return errRefused }
+	// Once the value is gone, no seal call still answers with it.
+	_, err := CommitStore(b.Proxy, b.StorePath, StoreChange{Edit: func(cfg *policy.Config, keys map[string]string) error {
+		var baseStored bool
+		parts, baseStored = keyParts(cfg, keys, name, meta[name])
+		isSeal := sealHeld(keys, name) || cfg.SealKeyOf(name) != ""
+		// Under a seal key, "-" is its plain value: never a seal key
+		// (those are numbered), so removing it repairs a key that fails
+		// closed.
+		bare = isSeal && part == "-" && baseStored
+		if len(parts) == 0 {
+			if !baseStored {
+				return refuse("value-unknown")
+			}
+			return refuse("value-only")
 		}
-	}
-	if stored+btoi(row.baseStored) <= 1 {
-		back("value-only")
-		return
-	}
-	full := name + "." + part
-	if bare {
-		full = name
-	}
-	if isSeal && r.PostFormValue("confirm_seal") != "yes" {
-		back("seal-remove-confirm")
-		return
-	}
-	for _, sname := range sortedNames(cfg.Services) {
-		svc := cfg.Services[sname]
-		// A seal service names its key, not one value of it.
-		if bare && svc.Auth == policy.AuthAESGCMSeal {
-			continue
+		p := partIndex(keyRow{Parts: parts}, part)
+		if !bare && (p < 0 || !parts[p].HasValue) {
+			return refuse("value-unknown")
 		}
-		if slices.Contains(svc.KeyNames(), full) {
-			http.Redirect(w, r, "/keys/"+name+"?"+url.Values{"error": {"value-used"}, "service": {sname}}.Encode(), http.StatusSeeOther)
-			return
+		stored := btoi(baseStored)
+		for _, p := range parts {
+			stored += btoi(p.HasValue)
 		}
-	}
-	// Fenced: once the value is gone, no seal call still answers with it.
-	if err := b.Proxy.SealFence(func() error {
-		if err := store.Delete(b.StorePath, full); err != nil {
-			return err
+		if stored <= 1 {
+			return refuse("value-only")
+		}
+		full = name + "." + part
+		if bare {
+			full = name
+		}
+		if isSeal && !confirmed {
+			return refuse("seal-remove-confirm")
+		}
+		for _, sname := range sortedNames(cfg.Services) {
+			svc := cfg.Services[sname]
+			// A seal service names its key, not one value of it.
+			if bare && svc.Auth == policy.AuthAESGCMSeal {
+				continue
+			}
+			if slices.Contains(svc.KeyNames(), full) {
+				usedBy = sname
+				return errRefused
+			}
 		}
 		delete(keys, full)
-		b.Proxy.Swap(cfg, keys)
 		return nil
-	}); err != nil {
+	}})
+	switch {
+	case errors.Is(err, errRefused) && usedBy != "":
+		http.Redirect(w, r, "/keys/"+name+"?"+url.Values{"error": {"value-used"}, "service": {usedBy}}.Encode(), http.StatusSeeOther)
+		return
+	case errors.Is(err, errRefused):
+		back(refusal)
+		return
+	case err != nil:
 		b.fail(w, sid, err)
 		return
 	}
-	if bare {
-		b.Admin.Audit("key_value_removed", sid, map[string]any{"key": full})
-		http.Redirect(w, r, "/keys/"+name+"?done=value-removed", http.StatusSeeOther)
-		return
-	}
-	if meta, err := b.loadMeta(); err == nil {
+	if !bare && metaErr == nil {
 		delete(meta, full)
 		m := meta[name]
-		m.Values = slices.DeleteFunc(row.notes(), func(n ValueNote) bool { return n.Name == part })
+		m.Values = slices.DeleteFunc(keyRow{Parts: parts}.notes(), func(n ValueNote) bool { return n.Name == part })
 		meta[name] = m
 		_ = b.saveMeta(meta)
 	}

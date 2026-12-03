@@ -231,13 +231,6 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 		refuse(err.Error())
 		return
 	}
-	// One store snapshot: the key picked is checked against the values put
-	// in force.
-	keys, err := store.Load(b.StorePath)
-	if err != nil {
-		b.fail(w, sid, err)
-		return
-	}
 	role, exists := next.Roles[req.Role]
 	if !exists {
 		role = policy.Role{TokenSHA256: req.Fingerprint, Access: map[string]policy.Access{}}
@@ -267,35 +260,47 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 		}
 		role.Access[svc] = acc
 	}
-	waiting := false
-	if s := req.NewService; s != nil {
-		key, wait, msg := b.proposedKey(r, s, keys, next)
-		if msg != "" {
-			refuse(msg)
-			return
-		}
-		next.Services[s.Name] = s.Service(key)
-		role.Access[s.Name] = fullAccess()
-		fields["new_service_key"], fields["new_service_key_waiting"] = key, wait
-		waiting = wait
-	}
 	for _, p := range req.Projects {
 		if role.Projects == nil {
 			role.Projects = map[string]policy.Access{}
 		}
 		role.Projects[p] = fullAccess()
 	}
+	waiting := false
+	if s := req.NewService; s != nil {
+		role.Access[s.Name] = fullAccess()
+	}
 	next.Roles[req.Role] = role
-	if err := (&policy.Config{Rules: b.rules(), AccessList: next}).Validate(); err != nil {
-		refuse(err.Error())
+	// The proposed service's key is picked, and the whole change checked, on
+	// the keys the save puts in force: a choice another writer undid
+	// meanwhile (the picked key removed, a name to add later now stored)
+	// saves nothing and leaves the request pending. Saved first, so a failed
+	// save leaves the request pending as it was.
+	var msg string
+	err = b.saveAndApplyChecked(next, func(next *policy.AccessList, keys map[string]string) error {
+		if s := req.NewService; s != nil {
+			var key string
+			if key, waiting, msg = b.proposedKey(r, s, keys, *next); msg != "" {
+				return errRefused
+			}
+			next.Services[s.Name] = s.Service(key)
+			fields["new_service_key"], fields["new_service_key_waiting"] = key, waiting
+		}
+		if err := (&policy.Config{Rules: b.rules(), AccessList: *next}).Validate(); err != nil {
+			msg = err.Error()
+			return errRefused
+		}
+		return nil
+	})
+	if errors.Is(err, errRefused) {
+		refuse(msg)
 		return
 	}
-	// Saved first, so a failed save leaves the request pending as it was.
-	if err := b.saveAndApplyKeys(next, keys); err != nil {
-		if refused := (*policy.StoredKeyError)(nil); errors.As(err, &refused) {
-			refuse(refused.Error())
-			return
-		}
+	if refused := (*policy.StoredKeyError)(nil); errors.As(err, &refused) {
+		refuse(refused.Error())
+		return
+	}
+	if err != nil {
 		b.fail(w, sid, err)
 		return
 	}

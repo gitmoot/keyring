@@ -584,12 +584,7 @@ func TestBitcoinKeyInForceBlocksNoOtherChange(t *testing.T) {
 	if err := store.Set(e.backend.StorePath, "API_KEY", bitcointest.WIF); err != nil {
 		t.Fatal(err)
 	}
-	e.backend.Mu.Lock()
-	err := e.backend.apply()
-	e.backend.Mu.Unlock()
-	if err != nil {
-		t.Fatalf("load: %v", err)
-	}
+	e.reload(t)
 	if w := e.request("POST", "/keys", url.Values{"name": {"OTHER"}, "value": {"sk-other-0123456789"}, "password": {password}}); w.Code != http.StatusSeeOther {
 		t.Fatalf("an unrelated key: %d %s", w.Code, w.Body.String())
 	}

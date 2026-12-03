@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"maps"
 	"net"
 	"net/http"
 	"slices"
@@ -19,8 +20,10 @@ import (
 )
 
 // storeKeys writes keys for consent links the way the dashboard does: under
-// the shared change lock, noting the change for the dashboard, and swapping
-// the new keys into the proxy.
+// the shared change lock, through the dashboard's store write
+// (dashboard.CommitStore: the change is checked on the map written and that
+// map is put in force inside the seal fence), then noting the change for
+// the dashboard.
 type storeKeys struct {
 	path, metaPath string
 	mu             *sync.Mutex
@@ -30,77 +33,72 @@ type storeKeys struct {
 func (k storeKeys) Load() (map[string]string, error) { return store.Load(k.path) }
 
 func (k storeKeys) Set(name, value string) error {
-	return k.set(map[string]string{name: value})
+	return k.SetAll(map[string]string{name: value})
 }
 
-func (k storeKeys) Delete(name string) error {
-	return k.change(name, true, func() error { return store.Delete(k.path, name) })
-}
-
+// SetAll stores values and puts them in force; the change gives no service
+// but a Bitcoin signing service a Bitcoin key
+// (server.Handler.CheckStoredKeyChange).
 func (k storeKeys) SetAll(values map[string]string) error {
-	return k.set(values)
-}
-
-// set stores values and puts them in force. The store write itself checks
-// the map it is about to write, so the change gives no service but a Bitcoin
-// signing service a Bitcoin key (server.Handler.CheckStoredKeyChange), and
-// that same map is written and swapped into the proxy (store.SetChecked).
-func (k storeKeys) set(values map[string]string) error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	cfg := k.proxy.Config()
-	keys, err := store.SetChecked(k.path, values, func(keys map[string]string) error {
+	_, err := dashboardpkg.CommitStore(k.proxy, k.path, dashboardpkg.StoreChange{Edit: func(cfg *policy.Config, keys map[string]string) error {
+		for name, value := range values {
+			if !store.ValidName(name) {
+				return fmt.Errorf("invalid key name %q: use letters, digits and _", name)
+			}
+			if value == "" {
+				return errors.New("empty value")
+			}
+		}
+		maps.Copy(keys, values)
 		return k.proxy.CheckStoredKeyChange(cfg.AccessList, keys)
-	})
+	}})
 	if err != nil {
 		return err
 	}
-	k.proxy.Swap(cfg, keys)
-	for name := range values {
-		if err := dashboardpkg.NoteKeyChange(k.metaPath, name, false, time.Now()); err != nil {
-			return err
-		}
-	}
-	return nil
+	return k.noteAll(maps.Keys(values), false)
 }
 
+// Delete removes one stored key; a missing one is an error.
+func (k storeKeys) Delete(name string) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	_, err := dashboardpkg.CommitStore(k.proxy, k.path, dashboardpkg.StoreChange{Edit: func(_ *policy.Config, keys map[string]string) error {
+		if _, ok := keys[name]; !ok {
+			return fmt.Errorf("no key named %q", name)
+		}
+		delete(keys, name)
+		return nil
+	}})
+	if err != nil {
+		return err
+	}
+	return k.noteAll(slices.Values([]string{name}), true)
+}
+
+// DeleteAll removes names in one store write.
 func (k storeKeys) DeleteAll(names []string) error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if err := store.DeleteAll(k.path, names); err != nil {
-		return err
-	}
-	return k.applyBundle(slices.Values(names), true)
-}
-
-func (k storeKeys) applyBundle(names iter.Seq[string], deleted bool) error {
-	keys, err := store.Load(k.path)
+	_, err := dashboardpkg.CommitStore(k.proxy, k.path, dashboardpkg.StoreChange{Edit: func(_ *policy.Config, keys map[string]string) error {
+		for _, name := range names {
+			delete(keys, name)
+		}
+		return nil
+	}})
 	if err != nil {
 		return err
 	}
-	k.proxy.Swap(k.proxy.Config(), keys)
+	return k.noteAll(slices.Values(names), true)
+}
+
+func (k storeKeys) noteAll(names iter.Seq[string], deleted bool) error {
 	for name := range names {
 		if err := dashboardpkg.NoteKeyChange(k.metaPath, name, deleted, time.Now()); err != nil {
 			return err
 		}
 	}
-	return nil
-}
-
-func (k storeKeys) change(name string, deleted bool, write func() error) error {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	if err := write(); err != nil {
-		return err
-	}
-	if err := dashboardpkg.NoteKeyChange(k.metaPath, name, deleted, time.Now()); err != nil {
-		return err
-	}
-	keys, err := store.Load(k.path)
-	if err != nil {
-		return err
-	}
-	k.proxy.Swap(k.proxy.Config(), keys)
 	return nil
 }
 
