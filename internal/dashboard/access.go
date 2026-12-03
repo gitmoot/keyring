@@ -147,13 +147,18 @@ func sortedNames[V any](m map[string]V) []string {
 }
 
 var accessErrors = map[string]string{
-	"password": "Enter your dashboard password to answer a request.",
-	"gone":     "That request was already answered.",
+	"password":          "Enter your dashboard password to answer a request.",
+	"gone":              "That request was already answered.",
+	"seal-orphan-pass":  "Enter your dashboard password to mark the reveal done.",
+	"seal-orphan-gone":  "That reveal is not waiting any more.",
+	"seal-orphan-saved": "The reveal could not be marked done: the reveals file could not be saved. Try again.",
+	"seal-orphans-left": "Key deleted, but the pending reveals of its removed seal services could not be removed (the reveals file could not be saved): mark them done below.",
 }
 
 var accessNotices = map[string]string{
-	"saved":   "Access saved. It applies to the next call.",
-	"revoked": "Agent revoked. Its token no longer works.",
+	"saved":            "Access saved. It applies to the next call.",
+	"revoked":          "Agent revoked. Its token no longer works.",
+	"seal-orphan-done": "Reveal marked done.",
 }
 
 func (b *Backend) accessPage(w http.ResponseWriter, r *http.Request, sid string) {
@@ -299,6 +304,9 @@ func (b *Backend) accessPage(w http.ResponseWriter, r *http.Request, sid string)
 		"Project": project, "ProjectFilters": projectChips, "Mainnet": mainnet,
 		"MainnetMaxTx": policy.BitcoinMainnetMaxSatsPerTx, "MainnetMaxDay": policy.BitcoinMainnetMaxSatsPerDay,
 		"KeyMenu": keyMenu, "KeySuggest": suggest, "NewKeyChoice": newKeyChoice, "Taken": taken,
+		// Reveals whose seal service was removed: never opened, only
+		// marked done.
+		"SealOrphans": b.Proxy.SealOrphanReveals(),
 	})
 }
 

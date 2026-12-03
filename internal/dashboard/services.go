@@ -120,10 +120,16 @@ func (b *Backend) servicePage(w http.ResponseWriter, r *http.Request, sid string
 func (b *Backend) renderService(w http.ResponseWriter, sid string, status int, f serviceForm, notice, msg, noticeError string) {
 	cfg := b.Proxy.Config()
 	svc := cfg.Services[f.Name]
-	_, _, keys, err := b.keyChoices()
-	if err != nil {
-		b.fail(w, sid, err)
-		return
+	// The key menu is only for the edit card: a page without one (a seal
+	// service's, with its reveal inbox) does not depend on reading the
+	// keys and their notes, and says itself what it could not read.
+	var keys []string
+	if editableService(svc) {
+		var err error
+		if _, _, keys, err = b.keyChoices(); err != nil {
+			b.fail(w, sid, err)
+			return
+		}
 	}
 	var agents []string
 	for role, rl := range cfg.Roles {

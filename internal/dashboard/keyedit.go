@@ -126,10 +126,10 @@ func redirectSeedError(w http.ResponseWriter, r *http.Request, name string, err 
 	http.Redirect(w, r, "/keys/"+name+"?"+q.Encode(), http.StatusSeeOther)
 }
 
-// refusedBitcoinKey sends the browser back to key name's page with the
+// refusedStoredKey sends the browser back to key name's page with the
 // message for err when it is a *policy.StoredKeyError (a Bitcoin or seal
 // key where it may not be) or errSealRename, and reports whether it did.
-func refusedBitcoinKey(w http.ResponseWriter, r *http.Request, name string, err error) bool {
+func refusedStoredKey(w http.ResponseWriter, r *http.Request, name string, err error) bool {
 	if errors.Is(err, errSealRename) {
 		http.Redirect(w, r, "/keys/"+name+"?error=seal-rename", http.StatusSeeOther)
 		return true
@@ -454,7 +454,7 @@ func (b *Backend) addValue(w http.ResponseWriter, r *http.Request, sid string) {
 	notes = append(notes, ValueNote{Name: part, Label: label})
 	services, err := b.moveValues(moves, map[string]string{target: value}, func(meta map[string]KeyMeta) { setNotes(meta, name, notes, last) })
 	if err != nil {
-		if !refusedBitcoinKey(w, r, name, err) {
+		if !refusedStoredKey(w, r, name, err) {
 			b.fail(w, sid, err)
 		}
 		return
@@ -561,7 +561,7 @@ func (b *Backend) renameKey(w http.ResponseWriter, r *http.Request, sid string) 
 	}
 	services, err := b.moveValues(moves, nil, func(meta map[string]KeyMeta) { moveNotes(meta, moves) })
 	if err != nil {
-		if !refusedBitcoinKey(w, r, name, err) {
+		if !refusedStoredKey(w, r, name, err) {
 			b.fail(w, sid, err)
 		}
 		return
@@ -608,7 +608,7 @@ func (b *Backend) renameValue(w http.ResponseWriter, r *http.Request, sid string
 		setNotes(meta, name, notes, last)
 	})
 	if err != nil {
-		if !refusedBitcoinKey(w, r, name, err) {
+		if !refusedStoredKey(w, r, name, err) {
 			b.fail(w, sid, err)
 		}
 		return

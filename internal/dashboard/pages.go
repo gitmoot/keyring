@@ -286,6 +286,13 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 {{template "password" $}}
 <div class="actions"><button name="answer" value="approve">Approve</button><button class="ghost" name="answer" value="decline">Decline</button></div>
 </form>{{end}}{{end}}
+{{if .SealOrphans}}<h2 class="section" id="seal-orphans">Reveals for removed services</h2>
+<p class="hint">An agent asked you to read these, but their seal service was removed, so they cannot be opened: mark each done.</p>
+{{range .SealOrphans}}<form method="post" action="/seal-reveals/{{.Service}}/{{.ID}}/done" class="card"><input type="hidden" name="csrf" value="{{$.CSRF}}">
+<p><b>{{.Role}}</b> on <b>{{.Service}}</b>{{with .Ticket}}, ticket <code>{{.}}</code>{{end}}, {{.Time.Format "2 Jan 15:04"}} UTC: <span class="pill warn">service removed</span></p>
+{{template "password" $}}
+<div class="actions"><button class="ghost">Done</button></div>
+</form>{{end}}{{end}}
 <div class="bar"><h1>Agents <span class="count">{{len .Rows}}</span></h1><a class="btn" href="/new/agent">Add agent</a></div>
 {{template "projectfilters" .ProjectFilters}}
 <div class="tablewrap"><table class="t">
@@ -442,7 +449,7 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 {{if eq .Notice "seal-rotated"}}<p class="notice">Rotated: encrypt and rewrap now use {{.SealCurrent}}. Ciphertexts under the older keys still open; rewrap them, then remove the old value on the key's page.</p>{{end}}
 {{with .EditError}}<p class="error">{{.}}</p>{{end}}
 {{with .SealKeyError}}<p class="warnbox">{{.}}</p>{{end}}
-{{with .SealBroken}}<p class="warnbox">{{range $i, $k := .}}{{if $i}}, {{end}}{{$k}}{{end}} {{if eq (len .) 1}}is not a seal key{{else}}are not seal keys{{end}} the keyring generated, so every call is refused. Remove {{if eq (len .) 1}}it{{else}}them{{end}} on the key's page.</p>{{end}}
+{{with .SealBroken}}<p class="warnbox">{{range $i, $k := .}}{{if $i}}, {{end}}{{$k}}{{end}} {{if eq (len .) 1}}is a damaged value: not a seal key{{else}}are damaged values: not seal keys{{end}} the keyring generated, so every call is refused. Remove {{if eq (len .) 1}}it{{else}}them{{end}} on the key's page.</p>{{end}}
 <form method="post" action="/services/{{.Name}}/seal-rotate"><input type="hidden" name="csrf" value="{{.CSRF}}">{{template "password" .}}<div class="actions"><button class="ghost">Rotate</button></div></form>
 <p class="hint">Rotate generates a new seal key and puts it first: encrypt and rewrap use it, while match, reveal and rewrap still open ciphertexts under the older ones. A ciphertext names its key (key_id), so seal keys keep their names.</p></div>
 <h2 class="section" id="reveals">Reveals</h2>

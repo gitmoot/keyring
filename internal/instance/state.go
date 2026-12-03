@@ -93,10 +93,14 @@ func (s *State) config(auditName string, container bool) (*policy.Config, error)
 		return nil, err
 	}
 	// Every mainnet signature must notify the owner, and an instance has
-	// no trusted channel to do it (#187).
+	// no trusted channel to do it (#187). Seal services reveal to the
+	// owner's dashboard inbox, which only host mode serves (#221).
 	for name, svc := range s.Services {
 		if svc.BitcoinMainnet() {
 			return nil, fmt.Errorf("service %s: mainnet Bitcoin signing is not available in instance mode (no owner notification channel)", name)
+		}
+		if svc.Auth == policy.AuthAESGCMSeal {
+			return nil, fmt.Errorf("service %s: aes-gcm-seal services are not available in instance mode (host mode only)", name)
 		}
 	}
 	// Round-trip through JSON so the config never shares maps or pointers

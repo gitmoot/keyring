@@ -35,6 +35,7 @@ func registerSeal(b *Backend) {
 	b.Admin.Handle("POST /new/seal", b.addSeal)
 	b.Admin.Handle("POST /services/{name}/seal-rotate", b.rotateSeal)
 	b.Admin.Handle("POST /services/{name}/seal-reveals/{id}/done", b.sealRevealDone)
+	b.Admin.Handle("POST /seal-reveals/{service}/{id}/done", b.sealOrphanDone)
 	// The reveals are shown here, so agents may ask for them now.
 	b.Proxy.ServeSealInbox()
 }
@@ -101,7 +102,9 @@ func (b *Backend) renderNewSeal(w http.ResponseWriter, sid string, status int, f
 func (b *Backend) addSeal(w http.ResponseWriter, r *http.Request, sid string) {
 	f := sealSettings{Service: strings.TrimSpace(r.PostFormValue("service")), Key: strings.TrimSpace(r.PostFormValue("key")),
 		Project: strings.TrimSpace(r.PostFormValue("project"))}
-	again := func(status int, msg string) { b.renderNewSeal(w, sid, status, f, msg) }
+	// A refused form comes back empty: whatever was typed or pasted (a
+	// seal key, say) is never written back into the page.
+	again := func(status int, msg string) { b.renderNewSeal(w, sid, status, sealSettings{}, msg) }
 	if !b.Admin.Confirm(sid, r.PostFormValue("password")) {
 		again(http.StatusForbidden, "Enter your dashboard password to create the seal service.")
 		return
@@ -111,11 +114,17 @@ func (b *Backend) addSeal(w http.ResponseWriter, r *http.Request, sid string) {
 		dec := json.NewDecoder(strings.NewReader(pasted))
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&p); err != nil || dec.Decode(&struct{}{}) != io.EOF || p.Auth != policy.AuthAESGCMSeal {
-			f = sealSettings{}
 			again(http.StatusBadRequest, `Paste one JSON object with "service", "auth": "aes-gcm-seal" and optionally "key" and "project". Nothing was saved.`)
 			return
 		}
 		f = sealSettings{Service: strings.TrimSpace(p.Service), Key: strings.TrimSpace(p.Key), Project: strings.TrimSpace(p.Project)}
+	}
+	// Refused before any message can quote a field.
+	for _, v := range []string{f.Service, f.Key, f.Project, r.PostFormValue("pasted")} {
+		if strings.Contains(v, seal.Prefix) {
+			again(http.StatusBadRequest, "A seal key is never typed or pasted: the keyring generates the service's seal key. Nothing was saved.")
+			return
+		}
 	}
 	if f.Service == "" {
 		again(http.StatusBadRequest, "Name the service.")
@@ -358,6 +367,31 @@ func (b *Backend) sealRevealDone(w http.ResponseWriter, r *http.Request, sid str
 	http.Redirect(w, r, "/services/"+name+"?done=seal-done", http.StatusSeeOther)
 }
 
+// sealOrphanDone removes, from the Agents page, a reveal waiting for a seal
+// service that no longer exists. Only such a reveal: one of a live service
+// is marked done on its page, where its plaintext is shown.
+func (b *Backend) sealOrphanDone(w http.ResponseWriter, r *http.Request, sid string) {
+	if !b.Admin.Confirm(sid, r.PostFormValue("password")) {
+		http.Redirect(w, r, "/access?error=seal-orphan-pass#seal-orphans", http.StatusSeeOther)
+		return
+	}
+	service, id := r.PathValue("service"), r.PathValue("id")
+	orphan := func(rv server.SealReveal) bool { return rv.Service == service && rv.ID == id }
+	if !slices.ContainsFunc(b.Proxy.SealOrphanReveals(), orphan) {
+		http.Redirect(w, r, "/access?error=seal-orphan-gone#seal-orphans", http.StatusSeeOther)
+		return
+	}
+	if err := b.Proxy.SealRevealDone(service, id); errors.Is(err, server.ErrNoSealReveal) {
+		http.Redirect(w, r, "/access?error=seal-orphan-gone#seal-orphans", http.StatusSeeOther)
+		return
+	} else if err != nil {
+		http.Redirect(w, r, "/access?error=seal-orphan-saved#seal-orphans", http.StatusSeeOther)
+		return
+	}
+	b.Admin.Audit("seal_reveal_done", sid, map[string]any{"service": service, "reveal": id, "service_removed": true})
+	http.Redirect(w, r, "/access?done=seal-orphan-done", http.StatusSeeOther)
+}
+
 // sealPage is what the service page shows for a seal service: its keys by
 // name (never a value) and the reveals waiting for the owner, with their
 // plaintext. Showing them is audited, by reveal id.
@@ -369,13 +403,20 @@ func (b *Backend) sealPage(sid, name string, svc policy.Service) map[string]any 
 	} else if meta, err := b.loadMeta(); err != nil {
 		data["SealKeyError"] = "The key notes could not be read."
 	} else {
-		ids := policy.SealValues(svc, keys, valueOrder(meta)[svc.Key])
-		if len(ids) == 0 {
+		broken := policy.SealBroken(svc, keys)
+		// A damaged numbered value is listed as damaged, never as a key.
+		ids := slices.DeleteFunc(policy.SealValues(svc, keys, valueOrder(meta)[svc.Key]), func(n string) bool { return slices.Contains(broken, n) })
+		switch {
+		case len(ids) == 0 && len(broken) > 0:
+			// Rotating would not help: the damaged values refuse every
+			// call until they are removed.
+			data["SealKeyError"] = "Every stored value of " + svc.Key + " is damaged, so every call is refused: remove the damaged values (listed below) on the key's page, then rotate to make a seal key."
+		case len(ids) == 0:
 			data["SealKeyError"] = "No seal key is stored, so every call is refused: rotate to make one."
-		} else {
+		default:
 			data["SealCurrent"], data["SealOlder"] = ids[0], ids[1:]
 		}
-		data["SealBroken"] = policy.SealBroken(svc, keys)
+		data["SealBroken"] = broken
 	}
 	views, err := b.Proxy.SealReveals(name)
 	if err != nil {

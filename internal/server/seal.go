@@ -300,7 +300,7 @@ func sealNote(op string, c sealCall, keyID, result string) string {
 // daily limits not reached (429) and the keys usable (503); a ciphertext
 // that does not open, or names a key_id the service no longer has, is 422.
 func (h *Handler) serveSeal(w http.ResponseWriter, r *http.Request, snap *snapshot, svc policy.Service, role, service string, access policy.Access,
-	op string, start time.Time, rec *auditRecord) {
+	op string, rec *auditRecord) {
 	reply := func(status int, v any) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
@@ -330,32 +330,36 @@ func (h *Handler) serveSeal(w http.ResponseWriter, r *http.Request, snap *snapsh
 		fail(http.StatusServiceUnavailable, "reveal shows the plaintext on the owner's dashboard, and this keyring serves none", sealNote(op, c, c.keyID, "no-inbox"))
 		return
 	}
-	if !h.take(role, service, access.DailyRequests, start) {
+	// One time, taken when the call is charged, for every daily count it
+	// touches: daily_requests and the seal cap count the same UTC day.
+	now := h.now()
+	if !h.take(role, service, access.DailyRequests, now) {
 		fail(http.StatusTooManyRequests, "daily limit reached", "")
 		return
 	}
 	if limit := access.SealCap(op); limit > 0 {
-		if status, why := h.seal.count(role, service, op, limit, h.now); status != http.StatusOK {
+		if status, why := h.seal.count(role, service, op, limit, now); status != http.StatusOK {
 			// A refused call spends no daily request, as for a 503.
-			h.refund(role, service, access.DailyRequests, start)
+			h.refund(role, service, access.DailyRequests, now)
 			fail(status, why, sealNote(op, c, c.keyID, "refused"))
 			return
 		}
 	}
 	idx := snap.seal[service]
 	unavailable := func(name string) {
-		h.refund(role, service, access.DailyRequests, start)
-		fail(http.StatusServiceUnavailable, "seal key unavailable: "+name+" is not a seal key the keyring generated under a number", sealNote(op, c, name, "unavailable"))
-	}
-	if len(idx.ids) == 0 {
-		h.refund(role, service, access.DailyRequests, start)
-		fail(http.StatusServiceUnavailable, "seal key unavailable: "+svc.Key+" has no value; the owner generates one on the service's page", sealNote(op, c, "", "unavailable"))
-		return
+		h.refund(role, service, access.DailyRequests, now)
+		fail(http.StatusServiceUnavailable, "seal key unavailable: "+name+" is damaged (not a seal key the keyring generated under a number); the owner removes it on the service's page", sealNote(op, c, name, "unavailable"))
 	}
 	// A damaged key set fails closed: no op runs while any value of the
-	// key is not a seal key it may use.
+	// key is not a seal key it may use. Checked first: when every value
+	// is damaged, removing them is the fix, not generating a value.
 	if idx.broken != "" {
 		unavailable(idx.broken)
+		return
+	}
+	if len(idx.ids) == 0 {
+		h.refund(role, service, access.DailyRequests, now)
+		fail(http.StatusServiceUnavailable, "seal key unavailable: "+svc.Key+" has no value; the owner generates one on the service's page", sealNote(op, c, "", "unavailable"))
 		return
 	}
 	currentID := idx.ids[0]
@@ -380,9 +384,9 @@ func (h *Handler) serveSeal(w http.ResponseWriter, r *http.Request, snap *snapsh
 		rec.Note = sealNote(op, c, c.keyID, fmt.Sprint(matched))
 		reply(http.StatusOK, map[string]bool{"match": matched})
 	case policy.SealReveal:
-		if err := h.seal.addReveal(SealReveal{Role: role, Service: service, Ticket: c.ticket, AAD: c.aad, KeyID: c.keyID,
-			CT: base64.StdEncoding.EncodeToString(c.ct), Nonce: base64.StdEncoding.EncodeToString(c.nonce)}, h.now()); err != nil {
-			h.refund(role, service, access.DailyRequests, start)
+		if err := h.addReveal(SealReveal{Role: role, Service: service, Ticket: c.ticket, AAD: c.aad, KeyID: c.keyID,
+			CT: base64.StdEncoding.EncodeToString(c.ct), Nonce: base64.StdEncoding.EncodeToString(c.nonce)}, now); err != nil {
+			h.refund(role, service, access.DailyRequests, now)
 			fail(http.StatusServiceUnavailable, err.Error(), sealNote(op, c, c.keyID, "unsaved"))
 			return
 		}
@@ -397,7 +401,7 @@ func (h *Handler) serveSeal(w http.ResponseWriter, r *http.Request, snap *snapsh
 		}
 		ct, nonce, err := seal.Encrypt(value, service, c.aad, text)
 		if err != nil {
-			h.refund(role, service, access.DailyRequests, start)
+			h.refund(role, service, access.DailyRequests, now)
 			fail(http.StatusServiceUnavailable, "seal unavailable", sealNote(op, c, currentID, "failed"))
 			return
 		}
@@ -483,8 +487,8 @@ func (h *Handler) pruneSealEvery(stop <-chan struct{}, interval time.Duration) {
 	}
 }
 
-// pruneSeal drops the reveals older than sealRevealDays and saves the rest.
-// Unsaved, they stay dropped in memory; the next save drops them on disk.
+// pruneSeal drops the reveals older than sealRevealDays once the rest are
+// saved: a failed save keeps them, in memory as on disk, for the next try.
 func (h *Handler) pruneSeal() {
 	b := &h.seal
 	b.mu.Lock()
@@ -492,13 +496,15 @@ func (h *Handler) pruneSeal() {
 	if b.revealsPath == "" || b.revealsUnavailable || b.closed {
 		return
 	}
-	if b.prune(h.now()) {
-		_ = b.saveReveals()
+	if kept, dropped := unexpired(b.reveals, h.now()); dropped {
+		_ = b.setReveals(kept)
 	}
 }
 
 // DropSealReveals removes every reveal of service, as when the service is
 // removed: its reveals would otherwise wait for a service that is gone.
+// Call it after the service left the running access: addReveal checks it
+// under the same lock, so no reveal of the service is kept after this.
 func (h *Handler) DropSealReveals(service string) error {
 	b := &h.seal
 	b.mu.Lock()
@@ -507,13 +513,8 @@ func (h *Handler) DropSealReveals(service string) error {
 	if !slices.ContainsFunc(b.reveals, of) {
 		return nil
 	}
-	before := b.reveals
-	b.reveals = slices.DeleteFunc(slices.Clone(b.reveals), of)
-	if b.revealsPath != "" && !b.revealsUnavailable {
-		if err := b.saveReveals(); err != nil {
-			b.reveals = before
-			return errors.New("the reveals file could not be saved")
-		}
+	if err := b.setReveals(slices.DeleteFunc(slices.Clone(b.reveals), of)); err != nil {
+		return errors.New("the reveals file could not be saved")
 	}
 	return nil
 }
@@ -564,14 +565,11 @@ func (h *Handler) OpenSeal(base string) error {
 	} else {
 		b.countsUnavailable = false
 		if found {
-			if _, err := time.Parse(time.DateOnly, counts.Day); err != nil || counts.Version != 1 {
+			if loaded, err := countsOf(counts); err != nil {
 				b.countsUnavailable = true
-				errs = append(errs, errors.New("seal counts file is not valid"))
+				errs = append(errs, err)
 			} else {
-				b.day, b.counts = counts.Day, map[[3]string]int{}
-				for _, c := range counts.Counts {
-					b.counts[[3]string{c.Role, c.Service, c.Op}] = max(c.Count, 0)
-				}
+				b.day, b.counts = counts.Day, loaded
 			}
 		}
 	}
@@ -585,8 +583,8 @@ func (h *Handler) OpenSeal(base string) error {
 	} else {
 		b.revealsUnavailable, b.revealsWhy, b.reveals = false, nil, reveals.Reveals
 		// Nothing older than sealRevealDays stays on disk.
-		if b.prune(h.now()) {
-			if err := b.saveReveals(); err != nil {
+		if kept, dropped := unexpired(b.reveals, h.now()); dropped {
+			if err := b.setReveals(kept); err != nil {
 				errs = append(errs, errors.New("seal reveals file: expired reveals could not be removed"))
 			}
 		}
@@ -596,6 +594,26 @@ func (h *Handler) OpenSeal(base string) error {
 		go h.pruneSealEvery(b.stop, sealPruneEvery)
 	}
 	return errors.Join(errs...)
+}
+
+// countsOf is the daily counts of a seal counts file. It fails closed: a
+// file with a day that is not one, a negative count or the same role,
+// service and op twice is not one this keyring wrote, and trusting any of
+// its counts could let a caller past a cap.
+func countsOf(file sealCountsFile) (map[[3]string]int, error) {
+	errInvalid := errors.New("seal counts file is not valid")
+	if _, err := time.Parse(time.DateOnly, file.Day); err != nil || file.Version != 1 {
+		return nil, errInvalid
+	}
+	counts := make(map[[3]string]int, len(file.Counts))
+	for _, c := range file.Counts {
+		k := [3]string{c.Role, c.Service, c.Op}
+		if _, dup := counts[k]; dup || c.Count < 0 {
+			return nil, errInvalid
+		}
+		counts[k] = c.Count
+	}
+	return counts, nil
 }
 
 // readSealState reads a seal state file into v, as OpenBitcoinSpend does:
@@ -643,16 +661,16 @@ func writeSealState(path string, v any) error {
 	return fileutil.WriteAtomic(path, append(raw, '\n'), 0o600)
 }
 
-// count counts one capped call of op if the day's count stays within
-// limit, saving the count before the call goes on: attempts count, so a
-// caller cannot try candidates past the cap.
-func (b *sealBook) count(role, service, op string, limit int, now func() time.Time) (int, string) {
+// count counts one capped call of op on now's UTC day if the day's count
+// stays within limit, saving the count before the call goes on: attempts
+// count, so a caller cannot try candidates past the cap.
+func (b *sealBook) count(role, service, op string, limit int, now time.Time) (int, string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.countsPath == "" || b.countsUnavailable {
 		return http.StatusServiceUnavailable, sealCapName(op) + " needs the daily seal counts on disk, which are unavailable"
 	}
-	if day := now().UTC().Format(time.DateOnly); day > b.day {
+	if day := now.UTC().Format(time.DateOnly); day > b.day {
 		b.day, b.counts = day, nil
 	}
 	if b.counts == nil {
@@ -681,52 +699,68 @@ func sealCapName(op string) string {
 	return "seal_max_" + op + "s_per_day"
 }
 
-// prune drops reveals older than sealRevealDays, into a new slice so a
-// caller's earlier b.reveals stays as it was; callers hold b.mu.
-func (b *sealBook) prune(now time.Time) bool {
+// unexpired is list without the reveals older than sealRevealDays, in a
+// new slice when it drops any, so list stays as it was; dropped says
+// whether it did.
+func unexpired(list []SealReveal, now time.Time) (kept []SealReveal, dropped bool) {
 	cutoff := now.Add(-sealRevealDays * 24 * time.Hour)
 	expired := func(r SealReveal) bool { return r.Time.Before(cutoff) }
-	if !slices.ContainsFunc(b.reveals, expired) {
-		return false
+	if !slices.ContainsFunc(list, expired) {
+		return list, false
 	}
-	b.reveals = slices.DeleteFunc(slices.Clone(b.reveals), expired)
-	return true
+	return slices.DeleteFunc(slices.Clone(list), expired), true
 }
 
-func (b *sealBook) saveReveals() error {
-	reveals := b.reveals
-	if reveals == nil {
-		reveals = []SealReveal{}
+// setReveals saves next as the reveals file, then keeps it as the
+// reveals: a failed save changes nothing, so a reveal dropped from next
+// (expired, done or of a removed service) stays until a save succeeds.
+// Callers hold b.mu.
+func (b *sealBook) setReveals(next []SealReveal) error {
+	if b.revealsPath == "" || b.revealsUnavailable {
+		return errors.New("reveals need the reveals file on disk, which is unavailable")
 	}
-	return b.write(b.revealsPath, sealRevealsFile{Version: 1, Reveals: reveals})
+	if next == nil {
+		next = []SealReveal{}
+	}
+	if err := b.write(b.revealsPath, sealRevealsFile{Version: 1, Reveals: next}); err != nil {
+		return err
+	}
+	b.reveals = next
+	return nil
 }
 
 // errRevealInboxFull: sealRevealsMax reveals wait already, or one more
 // would not fit the reveals file.
 var errRevealInboxFull = errors.New("reveal inbox full: the owner marks reveals done on the service's page")
 
+// errSealServiceRemoved: the service left the running access while the
+// reveal was asked for; its reveals were dropped (DropSealReveals).
+var errSealServiceRemoved = errors.New("service removed")
+
 // addReveal keeps reveal for the owner, saved before the caller hears it
-// was.
-func (b *sealBook) addReveal(reveal SealReveal, now time.Time) error {
+// was. The service is checked under the reveals' lock against the running
+// access, so a reveal is never kept for a service that DropSealReveals
+// already cleared.
+func (h *Handler) addReveal(reveal SealReveal, now time.Time) error {
 	var id [16]byte
 	if _, err := rand.Read(id[:]); err != nil {
 		return errors.New("the reveal could not be saved")
 	}
 	reveal.ID, reveal.Time = hex.EncodeToString(id[:]), now.UTC()
+	b := &h.seal
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.revealsPath == "" || b.revealsUnavailable {
 		return errors.New("reveals need the reveals file on disk, which is unavailable")
 	}
-	before := b.reveals
-	b.prune(now)
-	if len(b.reveals) >= sealRevealsMax {
-		b.reveals = before
+	if svc, ok := h.snap.Load().config.Services[reveal.Service]; !ok || svc.Auth != policy.AuthAESGCMSeal {
+		return errSealServiceRemoved
+	}
+	kept, _ := unexpired(b.reveals, now)
+	if len(kept) >= sealRevealsMax {
 		return errRevealInboxFull
 	}
-	b.reveals = append(slices.Clip(b.reveals), reveal)
-	if err := b.saveReveals(); err != nil {
-		b.reveals = before
+	if err := b.setReveals(append(slices.Clip(kept), reveal)); err != nil {
 		if errors.Is(err, errSealStateFull) {
 			return errRevealInboxFull
 		}
@@ -761,13 +795,14 @@ func (h *Handler) SealReveals(service string) ([]SealRevealView, error) {
 		}
 		return nil, why
 	}
-	if b.prune(h.now()) {
-		// Kept pruned in memory even if the file is not saved now; the
-		// next save drops them on disk.
-		_ = b.saveReveals()
+	kept, dropped := unexpired(b.reveals, h.now())
+	if dropped {
+		// Not shown even if the save fails; they stay in memory and on
+		// disk until a later save drops them.
+		_ = b.setReveals(kept)
 	}
 	var list []SealReveal
-	for _, r := range b.reveals {
+	for _, r := range kept {
 		if r.Service == service {
 			list = append(list, r)
 		}
@@ -814,14 +849,28 @@ func (h *Handler) SealRevealDone(service, id string) error {
 	if i < 0 {
 		return ErrNoSealReveal
 	}
-	before := b.reveals
-	b.reveals = slices.Delete(slices.Clone(b.reveals), i, i+1)
-	b.prune(h.now())
-	if b.revealsPath != "" && !b.revealsUnavailable {
-		if err := b.saveReveals(); err != nil {
-			b.reveals = before
-			return errors.New("the reveals file could not be saved")
-		}
+	next, _ := unexpired(slices.Delete(slices.Clone(b.reveals), i, i+1), h.now())
+	if err := b.setReveals(next); err != nil {
+		return errors.New("the reveals file could not be saved")
 	}
 	return nil
+}
+
+// SealOrphanReveals lists the unexpired reveals waiting for a service that
+// is no longer a seal service of the running access (its reveals could not
+// be dropped when it was removed), oldest first. They are never opened:
+// the owner can only mark them done (SealRevealDone).
+func (h *Handler) SealOrphanReveals() []SealReveal {
+	services := h.snap.Load().config.Services
+	b := &h.seal
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	kept, _ := unexpired(b.reveals, h.now())
+	var out []SealReveal
+	for _, r := range kept {
+		if svc, ok := services[r.Service]; !ok || svc.Auth != policy.AuthAESGCMSeal {
+			out = append(out, r)
+		}
+	}
+	return out
 }

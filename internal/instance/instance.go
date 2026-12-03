@@ -24,6 +24,7 @@ import (
 	"github.com/gitmoot/keyring/internal/fileutil"
 	"github.com/gitmoot/keyring/internal/googlelogin"
 	"github.com/gitmoot/keyring/internal/policy"
+	sealkey "github.com/gitmoot/keyring/internal/seal"
 	"github.com/gitmoot/keyring/internal/server"
 	"github.com/gitmoot/keyring/internal/store"
 )
@@ -119,17 +120,13 @@ func New(opt Options) (*Instance, error) {
 // Wiped is closed when the instance was deleted through the API.
 func (in *Instance) Wiped() <-chan struct{} { return in.wiped }
 
-// Close stops the proxy and consent listeners and the proxy's seal state
-// (its reveal pruner, and any later write).
+// Close stops the proxy and consent listeners.
 func (in *Instance) Close() {
 	in.mu.Lock()
 	defer in.mu.Unlock()
 	in.closeListeners(nil)
 	if in.google != nil {
 		in.google.Close()
-	}
-	if in.proxy != nil {
-		in.proxy.CloseSeal()
 	}
 }
 
@@ -294,9 +291,6 @@ func (in *Instance) commit(next *State, key []byte) error {
 			if err := in.proxy.OpenBitcoinSpend(server.BitcoinSpendPath(in.opt.StatePath)); err != nil {
 				fmt.Fprintf(in.opt.Log, "bitcoin daily totals unavailable: %v\n", err)
 			}
-			if err := in.proxy.OpenSeal(in.opt.StatePath); err != nil {
-				fmt.Fprintf(in.opt.Log, "seal counts or reveals unavailable: %v\n", err)
-			}
 		}
 		in.consent = consent.New(in.proxy.Config, instanceKeys{in}, in.opt.Audit)
 		if in.google != nil {
@@ -373,6 +367,9 @@ func (k instanceKeys) Load() (map[string]string, error) {
 }
 
 func (k instanceKeys) Set(name, value string) error {
+	if err := refuseSealValue(value); err != nil {
+		return err
+	}
 	_, err := k.in.changeBindings(name, func(s *State) error { s.Keys[name] = value; return nil })
 	return err
 }
@@ -383,6 +380,11 @@ func (k instanceKeys) Delete(name string) error {
 }
 
 func (k instanceKeys) SetAll(values map[string]string) error {
+	for _, value := range values {
+		if err := refuseSealValue(value); err != nil {
+			return err
+		}
+	}
 	_, err := k.in.changeMatchingBindings(func(name string) bool { _, exists := values[name]; return exists }, func(s *State) error {
 		for name, value := range values {
 			s.Keys[name] = value
@@ -400,6 +402,15 @@ func (k instanceKeys) DeleteAll(names []string) error {
 		return nil
 	})
 	return err
+}
+
+// refuseSealValue refuses a key value that carries a seal key anywhere in
+// it: seal services are host mode only, so an instance never holds one.
+func refuseSealValue(value string) error {
+	if strings.Contains(value, sealkey.Prefix) {
+		return badRequest("a seal key value is not stored in an instance: seal services are host mode only")
+	}
+	return nil
 }
 
 // ---- admin API ----
@@ -842,6 +853,10 @@ func (in *Instance) putKey(w http.ResponseWriter, r *http.Request) {
 		writeError(w, badRequest("value: 1 byte to 64 KiB"))
 		return
 	}
+	if err := refuseSealValue(req.Value); err != nil {
+		writeError(w, err)
+		return
+	}
 	v, err := in.changeBindings(name, func(s *State) error { s.Keys[name] = req.Value; return nil })
 	in.changed(w, "key_set", map[string]any{"key": name}, v, err, nil)
 }
@@ -902,26 +917,15 @@ func (in *Instance) wipe(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, errWipedHTTP)
 		return
 	}
-	// Nothing serves or writes state while the files go: the listeners
-	// stop and the seal state is fenced first, so no count or reveal is
-	// written behind the removal.
+	if in.opt.StatePath != "" {
+		if err := shred(in.opt.StatePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			writeError(w, err)
+			return
+		}
+	}
 	in.closeListeners(nil)
 	if in.google != nil {
 		in.google.Close()
-	}
-	if in.proxy != nil {
-		in.proxy.CloseSeal()
-	}
-	if in.opt.StatePath != "" {
-		// The seal counts and reveals (role names, tickets, ciphertexts)
-		// go with the state, before it: a failure leaves the state, and
-		// the owner can delete again.
-		for _, path := range []string{server.SealCountsPath(in.opt.StatePath), server.SealRevealsPath(in.opt.StatePath), in.opt.StatePath} {
-			if err := shred(path); err != nil {
-				writeError(w, fmt.Errorf("the instance is stopped but not deleted, delete it again: %w", err))
-				return
-			}
-		}
 	}
 	// The proxy may still be reading the keys map; only drop references.
 	clear(in.key)
@@ -933,33 +937,15 @@ func (in *Instance) wipe(w http.ResponseWriter, _ *http.Request) {
 }
 
 // shred overwrites a file with random bytes before removing it, so the
-// sealed state is gone even from a disk that keeps old blocks in place. A
-// missing file is no error; a symlink is removed, never followed; anything
-// else that is not a regular file is refused and left in place.
+// sealed state is gone even from a disk that keeps old blocks in place.
 func shred(path string) error {
-	info, err := os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return os.Remove(path)
-	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("%s is not a regular file", path)
-	}
 	f, err := os.OpenFile(path, os.O_WRONLY, 0)
 	if err != nil {
 		return err
 	}
-	opened, err := f.Stat()
-	if err == nil && !os.SameFile(info, opened) {
-		err = fmt.Errorf("%s changed while it was removed", path)
-	}
+	info, err := f.Stat()
 	if err == nil {
-		noise := make([]byte, opened.Size())
+		noise := make([]byte, info.Size())
 		_, _ = rand.Read(noise)
 		_, err = f.WriteAt(noise, 0)
 		if err == nil {

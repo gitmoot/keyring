@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/gitmoot/keyring/internal/bitcoin"
-	"github.com/gitmoot/keyring/internal/seal"
 	"github.com/gitmoot/keyring/internal/store"
 )
 
@@ -75,14 +74,11 @@ func bitcoinImport(configPath, storePath, network, name string, stdin io.Reader,
 // configPath would then use (policy.CheckAddedStoredKeys): a proxy service
 // would send it upstream, and the keyring could only refuse those calls.
 // Without the settings that cannot be checked, so a Bitcoin key needs
-// configPath. A raw BIP39 seed phrase is never stored directly, nor a value
-// that looks like a seal key: only the keyring generates those (#221).
+// configPath. A raw BIP39 seed phrase is never stored directly; a value
+// holding a seal key is refused by setKey, the one check for every CLI write.
 func checkBitcoinValue(configPath, storePath, name, value string) error {
 	if bitcoin.IsMnemonic(value) {
 		return errors.New("seed phrases are converted on import and never stored directly; use keyring bitcoin-import --network mainnet|regtest|testnet|signet")
-	}
-	if seal.HasPrefix(value) {
-		return fmt.Errorf("%s: a seal key is never typed or pasted; the keyring generates seal keys (create the seal service, or rotate on its page, in the dashboard)", name)
 	}
 	if !bitcoin.IsKey(value) {
 		return nil

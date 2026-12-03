@@ -2054,7 +2054,7 @@ func (b *Backend) replaceKey(w http.ResponseWriter, r *http.Request, sid string)
 		value = v
 	}
 	keys[target] = value
-	if refusedBitcoinKey(w, r, name, b.Proxy.CheckStoredKeyChange(cfg.AccessList, keys)) {
+	if refusedStoredKey(w, r, name, b.Proxy.CheckStoredKeyChange(cfg.AccessList, keys)) {
 		return
 	}
 	for _, svcName := range targetBitcoinSvcs {
@@ -2166,6 +2166,7 @@ func (b *Backend) deleteKey(w http.ResponseWriter, r *http.Request, sid string) 
 	ofKey := func(k string) bool { b, _ := store.SplitPart(k); return b == name }
 	var removed []string
 	var removedSeal []string
+	var purgeErr error
 	if complete {
 		next, err := policy.LoadAccess(b.rules().AccessFile)
 		if err != nil {
@@ -2196,10 +2197,11 @@ func (b *Backend) deleteKey(w http.ResponseWriter, r *http.Request, sid string) 
 			return
 		}
 		b.Admin.Audit("services_removed", sid, map[string]any{"key": name, "services": removed})
-		if err := b.dropSealReveals(removedSeal); err != nil {
-			b.fail(w, sid, err)
-			return
-		}
+		// Dropped once access is applied: no reveal is kept for these
+		// services after this (the proxy checks the running access under
+		// the same lock). A failed save does not stop the deletion: the
+		// reveals left are listed on the Agents page to mark done.
+		purgeErr = b.dropSealReveals(removedSeal)
 	}
 	for _, kn := range stored {
 		if err := store.Delete(b.StorePath, kn); err != nil {
@@ -2223,6 +2225,10 @@ func (b *Backend) deleteKey(w http.ResponseWriter, r *http.Request, sid string) 
 		return
 	}
 	b.Admin.Audit("key_deleted", sid, map[string]any{"key": name})
+	if purgeErr != nil {
+		http.Redirect(w, r, "/access?error=seal-orphans-left#seal-orphans", http.StatusSeeOther)
+		return
+	}
 	http.Redirect(w, r, "/keys?done=deleted", http.StatusSeeOther)
 }
 

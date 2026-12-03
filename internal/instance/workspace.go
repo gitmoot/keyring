@@ -15,7 +15,6 @@ import (
 
 	"github.com/gitmoot/keyring/internal/bitcoin"
 	"github.com/gitmoot/keyring/internal/policy"
-	sealkey "github.com/gitmoot/keyring/internal/seal"
 	"github.com/gitmoot/keyring/internal/workspace"
 )
 
@@ -129,19 +128,16 @@ func (s *State) validateWorkspace(container bool) error {
 	return nil
 }
 
-// storedKeyUses lists what in s would send a stored Bitcoin or seal key
-// though it is not that key's signing or seal service: services naming the
-// key (policy.StoredKeyUses), by name, then Workspace accounts whose
-// refresh key holds one, which the Workspace services send though no
-// service names it, by ID.
+// storedKeyUses lists what in s would send a stored Bitcoin key though it
+// is not that key's signing service: services naming the key
+// (policy.StoredKeyUses), by name, then Workspace accounts whose refresh
+// key holds one, which the Workspace services send though no service names
+// it, by ID. An instance never holds a seal key (refuseSealValue).
 func (s *State) storedKeyUses(cfg *policy.Config) []policy.StoredKeyError {
 	uses := cfg.StoredKeyUses(s.Keys)
 	for _, id := range slices.Sorted(maps.Keys(s.WorkspaceAccounts)) {
-		a := s.WorkspaceAccounts[id]
-		if bitcoin.IsKey(s.Keys[a.Key]) {
+		if a := s.WorkspaceAccounts[id]; bitcoin.IsKey(s.Keys[a.Key]) {
 			uses = append(uses, policy.StoredKeyError{Account: a.Alias, Key: a.Key})
-		} else if sealkey.IsKey(s.Keys[a.Key]) {
-			uses = append(uses, policy.StoredKeyError{Account: a.Alias, Key: a.Key, Kind: policy.KeyUseSeal})
 		}
 	}
 	return uses

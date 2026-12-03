@@ -103,11 +103,12 @@ func TestSealRevealInboxFull(t *testing.T) {
 	cfg := sealConfig(t, sealAll)
 	h, _, dir := sealHandler(t, cfg, map[string]string{"NAMES.1": k1, "API_KEY": "sk"})
 	s := sealEncrypt(t, h, "Ada", "a")
-	h.seal.mu.Lock()
+	var full []SealReveal
 	for range sealRevealsMax {
-		h.seal.reveals = append(h.seal.reveals, SealReveal{ID: "x", Time: time.Now().UTC(), Service: "other"})
+		full = append(full, SealReveal{ID: "x", Time: time.Now().UTC(), Service: "other"})
 	}
-	if err := h.seal.saveReveals(); err != nil {
+	h.seal.mu.Lock()
+	if err := h.seal.setReveals(full); err != nil {
 		t.Fatal(err)
 	}
 	h.seal.mu.Unlock()
@@ -353,5 +354,148 @@ func TestSealRefusalsAreJSON(t *testing.T) {
 	}
 	if w.Code != 403 || w.Header().Get("Content-Type") != "application/json" || json.Unmarshal(w.Body.Bytes(), &got) != nil || !strings.Contains(got.Error, "expired") {
 		t.Fatalf("expired grant = %d %q %s", w.Code, w.Header().Get("Content-Type"), w.Body)
+	}
+}
+
+// A call charged across UTC midnight counts daily_requests and its seal cap
+// on the same day: one time, taken when it is charged, for both.
+func TestSealChargesOneUTCDay(t *testing.T) {
+	k1, _ := seal.Generate()
+	cfg := sealConfig(t, policy.Access{SealOps: []string{"encrypt", "match"}, SealMaxMatchesPerDay: 5, DailyRequests: 10})
+	h, _, _ := sealHandler(t, cfg, map[string]string{"NAMES.1": k1, "API_KEY": "sk"})
+	s := sealEncrypt(t, h, "Ada", "a")
+	before := time.Date(2031, 3, 4, 23, 59, 59, 0, time.UTC)
+	calls := 0
+	// The request starts before midnight; everything after is the next day.
+	h.now = func() time.Time {
+		calls++
+		if calls == 1 {
+			return before
+		}
+		return before.Add(2 * time.Second)
+	}
+	sealMatch(t, h, s, "a", "ada")
+	h.mu.Lock()
+	day := h.day
+	h.mu.Unlock()
+	h.seal.mu.Lock()
+	sealDay := h.seal.day
+	h.seal.mu.Unlock()
+	if day != "2031-03-05" || sealDay != day {
+		t.Fatalf("daily_requests counted on %s, the seal cap on %s", day, sealDay)
+	}
+}
+
+// A counts file this keyring would not write (a negative count, the same
+// role, service and op twice) is refused, and capped calls with it.
+func TestSealCountsLoaderFailsClosed(t *testing.T) {
+	k1, _ := seal.Generate()
+	today := time.Now().UTC().Format(time.DateOnly)
+	for name, counts := range map[string][]sealCount{
+		"negative":  {{Role: "phobos", Service: "names", Op: "match", Count: -100}},
+		"duplicate": {{Role: "phobos", Service: "names", Op: "match", Count: 100}, {Role: "phobos", Service: "names", Op: "match", Count: 0}},
+	} {
+		dir := t.TempDir()
+		base := filepath.Join(dir, "keys.json")
+		if err := writeSealState(SealCountsPath(base), sealCountsFile{Version: 1, Day: today, Counts: counts}); err != nil {
+			t.Fatal(err)
+		}
+		h := New(sealConfig(t, sealAll), map[string]string{"NAMES.1": k1, "API_KEY": "sk"}, &bytes.Buffer{})
+		if err := h.OpenSeal(base); err == nil || !strings.Contains(err.Error(), "seal counts file is not valid") {
+			t.Fatalf("%s: OpenSeal = %v", name, err)
+		}
+		h.ServeSealInbox()
+		s := sealEncrypt(t, h, "Ada", "a")
+		match := map[string]string{"ct": s.CT, "nonce": s.Nonce, "key_id": s.KeyID, "aad": "a", "candidate": "x", "purpose": "dedupe"}
+		if w := sealPost(h, "match", match); w.Code != 503 || !strings.Contains(w.Body.String(), "unavailable") {
+			t.Fatalf("%s: match with refused counts = %d %s", name, w.Code, w.Body)
+		}
+		h.CloseSeal()
+	}
+}
+
+// Expired reveals leave memory only once the file without them is saved: a
+// failed save keeps them for the next try, which drops them.
+func TestSealPruneKeepsRowsUntilSaved(t *testing.T) {
+	k1, _ := seal.Generate()
+	h, _, dir := sealHandler(t, sealConfig(t, sealAll), map[string]string{"NAMES.1": k1, "API_KEY": "sk"})
+	s := sealEncrypt(t, h, "Ada", "a")
+	if w := sealPost(h, "reveal", revealBody(s, "a")); w.Code != 200 {
+		t.Fatalf("reveal = %d %s", w.Code, w.Body)
+	}
+	later := time.Now().Add((sealRevealDays + 1) * 24 * time.Hour)
+	h.now = func() time.Time { return later }
+	path := SealRevealsPath(filepath.Join(dir, "keys.json"))
+	// A directory where the file goes: no save succeeds.
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(path, "busy"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	h.pruneSeal()
+	if n := len(h.seal.reveals); n != 1 {
+		t.Fatalf("an unsaved prune dropped the reveal: %d left", n)
+	}
+	if views := sealReveals(t, h, "names"); len(views) != 0 {
+		t.Fatalf("expired reveal shown: %+v", views)
+	}
+	if err := os.RemoveAll(path); err != nil {
+		t.Fatal(err)
+	}
+	h.pruneSeal()
+	if n := len(h.seal.reveals); n != 0 {
+		t.Fatalf("a saved prune kept %d reveals", n)
+	}
+	var f sealRevealsFile
+	if raw, err := os.ReadFile(path); err != nil || json.Unmarshal(raw, &f) != nil || f.Reveals == nil || len(f.Reveals) != 0 {
+		t.Fatalf("reveals file after the prune: %+v %v", f, err)
+	}
+}
+
+// A reveal asked for while its service is being removed is refused once the
+// running access no longer has it, so none waits for a service that is
+// gone; one left over (an earlier purge failed) is listed as an orphan
+// until the owner marks it done.
+func TestSealRevealRefusedOnceServiceRemoved(t *testing.T) {
+	k1, _ := seal.Generate()
+	cfg := sealConfig(t, sealAll)
+	keys := map[string]string{"NAMES.1": k1, "API_KEY": "sk"}
+	h, _, _ := sealHandler(t, cfg, keys)
+	gone := *cfg
+	gone.Services = map[string]policy.Service{"api": cfg.Services["api"]}
+	h.Swap(&gone, keys)
+	err := h.addReveal(SealReveal{Role: "phobos", Service: "names", Ticket: "t"}, time.Now())
+	if !errors.Is(err, errSealServiceRemoved) || len(h.seal.reveals) != 0 {
+		t.Fatalf("reveal for a removed service = %v, kept %d", err, len(h.seal.reveals))
+	}
+
+	h.seal.mu.Lock()
+	if err := h.seal.setReveals([]SealReveal{{ID: "left", Service: "names", Time: time.Now().UTC()}}); err != nil {
+		t.Fatal(err)
+	}
+	h.seal.mu.Unlock()
+	if orphans := h.SealOrphanReveals(); len(orphans) != 1 || orphans[0].ID != "left" {
+		t.Fatalf("orphans = %+v", orphans)
+	}
+	if err := h.SealRevealDone("names", "left"); err != nil {
+		t.Fatal(err)
+	}
+	if orphans := h.SealOrphanReveals(); len(orphans) != 0 {
+		t.Fatalf("orphans after done = %+v", orphans)
+	}
+	h.Swap(cfg, keys)
+	if orphans := h.SealOrphanReveals(); len(orphans) != 0 {
+		t.Fatalf("a live seal service's reveal listed as orphan: %+v", orphans)
+	}
+}
+
+// When every value of the key is damaged, the refusal says to remove it,
+// not to generate a value.
+func TestSealAllValuesDamagedSaysRemove(t *testing.T) {
+	h, _, _ := sealHandler(t, sealConfig(t, sealAll), map[string]string{"NAMES.1": "junk", "API_KEY": "sk"})
+	w := sealPost(h, "encrypt", map[string]string{"plaintext": "x", "aad": "a"})
+	if body := w.Body.String(); w.Code != 503 || !strings.Contains(body, "NAMES.1 is damaged") || !strings.Contains(body, "removes it") || strings.Contains(body, "generates one") || strings.Contains(body, "junk") {
+		t.Fatalf("encrypt with only damaged values = %d %s", w.Code, body)
 	}
 }

@@ -607,7 +607,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if signingAuth == policy.AuthAESGCMSeal {
-		h.serveSeal(w, r, snap, svc, roleName, service, access, sealOp, start, &rec)
+		h.serveSeal(w, r, snap, svc, roleName, service, access, sealOp, &rec)
 		return
 	}
 	var selected *workspace.Selection

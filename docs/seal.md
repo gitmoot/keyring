@@ -11,6 +11,10 @@ A plaintext never goes back to an agent. Match answers only `true` or
 plaintext or candidate is written to the audit log, the seal state files, an
 error message or a log line.
 
+Seal services run in host mode only (`keyring serve`, with its dashboard). An
+instance (see [instance-mode.md](instance-mode.md)) refuses settings with an
+`aes-gcm-seal` service, and refuses any key value holding a seal key.
+
 ## 1. Create the service
 
 Seal keys are generated, never typed, pasted or imported. On the dashboard,
@@ -141,7 +145,7 @@ any input.
 | 422 `{"error":"unknown key_id"}` | `key_id` is not a value the service has now (for example, it was removed). |
 | 422 `{"error":"cannot open"}` | The ciphertext does not open with that key, `aad` and service. |
 | 429 | `daily_requests`, `seal_max_matches_per_day` or `seal_max_reveals_per_day` reached. |
-| 503 | The service has no seal key; any value under its key is not a numbered seal key keyring generated (every op is refused until it is removed); the daily counts or reveals cannot be saved; the reveal inbox is full (`reveal inbox full`, 1000 waiting); or, for reveal, no dashboard shows the reveals (instance mode, or `keyring serve` without the dashboard). |
+| 503 | The service has no seal key; any value under its key is not a numbered seal key keyring generated (the value is damaged: every op is refused until it is removed on the key's page, even when no good value is left); the daily counts or reveals cannot be saved; the reveal inbox is full (`reveal inbox full`, 1000 waiting); or, for reveal, no dashboard shows the reveals (`keyring serve` without the dashboard) or the service was removed while the call ran (`service removed`). |
 
 A capped call counts when it is accepted, before decryption. A call answered
 with 422 or 503 still counts against its seal cap. A call refused by a seal
@@ -167,7 +171,11 @@ value on the key's page. Removing a seal value, or deleting a key that holds
 seal values (**Delete value only** or **Remove completely**), needs a ticked
 confirmation, because every ciphertext still under it stops opening
 (`unknown key_id`). **Remove completely** also deletes the pending reveals of
-the seal services it removes.
+the seal services it removes; a reveal asked for while they are being removed
+is refused with 503 `service removed`. If the reveals file cannot be saved
+then, the key is still deleted and the reveals left are listed on the
+**Agents** page under **Reveals for removed services**: they are never opened
+there, and **Done** (it asks for your password) removes each.
 
 Seal keys and their values cannot be renamed or moved. Because a `key_id`
 names the key bytes as well as the value, a key deleted and made again
@@ -184,26 +192,27 @@ shows the plaintext in a read-only box with an exact Copy button, and records
 whose plaintext it showed. When you have dealt with the request, press
 **Done** (it asks for your password) to remove it. Reveals not marked done
 are dropped after 30 days: when the file is loaded, when the page is read,
-and by an hourly cleanup while keyring runs. Opening the page with `HEAD`
+and by an hourly cleanup while keyring runs. An expired reveal is never
+shown, but it leaves the file only once the file without it is saved: if
+that fails, the next cleanup tries again. Opening the page with `HEAD`
 shows and records nothing.
 At most 1000 reveals wait; past that a reveal is refused with 503 `reveal
 inbox full` until you mark some done. If the reveals file cannot be read, the
 page says `reveal inbox unavailable` and why.
 
-Reveal needs the dashboard: without one (instance mode, or `keyring serve`
-without the dashboard) every reveal is refused with 503, since no one would
-see the plaintext.
+Reveal needs the dashboard: without one (`keyring serve` without the
+dashboard) every reveal is refused with 503, since no one would see the
+plaintext.
 
 ## State files
 
-Next to the key store (or the instance state), keyring keeps two files:
+Next to the key store, keyring keeps two files:
 
 - `<store>.seal-counts.json` holds the day's capped counts.
 - `<store>.seal-reveals.json` holds the waiting reveals.
 
-Neither holds a plaintext. If either file is unreadable, keyring leaves it as
-it is and refuses capped ops (or reveals) with 503 until you fix it. Deleting
-an instance first stops it, including its seal state, so nothing writes
-these files again; then it shreds the counts, the reveals and the state, in
-that order. A sidecar that is a symlink is removed, never followed. If a step
-fails, the instance stays stopped but not deleted; delete it again.
+Neither holds a plaintext. If either file is unreadable, or is not one
+keyring would write (for example a negative count, or the same role, service
+and op counted twice), keyring leaves it as it is and refuses capped ops (or
+reveals) with 503 until you fix it. A call's `daily_requests` and its seal
+cap count the same UTC day: the one the call was charged on.

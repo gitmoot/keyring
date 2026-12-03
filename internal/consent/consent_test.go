@@ -1009,3 +1009,31 @@ func TestBitcoinKeyNeverGoesToTheProvider(t *testing.T) {
 		}
 	}
 }
+
+// A seal key typed into the proxy form is refused as typed: building the
+// proxy URL would encode its prefix where the stored-value check no longer
+// sees it.
+func TestProxyLinkRefusesSealKeyBeforeEncoding(t *testing.T) {
+	key, err := seal.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, form := range map[string]url.Values{
+		"pasted URL": {"proxy": {"http://user:" + key + "@proxy.example.net:8080"}},
+		"username":   {"proxy": {"http://" + key + ":pw@proxy.example.net:8080"}},
+	} {
+		e := newEnv(t)
+		w := e.page("POST", e.link("myproxy"), form, fromPage)
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "seal key is never pasted") || strings.Contains(w.Body.String(), key) {
+			t.Fatalf("%s: %d %s", name, w.Code, w.Body)
+		}
+		if e.keys.get("MY_PROXY") != "" || strings.Contains(e.audit.String(), key) {
+			t.Fatalf("%s: the seal key was stored or audited", name)
+		}
+	}
+	e := newEnv(t)
+	w := e.page("POST", e.link("fixedproxy"), url.Values{"username": {"user"}, "password": {key}}, fromPage)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "seal key is never pasted") || e.keys.get("FIXED_PROXY") != "" {
+		t.Fatalf("fixed proxy password: %d %s", w.Code, w.Body)
+	}
+}

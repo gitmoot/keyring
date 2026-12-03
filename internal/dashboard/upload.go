@@ -163,6 +163,13 @@ func (b *Backend) uploadKey(w http.ResponseWriter, r *http.Request, sid string) 
 		return
 	}
 	_, exists := keys[name]
+	// A seal key is never replaced, Replace ticked or not: a value under
+	// name holding one (bare or numbered, named by a service or not)
+	// refuses the upload, so no ciphertext loses its key.
+	if b.sealKey(keys, name) {
+		again(http.StatusConflict, name+" holds seal keys: the keyring generates them, so they are never replaced by an upload. Nothing was saved.")
+		return
+	}
 	for stored := range keys {
 		if base, part := store.SplitPart(stored); base == name && part != "" {
 			again(http.StatusConflict, name+" has several values; replace them one by one on its page.")

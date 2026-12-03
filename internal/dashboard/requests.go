@@ -42,7 +42,9 @@ var requestNotices = map[string]string{
 	"approved":         "Approved. The agent can call those APIs now.",
 	"approved-waiting": "Approved. The new service works once you add its key on the Keys page.",
 	"approved-seal":    "Approved, except for seal services: a request never gives seal ops. Open the agent's grant for each seal service on this page and tick the ops it needs.",
-	"declined":         "Request declined.",
+	"approved-seal-waiting": "Approved, except for seal services: a request never gives seal ops. Open the agent's grant for each seal service on this page and tick the ops it needs. " +
+		"The new service works once you add its key on the Keys page.",
+	"declined": "Request declined.",
 }
 
 // newKeyChoice is the key chooser's "a new key, added later": not a valid
@@ -293,6 +295,8 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 	}
 	done := "approved"
 	switch {
+	case len(sealSkipped) > 0 && waiting:
+		done = "approved-seal-waiting"
 	case len(sealSkipped) > 0:
 		done = "approved-seal"
 	case waiting:

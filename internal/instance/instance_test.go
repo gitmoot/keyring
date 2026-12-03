@@ -21,7 +21,7 @@ import (
 	"time"
 
 	"github.com/gitmoot/keyring/internal/bitcoin/bitcointest"
-	"github.com/gitmoot/keyring/internal/server"
+	sealkey "github.com/gitmoot/keyring/internal/seal"
 )
 
 const adminToken = "supervisor-admin-token"
@@ -209,20 +209,8 @@ func TestCreateUseRotateDelete(t *testing.T) {
 		t.Fatalf("new data key: %v", err)
 	}
 
-	// Delete: the state file and its seal sidecars are gone, the proxy
-	// stops, nothing is unlocked.
-	sidecars := []string{server.SealCountsPath(statePath), server.SealRevealsPath(statePath)}
-	for _, path := range sidecars {
-		if err := os.WriteFile(path, []byte(`{"version":1}`), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
+	// Delete: the state file is gone, the proxy stops, nothing is unlocked.
 	x.must("DELETE", "/instance", nil)
-	for _, path := range sidecars {
-		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("%s after delete: %v", filepath.Base(path), err)
-		}
-	}
 	select {
 	case <-x.in.Wiped():
 	default:
@@ -255,51 +243,6 @@ func TestCreateUseRotateDelete(t *testing.T) {
 		if strings.Contains(x.audit.String(), secret) {
 			t.Fatalf("audit log holds %q", secret)
 		}
-	}
-}
-
-// Delete stops serving before any file goes, removes a symlinked sidecar
-// as a link (its target untouched), and refuses a sidecar that is not a
-// regular file, leaving the state in place to delete again.
-func TestDeleteSidecarsSafely(t *testing.T) {
-	up := upstreamEcho(t)
-	dir := t.TempDir()
-	statePath := filepath.Join(dir, "state.sealed")
-	x := newInst(t, statePath)
-	listen, token := x.setUp("alice", newKey(t), up.URL, "alice-secret-value")
-
-	target := filepath.Join(t.TempDir(), "elsewhere.json")
-	if err := os.WriteFile(target, []byte("keep me"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(target, server.SealCountsPath(statePath)); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(server.SealRevealsPath(statePath), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if code, _ := x.call("DELETE", "/instance", nil); code/100 == 2 {
-		t.Fatal("delete removed a sidecar that is a directory")
-	}
-	if _, err := os.Stat(statePath); err != nil {
-		t.Fatalf("state after a failed delete: %v", err)
-	}
-	if code, _ := proxyGet(t, listen, token, "/api/v1/x"); code != 0 {
-		t.Fatalf("proxy answers after a failed delete: %d", code)
-	}
-	if raw, err := os.ReadFile(target); err != nil || string(raw) != "keep me" {
-		t.Fatalf("symlink target: %q %v", raw, err)
-	}
-	if _, err := os.Lstat(server.SealCountsPath(statePath)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("symlinked sidecar after delete: %v", err)
-	}
-
-	if err := os.Remove(server.SealRevealsPath(statePath)); err != nil {
-		t.Fatal(err)
-	}
-	x.must("DELETE", "/instance", nil)
-	if _, err := os.Stat(statePath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("state file after delete: %v", err)
 	}
 }
 
@@ -507,6 +450,38 @@ func TestRefusedChangesLeaveTheStateAlone(t *testing.T) {
 		t.Fatal("state file changed by a refused create")
 	}
 	y.must("POST", "/unlock", map[string]any{"data_key": key})
+}
+
+// Seal services are host mode only (#221): an instance refuses an
+// aes-gcm-seal service, and any key value carrying a seal key, whole or
+// inside a longer value.
+func TestSealIsHostModeOnly(t *testing.T) {
+	up := upstreamEcho(t)
+	statePath := filepath.Join(t.TempDir(), "state.sealed")
+	x := newInst(t, statePath)
+	x.setUp("dana", newKey(t), up.URL, "dana-value")
+	before := stateBlob(t, x)
+
+	code, out := x.call("PUT", "/services/names", map[string]any{"key": "SEAL", "auth": "aes-gcm-seal"})
+	if msg, _ := out["error"].(string); code != http.StatusBadRequest || !strings.Contains(msg, "aes-gcm-seal services are not available in instance mode") {
+		t.Fatalf("seal service in an instance: %d %v", code, out)
+	}
+	value, err := sealkey.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []string{value, `{"token":"` + value + `"}`, sealkey.Prefix + "not-a-key"} {
+		code, out := x.call("PUT", "/keys/OTHER", map[string]any{"value": v})
+		if msg, _ := out["error"].(string); code != http.StatusBadRequest || !strings.Contains(msg, "seal services are host mode only") {
+			t.Fatalf("seal value %q in an instance: %d %v", v, code, out)
+		}
+	}
+	if err := (instanceKeys{x.in}).Set("OTHER", value); err == nil {
+		t.Fatal("consent link stored a seal value")
+	}
+	if !bytes.Equal(stateBlob(t, x), before) {
+		t.Fatal("state changed by a refused seal change")
+	}
 }
 
 func TestNetworkMoveRebindsTheProxy(t *testing.T) {
