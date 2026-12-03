@@ -555,45 +555,24 @@ func (b *Backend) rows() ([]keyRow, error) {
 
 // rowsOf builds the keys table from keys, one loaded store.
 func (b *Backend) rowsOf(keys map[string]string) ([]keyRow, error) {
-	names := slices.Sorted(maps.Keys(keys))
 	meta, err := b.loadMeta()
 	if err != nil {
 		return nil, err
 	}
 	cfg := b.Proxy.Config()
 	usage := b.Proxy.Usage()
-	has := map[string]bool{}
-	for _, n := range names {
-		has[n] = true
-	}
-	all := append([]string(nil), names...)
-	for _, svc := range cfg.Services {
-		for _, kn := range svc.KeyNames() {
-			if !has[kn] {
-				has[kn] = false
-				all = append(all, kn)
-			}
-		}
-	}
-	sort.Strings(all)
-	all = compact(all)
+	has := keyNamesOf(cfg, keys)
 	// One row per key: MODAL.id and MODAL.secret are the parts of MODAL.
-	parts := map[string][]keyPart{}
+	parts := groupParts(has, meta)
 	var bases []string
-	for _, name := range all {
-		base, part := store.SplitPart(name)
-		if len(bases) == 0 || bases[len(bases)-1] != base {
-			bases = append(bases, base)
-		}
-		if part != "" {
-			parts[base] = append(parts[base], keyPart{Name: part, Full: name, HasValue: has[name]})
-		}
+	for _, name := range slices.Sorted(maps.Keys(has)) {
+		base, _ := store.SplitPart(name)
+		bases = append(bases, base)
 	}
 	bases = compact(bases)
 	rows := make([]keyRow, 0, len(bases))
 	for _, name := range bases {
 		row := keyRow{Name: name, HasValue: has[name], Parts: parts[name], baseStored: has[name], Label: meta[name].label("")}
-		orderParts(row.Parts, meta[name])
 		row.AnyValue = row.HasValue
 		named := false // a named value is stored (MODAL.id)
 		for _, p := range row.Parts {
@@ -686,31 +665,45 @@ func (b *Backend) rowsOf(keys map[string]string) ([]keyRow, error) {
 	return rows, nil
 }
 
-// keyParts is what rowsOf gives key name's row as Parts, built from keys
-// and cfg for this key alone: its values stored under a part and those a
-// service names, in its list order m, and whether a value is stored under
-// the bare name.
-func keyParts(cfg *policy.Config, keys map[string]string, name string, m KeyMeta) (parts []keyPart, baseStored bool) {
-	has := map[string]bool{}
-	for stored := range keys {
-		if base, part := store.SplitPart(stored); base == name && part != "" {
-			has[stored] = true
-		}
+// keyNamesOf is every name the keys table shows: each stored name (true)
+// and each name a service sends that has no value (false).
+func keyNamesOf(cfg *policy.Config, keys map[string]string) map[string]bool {
+	has := make(map[string]bool, len(keys))
+	for name := range keys {
+		has[name] = true
 	}
 	for _, svc := range cfg.Services {
 		for _, kn := range svc.KeyNames() {
-			if base, part := store.SplitPart(kn); base == name && part != "" && !has[kn] {
+			if !has[kn] {
 				has[kn] = false
 			}
 		}
 	}
+	return has
+}
+
+// groupParts gives each key the names in has that are its parts (MODAL.id
+// and MODAL.secret are the parts of MODAL), in its list order from meta.
+func groupParts(has map[string]bool, meta map[string]KeyMeta) map[string][]keyPart {
+	parts := map[string][]keyPart{}
 	for _, full := range slices.Sorted(maps.Keys(has)) {
-		_, part := store.SplitPart(full)
-		parts = append(parts, keyPart{Name: part, Full: full, HasValue: has[full]})
+		if base, part := store.SplitPart(full); part != "" {
+			parts[base] = append(parts[base], keyPart{Name: part, Full: full, HasValue: has[full]})
+		}
 	}
-	orderParts(parts, m)
-	_, baseStored = keys[name]
-	return parts, baseStored
+	for base, p := range parts {
+		orderParts(p, meta[base])
+	}
+	return parts
+}
+
+// keyParts is what rowsOf gives key name's row as Parts, by the same rules
+// (keyNamesOf, groupParts) without the rest of the row: its values stored
+// under a part and those a service names, in its list order m, and whether
+// a value is stored under the bare name.
+func keyParts(cfg *policy.Config, keys map[string]string, name string, m KeyMeta) (parts []keyPart, baseStored bool) {
+	has := keyNamesOf(cfg, keys)
+	return groupParts(has, map[string]KeyMeta{name: m})[name], has[name]
 }
 
 // poolsKey reports whether a key_pool service sends the values of key.

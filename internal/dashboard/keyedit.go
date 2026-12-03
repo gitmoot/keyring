@@ -203,20 +203,21 @@ func renameRefs(access *policy.AccessList, moves map[string]string) []string {
 // (name -> value), points every service reference at the new names and
 // applies notes to the key notes, which hold each key's value order; it
 // returns the services changed. The new access list is checked first; the
-// key notes are written next and put back if the store write fails. The
-// store change is checked (seal values never move nor gain values; a
-// *policy.StoredKeyError if a service other than a Bitcoin signing service
-// would use a Bitcoin key) on the map the write reads, and that map is what
-// the proxy gets (CommitStore); a change that puts no value (renamed names
-// with nothing stored) writes no store but is still published, with its
-// value order. When no service reference moves, the store
-// changes in one atomic write. Otherwise the store gets the values under
-// their new names while keeping the old ones, then the access list is
+// key notes are written next and put back if the change fails before the
+// access list is written. The whole change runs inside one seal fence and
+// is published once, at its end, with its value order. The store change is
+// checked (seal values never move nor gain values; a *policy.StoredKeyError
+// if a service other than a Bitcoin signing service would use a Bitcoin key)
+// on the map the write reads, and the proxy gets the map on disk. A change
+// that puts no value (renamed names with nothing stored) changes the access
+// list only: it takes no store lock. When no service reference moves, the
+// store changes in one atomic write. Otherwise the store gets the values
+// under their new names while keeping the old ones, then the access list is
 // written, and only then are the old names removed: at every step the
 // access list names stored values. A failure before the access list is
 // written undoes what was written before it; one after it leaves at most a
 // stale copy under an old name that no service sends (a pool follows its
-// renamed key). Callers hold b.Mu.
+// renamed key), and publishes the map with both names. Callers hold b.Mu.
 func (b *Backend) moveValues(moves, add map[string]string, notes func(meta map[string]KeyMeta)) ([]string, error) {
 	next, err := policy.LoadAccess(b.rules().AccessFile)
 	if err != nil {
@@ -267,12 +268,13 @@ func (b *Backend) moveValues(moves, add map[string]string, notes func(meta map[s
 		}
 		return nil
 	}
-	order := valueOrder(meta)
-	if len(services) == 0 {
-		_, err := CommitStore(b.Proxy, b.StorePath, StoreChange{Order: order, Edit: func(cfg *policy.Config, keys map[string]string) error {
-			if err := plan(cfg, keys); err != nil {
-				return err
-			}
+	// stage checks the change on keys and edits them: the values under
+	// their new names (the old names go too when no service moves).
+	stage := func(cfg *policy.Config, keys map[string]string) error {
+		if err := plan(cfg, keys); err != nil {
+			return err
+		}
+		if len(services) == 0 {
 			if err := store.MoveIn(keys, stored, add); err != nil {
 				return err
 			}
@@ -281,19 +283,7 @@ func (b *Backend) moveValues(moves, add map[string]string, notes func(meta map[s
 			if err := b.Proxy.CheckStoredKeyChange(cfg.AccessList, keys); err != nil {
 				return err
 			}
-			return unchangedIfEmpty(put)
-		}})
-		if err != nil {
-			return nil, errors.Join(err, b.metaBack(before))
-		}
-		return nil, nil
-	}
-	_, err = CommitStore(b.Proxy, b.StorePath, StoreChange{
-		Order: order,
-		Edit: func(cfg *policy.Config, keys map[string]string) error {
-			if err := plan(cfg, keys); err != nil {
-				return err
-			}
+		} else {
 			if err := store.MoveIn(keys, nil, put); err != nil {
 				return err
 			}
@@ -304,42 +294,63 @@ func (b *Backend) moveValues(moves, add map[string]string, notes func(meta map[s
 			if err := b.Proxy.CheckStoredKeyChange(next, after); err != nil {
 				return err
 			}
-			return unchangedIfEmpty(put)
-		},
-		Then: func() (*policy.Config, error) {
-			cfg, err := policy.SaveAccess(b.rules(), next)
-			if err != nil {
-				if delErr := store.DeleteAll(b.StorePath, slices.Collect(maps.Keys(put))); delErr != nil {
-					err = errors.Join(err, fmt.Errorf("removing the values under their new names failed too: %w", delErr))
+		}
+		if len(put) == 0 {
+			return store.ErrUnchanged
+		}
+		return nil
+	}
+	order := valueOrder(meta)
+	var cleanup error
+	err = b.Proxy.SealFence(func() error {
+		cfg := b.Proxy.Config()
+		// Planned first on a read without the store lock: a change that
+		// puts no value writes no store, so needs none (its directory may
+		// not even exist).
+		keys, err := store.Load(b.StorePath)
+		if err != nil {
+			return err
+		}
+		switch err := stage(cfg, keys); {
+		case errors.Is(err, store.ErrUnchanged):
+			// Nothing to write: keys stay the store as read.
+		case err != nil:
+			return err
+		default:
+			if keys, err = store.Update(b.StorePath, func(keys map[string]string) error { return stage(cfg, keys) }); err != nil {
+				return err
+			}
+		}
+		if len(services) > 0 {
+			if cfg, err = policy.SaveAccess(b.rules(), next); err != nil {
+				if len(put) > 0 {
+					if delErr := store.DeleteAll(b.StorePath, slices.Collect(maps.Keys(put))); delErr != nil {
+						err = errors.Join(err, fmt.Errorf("removing the values under their new names failed too: %w", delErr))
+					}
+				}
+				return err
+			}
+			if len(stored) > 0 {
+				cleaned, err := store.Update(b.StorePath, func(keys map[string]string) error {
+					for from := range stored {
+						delete(keys, from)
+					}
+					return nil
+				})
+				if err != nil {
+					cleanup = fmt.Errorf("the values have their new names, but removing the old names failed: %w", err)
+				} else {
+					keys = cleaned
 				}
 			}
-			return cfg, err
-		},
+		}
+		b.Proxy.SwapWithOrder(cfg, keys, order)
+		return nil
 	})
 	if err != nil {
 		return nil, errors.Join(err, b.metaBack(before))
 	}
-	if len(stored) > 0 {
-		_, err = CommitStore(b.Proxy, b.StorePath, StoreChange{Order: order, Edit: func(_ *policy.Config, keys map[string]string) error {
-			for from := range stored {
-				delete(keys, from)
-			}
-			return nil
-		}})
-		if err != nil {
-			err = fmt.Errorf("the values have their new names, but removing the old names failed: %w", err)
-		}
-	}
-	return services, err
-}
-
-// unchangedIfEmpty is store.ErrUnchanged when moveValues puts no value: a
-// rename of names with nothing stored writes no store, yet is published.
-func unchangedIfEmpty(put map[string]string) error {
-	if len(put) == 0 {
-		return store.ErrUnchanged
-	}
-	return nil
+	return services, cleanup
 }
 
 // moveNotes moves the dashboard's notes (status, dates, file kind, value

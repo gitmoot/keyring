@@ -277,23 +277,67 @@ func TestAccessSavePublishesTheStoreOnDisk(t *testing.T) {
 }
 
 // Renaming a key no value of which is stored moves service references
-// only: the store is not rewritten, and the rename is in force.
+// only: the store is not rewritten nor locked (here its directory may not
+// exist), and the rename is in force.
 func TestRenameWithoutValuesLeavesTheStore(t *testing.T) {
-	e := newEnv(t)
-	e.withService("waiting", policy.Service{Base: e.proxy.Config().Services["api"].Base, Key: "LATER", Auth: policy.AuthBearer})
-	before, err := os.Stat(e.backend.StorePath)
-	if err != nil {
-		t.Fatal(err)
+	for _, absent := range []bool{false, true} {
+		e := newEnv(t)
+		e.withService("waiting", policy.Service{Base: e.proxy.Config().Services["api"].Base, Key: "LATER", Auth: policy.AuthBearer})
+		if absent {
+			e.backend.StorePath = filepath.Join(t.TempDir(), "absent", "keys.json")
+		}
+		before, _ := os.Stat(e.backend.StorePath)
+		w := e.request("POST", "/keys/LATER/rename", url.Values{"new_name": {"RENAMED"}, "password": {password}})
+		if w.Code != http.StatusSeeOther || strings.Contains(w.Header().Get("Location"), "error") {
+			t.Fatalf("rename (store absent %v): %d %s %s", absent, w.Code, w.Header().Get("Location"), w.Body)
+		}
+		after, _ := os.Stat(e.backend.StorePath)
+		if absent && after != nil || !absent && !os.SameFile(before, after) {
+			t.Fatalf("the store was written (store absent %v)", absent)
+		}
+		if key := e.proxy.Config().Services["waiting"].Key; key != "RENAMED" {
+			t.Fatalf("the service in force sends %q", key)
+		}
 	}
-	w := e.request("POST", "/keys/LATER/rename", url.Values{"new_name": {"RENAMED"}, "password": {password}})
-	if w.Code != http.StatusSeeOther || strings.Contains(w.Header().Get("Location"), "error") {
-		t.Fatalf("rename: %d %s %s", w.Code, w.Header().Get("Location"), w.Body)
-	}
-	after, err := os.Stat(e.backend.StorePath)
-	if err != nil || !os.SameFile(before, after) {
-		t.Fatalf("the store was rewritten: %v", err)
-	}
-	if key := e.proxy.Config().Services["waiting"].Key; key != "RENAMED" {
-		t.Fatalf("the service in force sends %q", key)
+}
+
+// Approving a proposed service picks its key on the store it puts in
+// force: a choice another writer undid while the approval waited on the
+// seal fence saves nothing, and the request stays pending.
+func TestApprovalChecksItsKeyOnTheStoreItPublishes(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		form   url.Values
+		during func(e *env) error
+	}{
+		{"picked key removed", url.Values{"key": {"API_KEY"}}, func(e *env) error {
+			return store.Delete(e.backend.StorePath, "API_KEY")
+		}},
+		{"name to add later stored", url.Values{"key": {"+new"}, "new_key": {"ECHO_API_KEY"}}, func(e *env) error {
+			return store.Set(e.backend.StorePath, "ECHO_API_KEY", "echo-secret")
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := newEnv(t)
+			req := e.propose()
+			before, _ := os.ReadFile(e.proxy.Config().AccessFile)
+			w := e.whileFenced(func() *httptest.ResponseRecorder { return e.approve(req, c.form) }, func() {
+				if err := c.during(e); err != nil {
+					t.Fatal(err)
+				}
+			})
+			if w.Code != http.StatusConflict {
+				t.Fatalf("approve: %d %s", w.Code, w.Header().Get("Location"))
+			}
+			if after, _ := os.ReadFile(e.proxy.Config().AccessFile); string(after) != string(before) {
+				t.Fatal("a refused approval changed the access file")
+			}
+			if _, ok := e.proxy.Config().Services["echo"]; ok {
+				t.Fatal("the proposed service is in force")
+			}
+			if list, _ := e.backend.Requests.Pending(); len(list) != 1 {
+				t.Fatalf("a refused approval took the request: %+v", list)
+			}
+		})
 	}
 }

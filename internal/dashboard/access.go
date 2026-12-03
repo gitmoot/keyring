@@ -585,7 +585,8 @@ func (b *Backend) saveAndApply(next policy.AccessList) error {
 }
 
 // saveAndApplyChecked is saveAndApply with check, when set, run first on
-// the keys it puts in force; a check error saves nothing. It saves nothing
+// the keys it puts in force; it may complete next from them (the key a
+// proposed service sends), and an error saves nothing. It saves nothing
 // either and returns a *policy.StoredKeyError when the change would have a
 // service use a stored key it may not, such as a Bitcoin key outside a
 // Bitcoin signing service (server.Handler.CheckStoredKeyChange). The keys
@@ -598,14 +599,14 @@ func (b *Backend) saveAndApply(next policy.AccessList) error {
 // force. The fence also covers the change itself: it can remove or replace
 // a seal service or withdraw a grant on one. Callers hold b.Mu, outside any
 // SealFence.
-func (b *Backend) saveAndApplyChecked(next policy.AccessList, check func(keys map[string]string) error) error {
+func (b *Backend) saveAndApplyChecked(next policy.AccessList, check func(next *policy.AccessList, keys map[string]string) error) error {
 	return b.Proxy.SealFence(func() error {
 		keys, err := store.Load(b.StorePath)
 		if err != nil {
 			return err
 		}
 		if check != nil {
-			if err := check(keys); err != nil {
+			if err := check(&next, keys); err != nil {
 				return err
 			}
 		}
@@ -631,7 +632,7 @@ func (b *Backend) saveAndApplyChecked(next policy.AccessList, check func(keys ma
 // show only on the first PSBT. Callers hold b.Mu and have validated next.
 func (b *Backend) saveChecked(next policy.AccessList, name string) (string, error) {
 	var msg string
-	err := b.saveAndApplyChecked(next, func(keys map[string]string) error {
+	err := b.saveAndApplyChecked(next, func(_ *policy.AccessList, keys map[string]string) error {
 		if next.Services[name].Auth == policy.AuthBitcoinPSBTSign {
 			if msg = bitcoinKeyProblem(next, name, keys); msg != "" {
 				return errRefused
