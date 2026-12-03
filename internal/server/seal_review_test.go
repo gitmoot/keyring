@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -502,33 +504,37 @@ func TestSealAllValuesDamagedSaysRemove(t *testing.T) {
 	}
 }
 
+// sealSlow encrypts "Ada" with a body that arrives in two halves, running
+// meanwhile once the handler has read the first.
+func sealSlow(t *testing.T, h *Handler, meanwhile func()) *httptest.ResponseRecorder {
+	t.Helper()
+	pr, pw := io.Pipe()
+	r := httptest.NewRequest("POST", "/_keyring/seal/names/encrypt", pr)
+	r.RemoteAddr = caller + ":51000"
+	r.Header.Set(TokenHeader, testToken)
+	w := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() { defer close(done); h.ServeHTTP(w, r) }()
+	// Write returns once the handler has read this half of the body.
+	if _, err := pw.Write([]byte(`{"plaintext": "Ada",`)); err != nil {
+		t.Fatal(err)
+	}
+	meanwhile()
+	_, _ = pw.Write([]byte(` "aad": "a"}`))
+	pw.Close()
+	<-done
+	return w
+}
+
 // A call whose body arrives slowly uses the keys in use once the body is
 // read: the key rotated in meanwhile, the old one removed, encrypts; a
-// service removed meanwhile answers nothing.
+// service removed meanwhile is refused, as a name that is not a service.
 func TestSealUsesKeysCurrentAfterBody(t *testing.T) {
 	k1, _ := seal.Generate()
 	k2, _ := seal.Generate()
 	cfg := sealConfig(t, sealAll)
 	h, _, _ := sealHandler(t, cfg, map[string]string{"NAMES.1": k1, "API_KEY": "sk"})
-	slow := func(meanwhile func()) *httptest.ResponseRecorder {
-		pr, pw := io.Pipe()
-		r := httptest.NewRequest("POST", "/_keyring/seal/names/encrypt", pr)
-		r.RemoteAddr = caller + ":51000"
-		r.Header.Set(TokenHeader, testToken)
-		w := httptest.NewRecorder()
-		done := make(chan struct{})
-		go func() { defer close(done); h.ServeHTTP(w, r) }()
-		// Write returns once the handler has read this half of the body.
-		if _, err := pw.Write([]byte(`{"plaintext": "Ada",`)); err != nil {
-			t.Fatal(err)
-		}
-		meanwhile()
-		_, _ = pw.Write([]byte(` "aad": "a"}`))
-		pw.Close()
-		<-done
-		return w
-	}
-	w := slow(func() {
+	w := sealSlow(t, h, func() {
 		h.Swap(cfg, map[string]string{"NAMES.1": k1, "NAMES.2": k2, "API_KEY": "sk"})
 		h.SetValueOrder(map[string][]string{"NAMES": {"2", "1"}})
 		h.SwapWithOrder(cfg, map[string]string{"NAMES.2": k2, "API_KEY": "sk"}, map[string][]string{"NAMES": {"2"}})
@@ -540,9 +546,170 @@ func TestSealUsesKeysCurrentAfterBody(t *testing.T) {
 	removed := sealConfig(t, sealAll)
 	delete(removed.Services, "names")
 	delete(removed.Roles["phobos"].Access, "names")
-	w = slow(func() { h.Swap(removed, map[string]string{"NAMES.2": k2, "API_KEY": "sk"}) })
-	if w.Code != 503 || !strings.Contains(w.Body.String(), "no longer served") {
+	w = sealSlow(t, h, func() { h.Swap(removed, map[string]string{"NAMES.2": k2, "API_KEY": "sk"}) })
+	if w.Code != 403 || !strings.Contains(w.Body.String(), "no service named names") {
 		t.Fatalf("encrypt across the service's removal = %d %s", w.Code, w.Body)
+	}
+}
+
+// The caller, its grant and the service are decided on the snapshot in
+// force once the body is read, not the one the call came in with: a grant
+// removed meanwhile, the service replaced by one of the same name the
+// caller has no grant on, or the op dropped from the grant refuses the
+// call (403).
+func TestSealGrantDecidedAfterBody(t *testing.T) {
+	k1, _ := seal.Generate()
+	k2, _ := seal.Generate()
+	keys := map[string]string{"NAMES.1": k1, "OTHER.1": k2, "API_KEY": "sk"}
+	for _, tc := range []struct {
+		name   string
+		change func(cfg *policy.Config)
+		says   string
+	}{
+		{"grant removed", func(cfg *policy.Config) { delete(cfg.Roles["phobos"].Access, "names") }, "role may not use this service"},
+		{"service replaced", func(cfg *policy.Config) {
+			cfg.Services["names"] = policy.Service{Key: "OTHER", Auth: policy.AuthAESGCMSeal}
+			delete(cfg.Roles["phobos"].Access, "names")
+		}, "role may not use this service"},
+		{"op dropped", func(cfg *policy.Config) {
+			cfg.Roles["phobos"].Access["names"] = policy.Access{SealOps: []string{"match"}, SealMaxMatchesPerDay: 100, Methods: []string{"POST"}, Paths: []string{"/"}}
+		}, "seal operation encrypt is not granted"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, _, _ := sealHandler(t, sealConfig(t, sealAll), keys)
+			next := sealConfig(t, sealAll)
+			tc.change(next)
+			if err := next.Validate(); err != nil {
+				t.Fatal(err)
+			}
+			w := sealSlow(t, h, func() { h.Swap(next, keys) })
+			if w.Code != 403 || !strings.Contains(w.Body.String(), tc.says) {
+				t.Fatalf("encrypt across the change = %d %s", w.Code, w.Body)
+			}
+		})
+	}
+}
+
+// A change inside SealFence waits until a seal call that already decided
+// has written its answer, and the calls after it use what it left: once a
+// removal returns, no call answers with the removed key.
+func TestSealFenceWaitsForTheAnswer(t *testing.T) {
+	k1, _ := seal.Generate()
+	k2, _ := seal.Generate()
+	cfg := sealConfig(t, sealAll)
+	h, _, _ := sealHandler(t, cfg, map[string]string{"NAMES.1": k1, "NAMES.2": k2, "API_KEY": "sk"})
+	// The clock's second read is serveSeal's, inside the fence: the call
+	// stops there until released.
+	var reads atomic.Int32
+	inside, release := make(chan struct{}), make(chan struct{})
+	h.now = func() time.Time {
+		if reads.Add(1) == 2 {
+			close(inside)
+			<-release
+		}
+		return time.Now()
+	}
+	r := httptest.NewRequest("POST", "/_keyring/seal/names/encrypt", strings.NewReader(`{"plaintext": "Ada", "aad": "a"}`))
+	r.RemoteAddr = caller + ":51000"
+	r.Header.Set(TokenHeader, testToken)
+	w := httptest.NewRecorder()
+	answered := make(chan struct{})
+	go func() { defer close(answered); h.ServeHTTP(w, r) }()
+	<-inside
+	// written says whether the held call had answered when the removal ran.
+	written := make(chan bool, 1)
+	go func() {
+		_ = h.SealFence(func() error {
+			written <- w.Body.Len() > 0
+			h.SwapWithOrder(cfg, map[string]string{"NAMES.2": k2, "API_KEY": "sk"}, map[string][]string{"NAMES": {"2"}})
+			return nil
+		})
+	}()
+	select {
+	case <-written:
+		close(release)
+		t.Fatal("the removal ran while a seal call held the fence")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	if !<-written {
+		t.Fatal("the removal ran before the held call answered")
+	}
+	<-answered
+	var s sealed
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &s) != nil || s.KeyID != seal.KeyID("NAMES.1", k1) {
+		t.Fatalf("held encrypt = %d %s", w.Code, w.Body)
+	}
+	if s := sealEncrypt(t, h, "Ada", "a"); s.KeyID != seal.KeyID("NAMES.2", k2) {
+		t.Fatalf("encrypt after the removal used %s", s.KeyID)
+	}
+}
+
+// chargeSeal counts daily_requests and the seal cap on one day: the later
+// of the clock's and the days either count is on.
+func TestSealChargeFollowsTheLaterCount(t *testing.T) {
+	h, _, _ := sealHandler(t, sealConfig(t, sealAll), map[string]string{"API_KEY": "sk"})
+	h.now = func() time.Time { return time.Date(2031, 3, 4, 23, 59, 59, 0, time.UTC) }
+	h.mu.Lock()
+	h.moveDay("2031-03-04")
+	h.mu.Unlock()
+	h.seal.mu.Lock()
+	h.seal.day = "2031-03-05"
+	h.seal.mu.Unlock()
+	day, status, why := h.chargeSeal("phobos", "names", "match", 10, 10)
+	if status != 0 {
+		t.Fatal(status, why)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.seal.mu.Lock()
+	defer h.seal.mu.Unlock()
+	if day != "2031-03-05" || h.day != day || h.seal.day != day || h.counts[[2]string{"phobos", "names"}] != 1 {
+		t.Fatalf("charged on %s: daily_requests on %s, the seal cap on %s", day, h.day, h.seal.day)
+	}
+}
+
+// Calls charged while the clock crosses midnight count daily_requests and
+// the seal cap on the same day each: the counts the last day ends with
+// agree, and match the calls charged on it.
+func TestSealChargeRacesOnOneDay(t *testing.T) {
+	h, _, _ := sealHandler(t, sealConfig(t, sealAll), map[string]string{"API_KEY": "sk"})
+	before := time.Date(2031, 3, 4, 23, 59, 59, 0, time.UTC)
+	const n = 64
+	var reads atomic.Int32
+	h.now = func() time.Time {
+		if reads.Add(1) > n/2 {
+			return before.Add(2 * time.Second)
+		}
+		return before
+	}
+	days := make([]string, n)
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			day, status, why := h.chargeSeal("phobos", "names", "match", 1000, 1000)
+			if status != 0 {
+				t.Error(status, why)
+			}
+			days[i] = day
+		}()
+	}
+	wg.Wait()
+	last := 0
+	for _, day := range days {
+		if day == "2031-03-05" {
+			last++
+		}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.seal.mu.Lock()
+	defer h.seal.mu.Unlock()
+	shared, capped := h.counts[[2]string{"phobos", "names"}], h.seal.counts[[3]string{"phobos", "names", "match"}]
+	if h.day != "2031-03-05" || h.seal.day != h.day || shared != last || capped != last {
+		t.Fatalf("days %s and %s: daily_requests %d, the seal cap %d, %d calls charged on the last day", h.day, h.seal.day, shared, capped, last)
 	}
 }
 

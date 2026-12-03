@@ -202,7 +202,7 @@ func TestApprovingARequestNeverGrantsSealOps(t *testing.T) {
 	}
 	before, _ := os.ReadFile(e.proxy.Config().AccessFile)
 	w := e.request("POST", "/requests/"+req.ID, url.Values{"answer": {"approve"}, "password": {password}})
-	if w.Header().Get("Location") != "/access?done=approved-seal" {
+	if w.Header().Get("Location") != "/access?done=approved&seal=skipped" {
 		t.Fatalf("approve: %d %s", w.Code, w.Header().Get("Location"))
 	}
 	if after, _ := os.ReadFile(e.proxy.Config().AccessFile); bytes.Equal(before, after) {
@@ -211,7 +211,7 @@ func TestApprovingARequestNeverGrantsSealOps(t *testing.T) {
 	if _, ok := e.proxy.Config().Roles["phobos"].Access["names"]; ok {
 		t.Fatal("approving a request granted a seal service")
 	}
-	if page := e.request("GET", "/access?done=approved-seal", nil).Body.String(); !strings.Contains(page, "a request never gives seal ops") {
-		t.Fatal("the owner is not told to set the seal ops")
+	if page := e.request("GET", "/access?done=approved&seal=skipped", nil).Body.String(); !strings.Contains(page, "a request never gives seal ops") || strings.Contains(page, "works once you add its key") {
+		t.Fatal("the owner is not told to set the seal ops, and only that")
 	}
 }

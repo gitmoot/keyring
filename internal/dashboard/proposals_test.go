@@ -93,10 +93,10 @@ func TestApprovingAProposedServiceThatWaitsForItsKey(t *testing.T) {
 			t.Fatalf("new key %q: %d %s", name, r.StatusCode, r.Header.Get("Location"))
 		}
 	}
-	if r := newKey("ECHO_API_KEY"); r.Header.Get("Location") != "/access?done=approved-waiting" {
+	if r := newKey("ECHO_API_KEY"); r.Header.Get("Location") != "/access?done=approved&key=waiting" {
 		t.Fatalf("approve: %d %s", r.StatusCode, r.Header.Get("Location"))
 	}
-	if page := e.request("GET", "/access?done=approved-waiting", nil).Body.String(); !strings.Contains(page, "works once you add its key") {
+	if page := e.request("GET", "/access?done=approved&key=waiting", nil).Body.String(); !strings.Contains(page, "works once you add its key") {
 		t.Fatal("no notice about the missing key")
 	}
 	e.seenAuth.Store("")

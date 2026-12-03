@@ -210,7 +210,9 @@ func (h *Handler) CheckStoredKeyChange(next policy.AccessList, keys map[string]s
 }
 
 // SetValueOrder sets each key's list order of its value names (key ->
-// parts), which key pools try in that order from the next call on.
+// parts), which key pools try in that order from the next call on. A seal
+// key's first value is the one encrypt uses: an order that can change it
+// is set inside SealFence, with the store write it follows.
 func (h *Handler) SetValueOrder(order map[string][]string) {
 	h.pool.mu.Lock()
 	defer h.pool.mu.Unlock()
@@ -222,7 +224,9 @@ func (h *Handler) SetValueOrder(order map[string][]string) {
 
 // Swap replaces the settings and keys for every later request, keeping the
 // value order. config must be validated. Requests already running keep what
-// they started with; daily counts carry over.
+// they started with; daily counts carry over. A change that can retire a
+// seal value or service is published inside SealFence, with its store
+// write.
 func (h *Handler) Swap(config *policy.Config, keys map[string]string) {
 	var order map[string][]string
 	if old := h.snap.Load(); old != nil {
@@ -339,6 +343,46 @@ func (h *Handler) fileRequest(w http.ResponseWriter, r *http.Request, snap *snap
 	_ = json.NewEncoder(w).Encode(map[string]string{"id": filed.ID, "status": "waiting for the owner to approve it in the dashboard"})
 }
 
+// caller is the role whose token a call carries, as snap has it at now:
+// 401 and its note when no role has the token or the role expired. name
+// is set once the token is known, for the audit line.
+func (snap *snapshot) caller(token string, now time.Time) (name string, role policy.Role, status int, note string) {
+	name, role, ok := snap.config.RoleForToken(token)
+	if !ok {
+		return "", role, http.StatusUnauthorized, "unknown role token"
+	}
+	if role.Expired(now) {
+		return name, role, http.StatusUnauthorized, "role expired"
+	}
+	return name, role, 0, ""
+}
+
+// grant is the grant of role (named name) on service, with the service, as
+// snap has them at now: 403 and its note when the role may not see the
+// service, has no grant on it, the grant expired or the service's project
+// stopped. The service is set whenever it exists, for the audit line.
+func (snap *snapshot) grant(name string, role policy.Role, service string, now time.Time) (policy.Service, policy.Access, int, string) {
+	svc, known := snap.config.Services[service]
+	access, allowed := snap.config.AccessFor(role, service)
+	switch {
+	// A service this role may not even see (a client-owned project's) gets
+	// the same answer as a name that is not a service.
+	case !known || !snap.config.ServiceVisible(&role, service, now):
+		return svc, access, http.StatusForbidden, "no service named " + truncate(service, 64) + snap.config.DidYouMean(&role, service, now) +
+			"; list them with: keyring services --role " + name + " [--search WORDS]"
+	case !allowed:
+		return svc, access, http.StatusForbidden, "role may not use this service; " + askHint(name, service)
+	case access.Expired(now):
+		return svc, access, http.StatusForbidden, "access to this service expired"
+	}
+	// A paused or expired project refuses every call to its services before
+	// any key is used or any quota is spent; keys and access stay as they are.
+	if why := snap.config.ProjectStopped(svc, now); why != "" {
+		return svc, access, http.StatusForbidden, projectStoppedNote(svc.Project, why)
+	}
+	return svc, access, 0, ""
+}
+
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := h.now()
 	snap := h.snap.Load()
@@ -383,14 +427,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, http.StatusText(status)+": "+note, status)
 	}
 
-	roleName, role, ok := snap.config.RoleForToken(r.Header.Get(TokenHeader))
-	if !ok {
-		fail(http.StatusUnauthorized, "unknown role token")
-		return
-	}
+	roleName, role, status, note := snap.caller(r.Header.Get(TokenHeader), start)
 	rec.Role = roleName
-	if role.Expired(start) {
-		fail(http.StatusUnauthorized, "role expired")
+	if status != 0 {
+		fail(status, note)
 		return
 	}
 	if r.URL.Path == AuditPath {
@@ -459,31 +499,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(http.StatusBadRequest, "path must be /<service>/<path> in plain printable ASCII, without .., ;, % after decoding, or encoded / . \\")
 		return
 	}
-	svc, known := snap.config.Services[service]
-	access, allowed := snap.config.AccessFor(role, service)
-	if known {
-		// Every audit line for a project's service names the project, the
-		// refusals below included (#111).
-		rec.Project = svc.Project
-	}
-	// A service this role may not even see (a client-owned project's) gets
-	// the same answer as a name that is not a service.
-	if !known || !snap.config.ServiceVisible(&role, service, start) {
-		fail(http.StatusForbidden, "no service named "+truncate(service, 64)+snap.config.DidYouMean(&role, service, start)+"; list them with: keyring services --role "+roleName+" [--search WORDS]")
-		return
-	}
-	if !allowed {
-		fail(http.StatusForbidden, "role may not use this service; "+askHint(roleName, service))
-		return
-	}
-	if access.Expired(start) {
-		fail(http.StatusForbidden, "access to this service expired")
-		return
-	}
-	// A paused or expired project refuses every call to its services before
-	// any key is used or any quota is spent; keys and access stay as they are.
-	if why := snap.config.ProjectStopped(svc, start); why != "" {
-		fail(http.StatusForbidden, projectStoppedNote(svc.Project, why))
+	svc, access, status, note := snap.grant(roleName, role, service, start)
+	// Every audit line for a project's service names the project, the
+	// refusals below included (#111).
+	rec.Project = svc.Project
+	if status != 0 {
+		fail(status, note)
 		return
 	}
 	if signing {
@@ -607,7 +628,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if signingAuth == policy.AuthAESGCMSeal {
-		h.serveSeal(w, r, roleName, service, access, sealOp, &rec)
+		h.serveSeal(w, r, service, access, sealOp, &rec)
 		return
 	}
 	var selected *workspace.Selection
@@ -690,22 +711,23 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		callerUploadToken = token
 	}
-	if !h.take(roleName, service, access.DailyRequests, start) {
+	day, charged := h.take(roleName, service, access.DailyRequests, start)
+	if !charged {
 		fail(http.StatusTooManyRequests, "daily limit reached")
 		return
 	}
 	if tunnel {
-		h.openTunnel(w, r, svc, key, roleName, service, access, start, &rec, fail)
+		h.openTunnel(w, r, svc, key, roleName, service, access, start, day, &rec, fail)
 		return
 	}
 	if signingAuth == policy.AuthBitcoinPSBTSign {
-		h.serveBitcoin(w, snap, svc, key, roleName, service, access, bitcoinAction, bitcoinSign, bitcoinQuery, start, &rec, fail)
+		h.serveBitcoin(w, snap, svc, key, roleName, service, access, bitcoinAction, bitcoinSign, bitcoinQuery, day, &rec, fail)
 		return
 	}
 	if signingAuth == policy.AuthEd25519Sign {
 		signKey, keyErr := parseEd25519Key(key)
 		if keyErr != nil {
-			h.refund(roleName, service, access.DailyRequests, start)
+			h.refund(roleName, service, access.DailyRequests, day)
 			fail(http.StatusServiceUnavailable, "Ed25519 signing unavailable")
 			return
 		}
@@ -720,7 +742,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if signingAuth == policy.AuthMinisignSign {
 		signKey, keyErr := parseEd25519Key(key)
 		if keyErr != nil {
-			h.refund(roleName, service, access.DailyRequests, start)
+			h.refund(roleName, service, access.DailyRequests, day)
 			fail(http.StatusServiceUnavailable, "minisign signing unavailable")
 			return
 		}
@@ -728,7 +750,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
 			signed, signErr := signMinisign(signKey, service, minisignReq)
 			if signErr != nil {
-				h.refund(roleName, service, access.DailyRequests, start)
+				h.refund(roleName, service, access.DailyRequests, day)
 				fail(http.StatusServiceUnavailable, "minisign signing unavailable")
 				return
 			}
@@ -747,7 +769,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if signing {
 		token, expires, err := signAppleToken(signingKey, svc, role, access, start)
 		if err != nil {
-			h.refund(roleName, service, access.DailyRequests, start)
+			h.refund(roleName, service, access.DailyRequests, day)
 			fail(http.StatusServiceUnavailable, "Apple signing unavailable")
 			return
 		}
@@ -772,7 +794,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		token, err := h.accessToken(r.Context(), svc, refresh, secret)
 		if err != nil {
-			h.refund(roleName, service, access.DailyRequests, start)
+			h.refund(roleName, service, access.DailyRequests, day)
 			switch {
 			case errors.Is(err, errOAuthRejected):
 				fail(http.StatusServiceUnavailable, err.Error())
@@ -788,7 +810,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if selected == nil && (!exists || currentService.Auth != policy.AuthOAuth2 || currentService.Key != svc.Key ||
 			!currentService.OAuth2.Equal(svc.OAuth2) || current.keys[svc.Key] != refresh ||
 			current.keys[svc.OAuth2.ClientSecretKey] != secret) {
-			h.refund(roleName, service, access.DailyRequests, start)
+			h.refund(roleName, service, access.DailyRequests, day)
 			fail(http.StatusServiceUnavailable, "OAuth connection changed during renewal")
 			return
 		}
@@ -800,7 +822,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// The .p8 never leaves: Apple gets a provider token minted from it.
 		token, err := snap.apns[service].token(h.now)
 		if err != nil {
-			h.refund(roleName, service, access.DailyRequests, start)
+			h.refund(roleName, service, access.DailyRequests, day)
 			fail(http.StatusServiceUnavailable, "stored key "+svc.Key+" is not a usable APNs .p8 key; replace it in the dashboard")
 			return
 		}
@@ -811,7 +833,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		account := snap.config.GoogleAccounts[svc.GoogleAccount]
 		token, seq, err := h.googleToken(r.Context(), svc.GoogleAccount, account)
 		if err != nil {
-			h.refund(roleName, service, access.DailyRequests, start)
+			h.refund(roleName, service, access.DailyRequests, day)
 			var failure *GoogleFailure
 			if !errors.As(err, &failure) || !failure.valid() {
 				failure = googleFailure("unknown", "command")
@@ -823,7 +845,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if snap.config.ContainerMode && h.snap.Load().config.GoogleAccounts[svc.GoogleAccount] != account {
-			h.refund(roleName, service, access.DailyRequests, start)
+			h.refund(roleName, service, access.DailyRequests, day)
 			fail(http.StatusServiceUnavailable, "Google connection changed during renewal")
 			return
 		}
@@ -863,14 +885,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		tries = h.pool.order(pool, snap.gens, start)
 		var readErr error
 		if body, readErr = readReplayable(r); readErr != nil {
-			h.refund(roleName, service, access.DailyRequests, start)
+			h.refund(roleName, service, access.DailyRequests, day)
 			fail(http.StatusBadRequest, "request body could not be read")
 			return
 		}
 	}
 	if selected != nil {
 		if err := h.workspace.Revalidate(r.Context(), selected); err != nil {
-			h.refund(roleName, service, access.DailyRequests, start)
+			h.refund(roleName, service, access.DailyRequests, day)
 			rec.Note = "account binding changed"
 			rec.Status = workspace.WriteError(w, err)
 			return
@@ -888,7 +910,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var out *http.Request
 		out, err = buildOutbound(r.Context(), sendSvc, value, r.Method, rest, r.URL.RawQuery, header.Clone(), reqBody, length)
 		if errors.Is(err, errBadQuery) {
-			h.refund(roleName, service, access.DailyRequests, start)
+			h.refund(roleName, service, access.DailyRequests, day)
 			fail(http.StatusBadRequest, "malformed query string")
 			return
 		}
@@ -919,7 +941,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		// The call never reached the service: do not charge the limit. The
 		// error text can include the URL, and so a query-string key.
-		h.refund(roleName, service, access.DailyRequests, start)
+		h.refund(roleName, service, access.DailyRequests, day)
 		if errors.Is(err, errTLSPin) {
 			fail(http.StatusBadGateway, "upstream certificate does not match the pinned certificate")
 			return
@@ -1399,8 +1421,9 @@ func outboundHeader(in http.Header, svc policy.Service) http.Header {
 
 // openTunnel connects through the person's proxy and, once connected,
 // upgrades the request to a WebSocket that carries the TCP bytes. A failure
-// before the upgrade is an HTTP status and is not charged.
-func (h *Handler) openTunnel(w http.ResponseWriter, r *http.Request, svc policy.Service, credential, role, service string, access policy.Access, start time.Time, rec *auditRecord, fail func(int, string)) {
+// before the upgrade is an HTTP status and is not charged: the call is
+// refunded on day, the UTC day take counted it on.
+func (h *Handler) openTunnel(w http.ResponseWriter, r *http.Request, svc policy.Service, credential, role, service string, access policy.Access, start time.Time, day string, rec *auditRecord, fail func(int, string)) {
 	e := svc.EgressProxy
 	host, port, status, msg := tunnelTarget(r, e)
 	if status == 0 && !isWebSocketUpgrade(r) {
@@ -1410,14 +1433,14 @@ func (h *Handler) openTunnel(w http.ResponseWriter, r *http.Request, svc policy.
 		status, msg = http.StatusTooManyRequests, "daily byte limit reached"
 	}
 	if status != 0 {
-		h.refund(role, service, access.DailyRequests, start)
+		h.refund(role, service, access.DailyRequests, day)
 		fail(status, msg)
 		return
 	}
 	rec.Note = "tunnel " + net.JoinHostPort(host, strconv.Itoa(port))
 	proxy, cred, err := e.Resolve(credential)
 	if err != nil {
-		h.refund(role, service, access.DailyRequests, start)
+		h.refund(role, service, access.DailyRequests, day)
 		fail(http.StatusServiceUnavailable, "proxy not connected: "+err.Error()+"; connect it again")
 		return
 	}
@@ -1425,7 +1448,7 @@ func (h *Handler) openTunnel(w http.ResponseWriter, r *http.Request, svc policy.
 	upstream, err := dialThroughProxy(ctx, h.dialProxy, &proxy, cred, host, port)
 	cancel()
 	if err != nil {
-		h.refund(role, service, access.DailyRequests, start)
+		h.refund(role, service, access.DailyRequests, day)
 		// The error text names no credential, but keep it generic.
 		if errors.Is(err, errProxyRefused) {
 			fail(http.StatusBadGateway, "the proxy refused the tunnel (check the proxy credential and destination)")
@@ -1442,7 +1465,7 @@ func (h *Handler) openTunnel(w http.ResponseWriter, r *http.Request, svc policy.
 	if hijacked, err := pipeTunnel(w, r, upstream, e, allow, &st); err != nil {
 		// The tunnel never carried a byte: not charged.
 		upstream.Close()
-		h.refund(role, service, access.DailyRequests, start)
+		h.refund(role, service, access.DailyRequests, day)
 		if !hijacked {
 			fail(http.StatusInternalServerError, "could not upgrade")
 		} else {
@@ -1473,7 +1496,12 @@ func (h *Handler) addBytes(role, service string, n, limit int64, now time.Time) 
 // now's is before it, so a call that read the clock just before midnight
 // never takes the counts back a day. h.mu is held.
 func (h *Handler) chargeDay(now time.Time) string {
-	day := now.UTC().Format(time.DateOnly)
+	return h.moveDay(now.UTC().Format(time.DateOnly))
+}
+
+// moveDay moves the counts to UTC day ("2006-01-02") unless they are on a
+// later one, and returns the day they are on. h.mu is held.
+func (h *Handler) moveDay(day string) string {
 	if day < h.day {
 		return h.day
 	}
@@ -1483,14 +1511,9 @@ func (h *Handler) chargeDay(now time.Time) string {
 	return day
 }
 
-// refund gives back a call that never reached the service.
-func (h *Handler) refund(role, service string, limit int, now time.Time) {
-	h.refundOn(role, service, limit, now.UTC().Format(time.DateOnly))
-}
-
-// refundOn gives back a call counted on UTC day, if the counts are still
-// on it.
-func (h *Handler) refundOn(role, service string, limit int, day string) {
+// refund gives back a call that never reached the service, counted on the
+// UTC day take returned, if the counts are still on it.
+func (h *Handler) refund(role, service string, limit int, day string) {
 	if limit <= 0 {
 		return
 	}
@@ -1502,25 +1525,17 @@ func (h *Handler) refundOn(role, service string, limit int, day string) {
 	}
 }
 
-// take counts one call and reports whether it is within the daily limit.
-func (h *Handler) take(role, service string, limit int, now time.Time) bool {
+// take counts one call and reports whether it is within the daily limit,
+// with the UTC day it is counted on (chargeDay): the day its refund names.
+// Without a limit nothing is counted, nor refunded.
+func (h *Handler) take(role, service string, limit int, now time.Time) (string, bool) {
 	if limit <= 0 {
-		return true
+		return "", true
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.chargeDay(now)
-	return h.countCall(role, service, limit)
-}
-
-// takeToday is take on the clock read under the counts' lock, and returns
-// the UTC day the call is counted on (chargeDay), for its other daily
-// counts.
-func (h *Handler) takeToday(role, service string, limit int) (string, bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	day := h.chargeDay(h.now())
-	return day, limit <= 0 || h.countCall(role, service, limit)
+	day := h.chargeDay(now)
+	return day, h.countCall(role, service, limit)
 }
 
 // countCall counts one call on the counts' day if it stays within limit.

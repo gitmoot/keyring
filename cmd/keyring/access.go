@@ -202,7 +202,11 @@ func (rl reloader) reload() (*policy.Config, map[string]string, error) {
 			return nil, nil, err
 		}
 	}
-	rl.handler.Swap(cfg, keys)
+	// Fenced: the files read can remove a seal value or service.
+	_ = rl.handler.SealFence(func() error {
+		rl.handler.Swap(cfg, keys)
+		return nil
+	})
 	if rl.dashboard != nil && rl.dashboard.SetPassword(password) {
 		rl.dashboard.WriteAudit(map[string]any{"time": time.Now().UTC().Format(time.RFC3339), "admin": "password_changed_sessions_ended"})
 	}

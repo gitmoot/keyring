@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 
@@ -39,12 +40,29 @@ func (b *Backend) pendingRequests() ([]requests.Request, error) {
 }
 
 var requestNotices = map[string]string{
-	"approved":         "Approved. The agent can call those APIs now.",
-	"approved-waiting": "Approved. The new service works once you add its key on the Keys page.",
-	"approved-seal":    "Approved, except for seal services: a request never gives seal ops. Open the agent's grant for each seal service on this page and tick the ops it needs.",
-	"approved-seal-waiting": "Approved, except for seal services: a request never gives seal ops. Open the agent's grant for each seal service on this page and tick the ops it needs. " +
-		"The new service works once you add its key on the Keys page.",
+	"approved": "Approved. The agent can call those APIs now.",
 	"declined": "Request declined.",
+}
+
+// requestNotice is the notice after a request was answered (done), with
+// what an approval left to the owner, each flag on its own: seal=skipped,
+// seal services the request named (a request never gives seal ops), and
+// key=waiting, a new service without its key yet.
+func requestNotice(q url.Values) string {
+	if q.Get("done") != "approved" {
+		return requestNotices[q.Get("done")]
+	}
+	var left []string
+	if q.Get("seal") == "skipped" {
+		left = append(left, "Seal services were not granted: a request never gives seal ops. Open the agent's grant for each seal service on this page and tick the ops it needs.")
+	}
+	if q.Get("key") == "waiting" {
+		left = append(left, "The new service works once you add its key on the Keys page.")
+	}
+	if len(left) == 0 {
+		return requestNotices["approved"]
+	}
+	return "Approved. " + strings.Join(left, " ")
 }
 
 // newKeyChoice is the key chooser's "a new key, added later": not a valid
@@ -293,14 +311,12 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 		b.fail(w, sid, fmt.Errorf("the access was granted, but the request could not be removed from the queue: %w", err))
 		return
 	}
-	done := "approved"
-	switch {
-	case len(sealSkipped) > 0 && waiting:
-		done = "approved-seal-waiting"
-	case len(sealSkipped) > 0:
-		done = "approved-seal"
-	case waiting:
-		done = "approved-waiting"
+	done := url.Values{"done": {"approved"}}
+	if len(sealSkipped) > 0 {
+		done.Set("seal", "skipped")
 	}
-	http.Redirect(w, r, "/access?done="+done, http.StatusSeeOther)
+	if waiting {
+		done.Set("key", "waiting")
+	}
+	http.Redirect(w, r, "/access?"+done.Encode(), http.StatusSeeOther)
 }

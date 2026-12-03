@@ -439,13 +439,17 @@ func readMeta(path string) (map[string]KeyMeta, error) {
 	return meta, nil
 }
 
-// saveMeta writes the key notes and gives the proxy the value order in them.
+// saveMeta writes the key notes and gives the proxy the value order in them,
+// inside the seal fence: a new order can retire a seal value from use.
+// Never call it inside another SealFence.
 func (b *Backend) saveMeta(meta map[string]KeyMeta) error {
-	if err := writeMeta(b.MetaPath, meta); err != nil {
-		return err
-	}
-	b.Proxy.SetValueOrder(valueOrder(meta))
-	return nil
+	return b.Proxy.SealFence(func() error {
+		if err := writeMeta(b.MetaPath, meta); err != nil {
+			return err
+		}
+		b.Proxy.SetValueOrder(valueOrder(meta))
+		return nil
+	})
 }
 
 // writeMeta writes the key notes at path, replacing the file atomically.
@@ -2203,15 +2207,22 @@ func (b *Backend) deleteKey(w http.ResponseWriter, r *http.Request, sid string) 
 		// reveals left are listed on the Agents page to mark done.
 		purgeErr = b.dropSealReveals(removedSeal)
 	}
-	for _, kn := range stored {
-		if err := store.Delete(b.StorePath, kn); err != nil {
-			b.fail(w, sid, err)
-			return
+	// Fenced: once the values are gone, no seal call still answers with
+	// them.
+	if err := b.Proxy.SealFence(func() error {
+		for _, kn := range stored {
+			if err := store.Delete(b.StorePath, kn); err != nil {
+				return err
+			}
+			delete(keys, kn)
 		}
-		delete(keys, kn)
+		// Dropping metadata must not keep the deleted value live in the proxy.
+		b.Proxy.Swap(b.Proxy.Config(), keys)
+		return nil
+	}); err != nil {
+		b.fail(w, sid, err)
+		return
 	}
-	// Dropping metadata must not keep the deleted value live in the proxy.
-	b.Proxy.Swap(b.Proxy.Config(), keys)
 	meta, err := b.loadMeta()
 	if err == nil {
 		delete(meta, name)

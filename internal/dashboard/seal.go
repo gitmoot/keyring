@@ -335,18 +335,24 @@ func (b *Backend) rotateSeal(w http.ResponseWriter, r *http.Request, sid string)
 	now := b.Now().UTC()
 	m.UpdatedAt = &now
 	meta[svc.Key] = m
-	if err := writeMeta(b.MetaPath, meta); err != nil {
-		b.fail(w, sid, err)
-		return
-	}
-	if err := store.Move(b.StorePath, nil, map[string]string{full: value}); err != nil {
-		if metaErr := writeMeta(b.MetaPath, before); metaErr != nil {
-			err = errors.Join(err, fmt.Errorf("putting the key notes back failed too: %w", metaErr))
+	// Fenced: once the rotation returns, no encrypt answers with the key
+	// it put second.
+	if err := b.Proxy.SealFence(func() error {
+		if err := writeMeta(b.MetaPath, meta); err != nil {
+			return err
 		}
+		if err := store.Move(b.StorePath, nil, map[string]string{full: value}); err != nil {
+			if metaErr := writeMeta(b.MetaPath, before); metaErr != nil {
+				err = errors.Join(err, fmt.Errorf("putting the key notes back failed too: %w", metaErr))
+			}
+			return err
+		}
+		b.Proxy.SwapWithOrder(cfg, keys, valueOrder(meta))
+		return nil
+	}); err != nil {
 		b.fail(w, sid, err)
 		return
 	}
-	b.Proxy.SwapWithOrder(cfg, keys, valueOrder(meta))
 	b.Admin.Audit("seal_key_rotated", sid, map[string]any{"service": name, "key": full})
 	http.Redirect(w, r, "/services/"+name+"?done=seal-rotated", http.StatusSeeOther)
 }

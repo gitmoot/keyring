@@ -255,7 +255,7 @@ func (b *Backend) accessPage(w http.ResponseWriter, r *http.Request, sid string)
 	}
 	notice := accessNotices[r.URL.Query().Get("done")]
 	if notice == "" {
-		notice = requestNotices[r.URL.Query().Get("done")]
+		notice = requestNotice(r.URL.Query())
 	}
 	pending, err := b.pendingRequests()
 	errMsg := accessErrors[r.URL.Query().Get("error")]
@@ -594,17 +594,21 @@ func (b *Backend) saveAndApply(next policy.AccessList) error {
 // that checked the very values it puts in force. It saves nothing and
 // returns a *policy.StoredKeyError when the change would have a service
 // use a stored key it may not, such as a Bitcoin key outside a Bitcoin
-// signing service (server.Handler.CheckStoredKeyChange). Callers hold b.Mu.
+// signing service (server.Handler.CheckStoredKeyChange). The save and swap
+// run inside the seal fence: a change can remove or replace a seal service
+// or withdraw a grant on one. Callers hold b.Mu, outside any SealFence.
 func (b *Backend) saveAndApplyKeys(next policy.AccessList, keys map[string]string) error {
 	if err := b.Proxy.CheckStoredKeyChange(next, keys); err != nil {
 		return err
 	}
-	cfg, err := policy.SaveAccess(b.rules(), next)
-	if err != nil {
-		return err
-	}
-	b.Proxy.Swap(cfg, keys)
-	return nil
+	return b.Proxy.SealFence(func() error {
+		cfg, err := policy.SaveAccess(b.rules(), next)
+		if err != nil {
+			return err
+		}
+		b.Proxy.Swap(cfg, keys)
+		return nil
+	})
 }
 
 // saveChecked saves next like saveAndApply when the service name, as next

@@ -339,19 +339,20 @@ func (b *bitcoinSpend) sign(role, service string, limit int64, plan *bitcoin.Pla
 }
 
 // serveBitcoin answers a bitcoin-psbt-sign call after access and the daily
-// request limit were checked.
+// request limit were checked; a refused call is refunded on day, the UTC
+// day take counted it on.
 func (h *Handler) serveBitcoin(w http.ResponseWriter, snap *snapshot, svc policy.Service, key, role, service string, access policy.Access,
-	action string, signReq bitcoinSignRequest, query bitcoinAddressQuery, start time.Time, rec *auditRecord, fail func(int, string)) {
+	action string, signReq bitcoinSignRequest, query bitcoinAddressQuery, day string, rec *auditRecord, fail func(int, string)) {
 	rules, err := svc.Bitcoin.Rules()
 	if err != nil {
-		h.refund(role, service, access.DailyRequests, start)
+		h.refund(role, service, access.DailyRequests, day)
 		fail(http.StatusServiceUnavailable, "bitcoin settings unavailable")
 		return
 	}
 	k, err := bitcoin.ParseKey(key, rules)
 	if err != nil {
 		// The key errors are fixed texts; never the value.
-		h.refund(role, service, access.DailyRequests, start)
+		h.refund(role, service, access.DailyRequests, day)
 		fail(http.StatusServiceUnavailable, "bitcoin key unavailable: "+err.Error())
 		return
 	}
@@ -368,7 +369,7 @@ func (h *Handler) serveBitcoin(w http.ResponseWriter, snap *snapshot, svc policy
 		// The key check needs the store, which validation does not read;
 		// the grant check repeats validation's (policy.Config.Validate).
 		if other := snap.bitcoinKeyClash[service]; other != "" {
-			h.refund(role, service, access.DailyRequests, start)
+			h.refund(role, service, access.DailyRequests, day)
 			fail(http.StatusServiceUnavailable, "bitcoin key unavailable: service "+other+" signs with the same key on another network; mainnet and the test networks need different keys")
 			return
 		}
@@ -376,12 +377,12 @@ func (h *Handler) serveBitcoin(w http.ResponseWriter, snap *snapshot, svc policy
 			// No channel, or one whose token is not stored, would sign
 			// without telling the owner.
 			if snap.config.Notify == nil || snap.keys[snap.config.Notify.TokenKey] == "" {
-				h.refund(role, service, access.DailyRequests, start)
+				h.refund(role, service, access.DailyRequests, day)
 				fail(http.StatusServiceUnavailable, "bitcoin unavailable: no owner notification configured")
 				return
 			}
 			if err := policy.CheckBitcoinMainnetGrant(access); err != nil {
-				h.refund(role, service, access.DailyRequests, start)
+				h.refund(role, service, access.DailyRequests, day)
 				fail(http.StatusServiceUnavailable, "bitcoin grant unavailable: "+err.Error())
 				return
 			}

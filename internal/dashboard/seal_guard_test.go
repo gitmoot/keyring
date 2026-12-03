@@ -193,11 +193,13 @@ func TestApprovingMixedRequestSaysBoth(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := e.approve(req, url.Values{"key": {"+new"}, "new_key": {"ECHO_API_KEY"}}).Result()
-	if loc := r.Header.Get("Location"); loc != "/access?done=approved-seal-waiting" {
+	loc := r.Header.Get("Location")
+	if loc != "/access?done=approved&key=waiting&seal=skipped" {
 		t.Fatalf("approve: %d %s", r.StatusCode, loc)
 	}
-	page := e.request("GET", "/access?done=approved-seal-waiting", nil).Body.String()
-	if !strings.Contains(page, "a request never gives seal ops") || !strings.Contains(page, "works once you add its key") {
-		t.Fatal("the mixed approval does not say both")
+	// Each flag says its own sentence, once.
+	page := e.request("GET", loc, nil).Body.String()
+	if strings.Count(page, "a request never gives seal ops") != 1 || strings.Count(page, "works once you add its key") != 1 {
+		t.Fatal("the mixed approval does not say both, once each")
 	}
 }

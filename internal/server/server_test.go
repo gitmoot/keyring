@@ -736,6 +736,27 @@ func TestRestoreDailyCountsNeverGivesMoreCalls(t *testing.T) {
 	}
 }
 
+// A call that read the clock before midnight but was charged on the next
+// day, where other calls had moved the counts, is refunded on that day
+// when it never reaches the service.
+func TestRefundNamesTheDayCharged(t *testing.T) {
+	up := httptest.NewServer(http.NotFoundHandler())
+	up.Close()
+	h, _ := newHandler(t, up.URL, bearer, policy.Access{Paths: []string{"/"}, DailyRequests: 3})
+	h.mu.Lock()
+	h.moveDay("2026-10-15")
+	h.mu.Unlock()
+	h.now = func() time.Time { return time.Date(2026, 10, 14, 23, 59, 59, 0, time.UTC) }
+	if w := call(h, "GET", "/api/v1/x", testToken, nil); w.Code != http.StatusBadGateway {
+		t.Fatalf("call to a closed upstream = %d %s", w.Code, w.Body)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if n := h.counts[[2]string{"phobos", "api"}]; h.day != "2026-10-15" || n != 0 {
+		t.Fatalf("after the refund: %d calls counted on %s", n, h.day)
+	}
+}
+
 // Jarvis 488215: a service with forward_role learns which role called it;
 // a caller cannot forge the header, and services without it never see one.
 func TestForwardRoleNamesTheCallerAndCannotBeForged(t *testing.T) {

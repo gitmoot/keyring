@@ -263,49 +263,55 @@ func (b *Backend) moveValues(moves, add map[string]string, notes func(meta map[s
 	}
 	meta := maps.Clone(before)
 	notes(meta)
-	if err := writeMeta(b.MetaPath, meta); err != nil {
-		return nil, err
-	}
-	undo := func(err error) error {
-		if metaErr := writeMeta(b.MetaPath, before); metaErr != nil {
-			err = errors.Join(err, fmt.Errorf("putting the key notes back failed too: %w", metaErr))
+	// Fenced: new names and a new value order can retire a seal value.
+	var moved []string
+	err = b.Proxy.SealFence(func() error {
+		if err := writeMeta(b.MetaPath, meta); err != nil {
+			return err
 		}
-		return err
-	}
-	if len(services) == 0 {
+		undo := func(err error) error {
+			if metaErr := writeMeta(b.MetaPath, before); metaErr != nil {
+				err = errors.Join(err, fmt.Errorf("putting the key notes back failed too: %w", metaErr))
+			}
+			return err
+		}
+		if len(services) == 0 {
+			if len(put) > 0 {
+				if err := store.Move(b.StorePath, stored, add); err != nil {
+					return undo(err)
+				}
+			}
+			b.Proxy.SwapWithOrder(b.Proxy.Config(), after, valueOrder(meta))
+			return nil
+		}
 		if len(put) > 0 {
-			if err := store.Move(b.StorePath, stored, add); err != nil {
-				return nil, undo(err)
+			if err := store.Move(b.StorePath, nil, put); err != nil {
+				return undo(err)
 			}
 		}
-		b.Proxy.SwapWithOrder(b.Proxy.Config(), after, valueOrder(meta))
-		return nil, nil
-	}
-	if len(put) > 0 {
-		if err := store.Move(b.StorePath, nil, put); err != nil {
-			return nil, undo(err)
-		}
-	}
-	cfg, err := policy.SaveAccess(b.rules(), next)
-	if err != nil {
-		if delErr := store.DeleteAll(b.StorePath, slices.Collect(maps.Keys(put))); delErr != nil {
-			err = errors.Join(err, fmt.Errorf("removing the values under their new names failed too: %w", delErr))
-		}
-		return nil, undo(err)
-	}
-	maps.Copy(keys, put)
-	var oldErr error
-	if len(stored) > 0 {
-		if oldErr = store.DeleteAll(b.StorePath, slices.Collect(maps.Keys(stored))); oldErr == nil {
-			for from := range stored {
-				delete(keys, from)
+		cfg, err := policy.SaveAccess(b.rules(), next)
+		if err != nil {
+			if delErr := store.DeleteAll(b.StorePath, slices.Collect(maps.Keys(put))); delErr != nil {
+				err = errors.Join(err, fmt.Errorf("removing the values under their new names failed too: %w", delErr))
 			}
-		} else {
-			oldErr = fmt.Errorf("the values have their new names, but removing the old names failed: %w", oldErr)
+			return undo(err)
 		}
-	}
-	b.Proxy.SwapWithOrder(cfg, keys, valueOrder(meta))
-	return services, oldErr
+		moved = services
+		maps.Copy(keys, put)
+		var oldErr error
+		if len(stored) > 0 {
+			if oldErr = store.DeleteAll(b.StorePath, slices.Collect(maps.Keys(stored))); oldErr == nil {
+				for from := range stored {
+					delete(keys, from)
+				}
+			} else {
+				oldErr = fmt.Errorf("the values have their new names, but removing the old names failed: %w", oldErr)
+			}
+		}
+		b.Proxy.SwapWithOrder(cfg, keys, valueOrder(meta))
+		return oldErr
+	})
+	return moved, err
 }
 
 // moveNotes moves the dashboard's notes (status, dates, file kind, value
@@ -678,12 +684,18 @@ func (b *Backend) removeValue(w http.ResponseWriter, r *http.Request, sid string
 			return
 		}
 	}
-	if err := store.Delete(b.StorePath, full); err != nil {
+	// Fenced: once the value is gone, no seal call still answers with it.
+	if err := b.Proxy.SealFence(func() error {
+		if err := store.Delete(b.StorePath, full); err != nil {
+			return err
+		}
+		delete(keys, full)
+		b.Proxy.Swap(cfg, keys)
+		return nil
+	}); err != nil {
 		b.fail(w, sid, err)
 		return
 	}
-	delete(keys, full)
-	b.Proxy.Swap(cfg, keys)
 	if bare {
 		b.Admin.Audit("key_value_removed", sid, map[string]any{"key": full})
 		http.Redirect(w, r, "/keys/"+name+"?done=value-removed", http.StatusSeeOther)

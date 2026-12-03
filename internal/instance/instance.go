@@ -259,7 +259,10 @@ func badRequest(format string, args ...any) error {
 
 // commit makes next the state in use, sealed with key: it validates next,
 // opens any new listeners, writes the sealed state, swaps it into the proxy
-// and closes listeners no longer used. On any error nothing changes.
+// and closes listeners no longer used. On any error nothing changes, but
+// for a state being loaded (/create, /unlock): its Google login files are
+// restored once it is validated and sealed, before the listeners open, and
+// a listener or the state file failing afterwards leaves them restored.
 //
 // A change that would have anything but a Bitcoin signing service send a
 // stored Bitcoin key is refused. A state unlocked with such a use is still
@@ -282,6 +285,11 @@ func (in *Instance) commit(next *State, key []byte) error {
 	sealed, err := seal(next, key)
 	if err != nil {
 		return err
+	}
+	if loading && in.google != nil {
+		if err := in.google.Restore(next.Google); err != nil {
+			return badRequest("cannot restore private Google login")
+		}
 	}
 	if in.proxy == nil {
 		in.proxy = server.New(cfg, next.Keys, in.opt.Audit)
@@ -596,12 +604,6 @@ func (in *Instance) unlock(w http.ResponseWriter, r *http.Request) {
 		in.writeAudit("unlock_refused", nil)
 		writeError(w, &httpError{http.StatusForbidden, err.Error()})
 		return
-	}
-	if in.google != nil {
-		if err := in.google.Restore(s.Google); err != nil {
-			writeError(w, badRequest("cannot restore private Google login"))
-			return
-		}
 	}
 	if err := in.commit(s, key); err != nil {
 		writeError(w, err)

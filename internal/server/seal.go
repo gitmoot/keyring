@@ -299,8 +299,10 @@ func sealNote(op string, c sealCall, keyID, result string) string {
 // checked: the operation must be granted (403), the body valid (400), the
 // daily limits not reached (429) and the keys usable (503); a ciphertext
 // that does not open, or names a key_id the service no longer has, is 422.
-func (h *Handler) serveSeal(w http.ResponseWriter, r *http.Request, role, service string, access policy.Access,
-	op string, rec *auditRecord) {
+// access is the grant the call came in with, which only refuses an
+// operation before the body is read: once it is, one snapshot decides
+// everything (sealGrant).
+func (h *Handler) serveSeal(w http.ResponseWriter, r *http.Request, service string, access policy.Access, op string, rec *auditRecord) {
 	reply := func(status int, v any) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
@@ -318,7 +320,7 @@ func (h *Handler) serveSeal(w http.ResponseWriter, r *http.Request, role, servic
 		reply(status, map[string]string{"error": msg})
 	}
 	if !access.AllowsSeal(op) {
-		fail(http.StatusForbidden, "seal operation "+op+" is not granted to this role; the owner lists it in seal_ops", "")
+		fail(http.StatusForbidden, sealNotGranted(op), "")
 		return
 	}
 	c, err := decodeSeal(op, http.MaxBytesReader(w, r.Body, sealBodyLimit+1))
@@ -326,35 +328,34 @@ func (h *Handler) serveSeal(w http.ResponseWriter, r *http.Request, role, servic
 		fail(http.StatusBadRequest, err.Error(), "")
 		return
 	}
-	// The keys in use once the body is read decide, not the ones when the
-	// call came in: a slow body never encrypts under a key rotated out or
-	// removed meanwhile.
+	// One snapshot, loaded once the body is read, decides the call: the
+	// caller, its grant and the keys in force then, not when the call came
+	// in, so a slow body is never answered under a grant revoked or with a
+	// key retired meanwhile. The retirement fence (SealFence) is held from
+	// that load until the answer is written: a change that retires a seal
+	// value or service waits for it, and the call never sees half of one.
+	h.seal.retire.RLock()
+	defer h.seal.retire.RUnlock()
 	snap := h.snap.Load()
-	svc, ok := snap.config.Services[service]
-	if !ok || svc.Auth != policy.AuthAESGCMSeal {
-		fail(http.StatusServiceUnavailable, "seal service "+service+" is no longer served", sealNote(op, c, c.keyID, "removed"))
+	role, svc, access, status, note := snap.sealGrant(r, service, op, h.now())
+	if role != "" {
+		rec.Role = role
+	}
+	rec.Project = svc.Project
+	if status != 0 {
+		fail(status, note, "")
 		return
 	}
 	if op == policy.SealReveal && !h.seal.inbox.Load() {
 		fail(http.StatusServiceUnavailable, "reveal shows the plaintext on the owner's dashboard, and this keyring serves none", sealNote(op, c, c.keyID, "no-inbox"))
 		return
 	}
-	// One UTC day, read from the clock when the call is charged, for every
-	// daily count it touches: daily_requests and the seal cap.
-	day, ok := h.takeToday(role, service, access.DailyRequests)
-	if !ok {
-		fail(http.StatusTooManyRequests, "daily limit reached", "")
+	day, status, why := h.chargeSeal(role, service, op, access.DailyRequests, access.SealCap(op))
+	if status != 0 {
+		fail(status, why, sealNote(op, c, c.keyID, "refused"))
 		return
 	}
-	refund := func() { h.refundOn(role, service, access.DailyRequests, day) }
-	if limit := access.SealCap(op); limit > 0 {
-		if status, why := h.seal.count(role, service, op, limit, day); status != http.StatusOK {
-			// A refused call spends no daily request, as for a 503.
-			refund()
-			fail(status, why, sealNote(op, c, c.keyID, "refused"))
-			return
-		}
-	}
+	refund := func() { h.refund(role, service, access.DailyRequests, day) }
 	idx := snap.seal[service]
 	unavailable := func(name string) {
 		refund()
@@ -439,6 +440,11 @@ type SealReveal struct {
 // operation, per UTC day) and the reveals waiting for the owner, each in
 // its own file (OpenSeal).
 type sealBook struct {
+	// retire is the retirement fence (SealFence): a seal call holds it to
+	// read from deciding to answering, a change that retires a seal value
+	// or service to write.
+	retire sync.RWMutex
+	// mu guards the rest; with Handler.mu, it is taken first.
 	mu sync.Mutex
 	// countsPath and revealsPath are "" until OpenSeal; a file that could
 	// not be read leaves its part unavailable: no capped operation, or no
@@ -461,6 +467,57 @@ type sealBook struct {
 // ServeSealInbox says the owner's dashboard shows this keyring's reveals.
 // Until it is called, reveal is refused: no one would see the plaintext.
 func (h *Handler) ServeSealInbox() { h.seal.inbox.Store(true) }
+
+// SealFence runs change, a change that can retire a seal value or service
+// (remove or reorder the values of a seal service's key, remove or replace
+// a seal service, withdraw a grant or op on one), with seal calls fenced
+// off: change starts once every seal call that already decided has written
+// its answer, and no seal call decides until change returns. change writes
+// the store and publishes it (Swap, SwapWithOrder, SetValueOrder) itself,
+// so once SealFence returns no seal call answers with a retired key or
+// grant, and every answer written used a key in force when it was written.
+// change must not call SealFence.
+func (h *Handler) SealFence(change func() error) error {
+	h.seal.retire.Lock()
+	defer h.seal.retire.Unlock()
+	return change()
+}
+
+// sealGrant decides a seal call on snap at now, once its body is read: the
+// checks ServeHTTP made on the snapshot the call came in with (the source,
+// the caller's role, its grant on service, the project; caller, grant), the
+// service still a seal service, and the grant still letting op through.
+// It returns the role's name, the service and the grant, or the refusal
+// and its note.
+func (snap *snapshot) sealGrant(r *http.Request, service, op string, now time.Time) (string, policy.Service, policy.Access, int, string) {
+	var svc policy.Service
+	var access policy.Access
+	if addr, ok := remoteAddr(r.RemoteAddr); !ok || !snap.config.SourceAllowed(addr) {
+		return "", svc, access, http.StatusForbidden, "forbidden"
+	}
+	name, role, status, note := snap.caller(r.Header.Get(TokenHeader), now)
+	if status != 0 {
+		return name, svc, access, status, note
+	}
+	if svc, access, status, note = snap.grant(name, role, service, now); status != 0 {
+		return name, svc, access, status, note
+	}
+	switch {
+	case svc.Auth != policy.AuthAESGCMSeal:
+		return name, svc, access, http.StatusForbidden, "service is not configured for signing"
+	case !access.AllowsMethod(r.Method):
+		return name, svc, access, http.StatusForbidden, "method not allowed for this role"
+	case !access.AllowsPath("/" + op):
+		return name, svc, access, http.StatusForbidden, "path not allowed for this role"
+	case !access.AllowsSeal(op):
+		return name, svc, access, http.StatusForbidden, sealNotGranted(op)
+	}
+	return name, svc, access, 0, ""
+}
+
+func sealNotGranted(op string) string {
+	return "seal operation " + op + " is not granted to this role; the owner lists it in seal_ops"
+}
 
 // sealPruneEvery is how often a running keyring drops expired reveals.
 const sealPruneEvery = time.Hour
@@ -671,18 +728,45 @@ func writeSealState(path string, v any) error {
 	return fileutil.WriteAtomic(path, append(raw, '\n'), 0o600)
 }
 
-// count counts one capped call of op on UTC day ("2006-01-02") if the
-// day's count stays within limit, saving the count before the call goes
-// on: attempts count, so a caller cannot try candidates past the cap. A
-// day before the one the counts are on counts on theirs: the counts never
-// go back a day.
-func (b *sealBook) count(role, service, op string, limit int, day string) (int, string) {
+// chargeSeal counts a seal call of op against daily_requests (daily) and,
+// when op is capped (capped > 0), its seal cap, both on one UTC day decided
+// once under both counts' locks (the seal book's, then the shared one's):
+// the clock's, read under them, or the later day either count is on, so
+// neither count goes back a day and the two never count the call on
+// different days. The seal count is saved before the call goes on:
+// attempts count, so a caller cannot try candidates past the cap. A call
+// either count refuses spends neither. It returns the day, which the
+// call's refund names, or the refusal: 429 at a limit, 503 when the seal
+// counts cannot be kept.
+func (h *Handler) chargeSeal(role, service, op string, daily, capped int) (string, int, string) {
+	b := &h.seal
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	h.mu.Lock()
+	day := h.moveDay(max(h.now().UTC().Format(time.DateOnly), b.day))
+	counted := daily <= 0 || h.countCall(role, service, daily)
+	h.mu.Unlock()
+	if !counted {
+		return day, http.StatusTooManyRequests, "daily limit reached"
+	}
+	if capped <= 0 {
+		return day, 0, ""
+	}
+	if status, why := b.count(role, service, op, capped, day); status != http.StatusOK {
+		h.refund(role, service, daily, day)
+		return day, status, why
+	}
+	return day, 0, ""
+}
+
+// count counts one capped call of op on UTC day ("2006-01-02"), no earlier
+// than the one the counts are on, if the day's count stays within limit,
+// and saves the counts. b.mu is held (chargeSeal).
+func (b *sealBook) count(role, service, op string, limit int, day string) (int, string) {
 	if b.countsPath == "" || b.countsUnavailable {
 		return http.StatusServiceUnavailable, sealCapName(op) + " needs the daily seal counts on disk, which are unavailable"
 	}
-	if day > b.day {
+	if day != b.day {
 		b.day, b.counts = day, nil
 	}
 	if b.counts == nil {
