@@ -444,6 +444,9 @@ type sealBook struct {
 	// read from deciding to answering, a change that retires a seal value
 	// or service to write.
 	retire sync.RWMutex
+	// waiting counts the changes waiting in SealFence for retire
+	// (SealFenceWaiting).
+	waiting atomic.Int32
 	// mu guards the rest; with Handler.mu, it is taken first.
 	mu sync.Mutex
 	// countsPath and revealsPath are "" until OpenSeal; a file that could
@@ -478,10 +481,16 @@ func (h *Handler) ServeSealInbox() { h.seal.inbox.Store(true) }
 // grant, and every answer written used a key in force when it was written.
 // change must not call SealFence.
 func (h *Handler) SealFence(change func() error) error {
+	h.seal.waiting.Add(1)
 	h.seal.retire.Lock()
+	h.seal.waiting.Add(-1)
 	defer h.seal.retire.Unlock()
 	return change()
 }
+
+// SealFenceWaiting is the number of changes waiting in SealFence for the
+// fence: a test holding the fence knows a change reached it.
+func (h *Handler) SealFenceWaiting() int { return int(h.seal.waiting.Load()) }
 
 // sealGrant decides a seal call on snap at now, once its body is read: the
 // checks ServeHTTP made on the snapshot the call came in with (the source,

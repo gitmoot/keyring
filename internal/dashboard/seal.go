@@ -31,6 +31,10 @@ var errSealPasted = errors.New("a seal key is never typed or pasted; the keyring
 // every ciphertext under it names as its key_id.
 var errSealRename = errors.New("seal keys and their values keep their names")
 
+// errSealEdit: an edit would add a value to a seal key, whose values only
+// the keyring generates.
+var errSealEdit = errors.New("seal keys get values only from the keyring")
+
 func registerSeal(b *Backend) {
 	b.Admin.Handle("POST /new/seal", b.addSeal)
 	b.Admin.Handle("POST /services/{name}/seal-rotate", b.rotateSeal)
@@ -52,6 +56,17 @@ type sealRevealShown struct {
 func sealHeld(keys map[string]string, name string) bool {
 	for stored, value := range keys {
 		if base, _ := store.SplitPart(stored); base == name && seal.HasPrefix(value) {
+			return true
+		}
+	}
+	return false
+}
+
+// keyStored reports whether a value of key name is stored in keys, bare or
+// under a part. A name a service waits for, with nothing stored, is not.
+func keyStored(keys map[string]string, name string) bool {
+	for stored := range keys {
+		if base, _ := store.SplitPart(stored); base == name {
 			return true
 		}
 	}
@@ -153,11 +168,9 @@ func (b *Backend) addSeal(w http.ResponseWriter, r *http.Request, sid string) {
 		b.fail(w, sid, err)
 		return
 	}
-	for stored := range keys {
-		if base, _ := store.SplitPart(stored); base == f.Key {
-			again(http.StatusConflict, "A key named "+f.Key+" exists already: a seal service gets a new key of its own. Pick another key name.")
-			return
-		}
+	if keyStored(keys, f.Key) {
+		again(http.StatusConflict, "A key named "+f.Key+" exists already: a seal service gets a new key of its own. Pick another key name.")
+		return
 	}
 	next.Services[f.Service] = policy.Service{Key: f.Key, Auth: policy.AuthAESGCMSeal, Project: f.Project}
 	cfg := &policy.Config{Rules: b.ownRules(), AccessList: next}
@@ -181,11 +194,6 @@ func (b *Backend) addSeal(w http.ResponseWriter, r *http.Request, sid string) {
 		b.fail(w, sid, err)
 		return
 	}
-	keys[full] = value
-	if err := b.Proxy.CheckStoredKeyChange(next, keys); err != nil {
-		again(http.StatusBadRequest, err.Error())
-		return
-	}
 	meta := maps.Clone(before)
 	if meta == nil {
 		meta = map[string]KeyMeta{}
@@ -196,41 +204,47 @@ func (b *Backend) addSeal(w http.ResponseWriter, r *http.Request, sid string) {
 		b.fail(w, sid, err)
 		return
 	}
-	undoMeta := func(err error) error {
-		if metaErr := writeMeta(b.MetaPath, before); metaErr != nil {
-			err = errors.Join(err, fmt.Errorf("putting the key notes back failed too: %w", metaErr))
-		}
-		return err
-	}
-	// Checked again under the store's lock, so a value written under the
-	// key since it was loaded is never joined by a seal key. Fenced: the
-	// access file and store published can remove or replace another seal
-	// service (a hand edit not yet applied).
-	err = b.Proxy.SealFence(func() error {
-		published, err := store.Update(b.StorePath, sealKeyClaim(f.Key, full, value))
-		if err != nil {
-			return err
-		}
-		saved, err := policy.SaveAccess(b.ownRules(), next)
-		if err != nil {
-			if delErr := store.Delete(b.StorePath, full); delErr != nil {
-				err = errors.Join(err, fmt.Errorf("removing the new seal key failed too: %w", delErr))
+	// Claimed and checked on the store read the write makes, so a value
+	// written under the key since it was loaded is never joined by a seal
+	// key. The access file is saved once the key is stored, and both are
+	// published together.
+	var refusal string
+	_, err = CommitStore(b.Proxy, b.StorePath, StoreChange{
+		Order: valueOrder(meta),
+		Edit: func(_ *policy.Config, keys map[string]string) error {
+			if err := sealKeyClaim(f.Key, full, value)(keys); err != nil {
+				return err
 			}
-			return err
-		}
-		b.Proxy.SwapWithOrder(saved, published, valueOrder(meta))
-		return nil
+			if err := b.Proxy.CheckStoredKeyChange(next, keys); err != nil {
+				refusal = err.Error()
+				return errRefused
+			}
+			return nil
+		},
+		Then: func() (*policy.Config, error) {
+			saved, err := policy.SaveAccess(b.ownRules(), next)
+			if err != nil {
+				if delErr := store.Delete(b.StorePath, full); delErr != nil {
+					err = errors.Join(err, fmt.Errorf("removing the new seal key failed too: %w", delErr))
+				}
+				return nil, err
+			}
+			return saved, nil
+		},
 	})
-	if errors.Is(err, errSealKeyTaken) {
-		if metaErr := writeMeta(b.MetaPath, before); metaErr != nil {
-			b.fail(w, sid, metaErr)
+	if err != nil {
+		if metaErr := b.metaBack(before); metaErr != nil {
+			b.fail(w, sid, errors.Join(err, metaErr))
 			return
 		}
-		again(http.StatusConflict, "A key named "+f.Key+" exists already: a seal service gets a new key of its own. Pick another key name.")
-		return
-	}
-	if err != nil {
-		b.fail(w, sid, undoMeta(err))
+		switch {
+		case errors.Is(err, errSealKeyTaken):
+			again(http.StatusConflict, "A key named "+f.Key+" exists already: a seal service gets a new key of its own. Pick another key name.")
+		case errors.Is(err, errRefused):
+			again(http.StatusBadRequest, refusal)
+		default:
+			b.fail(w, sid, err)
+		}
 		return
 	}
 	b.Admin.Audit("seal_service_created", sid, map[string]any{"service": f.Service, "key": full})
@@ -246,10 +260,8 @@ var errSealKeyTaken = errors.New("the seal key's name is taken")
 // under key, bare or under any part.
 func sealKeyClaim(key, full, value string) func(map[string]string) error {
 	return func(keys map[string]string) error {
-		for stored := range keys {
-			if base, _ := store.SplitPart(stored); base == key {
-				return errSealKeyTaken
-			}
+		if keyStored(keys, key) {
+			return errSealKeyTaken
 		}
 		keys[full] = value
 		return nil
@@ -282,26 +294,11 @@ func (b *Backend) rotateSeal(w http.ResponseWriter, r *http.Request, sid string)
 		b.renderService(w, sid, http.StatusForbidden, formOf(name, svc), "", "Enter your dashboard password to rotate the seal key.", "")
 		return
 	}
+	// The new key's number and the list it heads come from the key's row;
+	// the checks are made again on the store read the write makes.
 	row, _, err := b.row(svc.Key)
 	if err != nil {
 		b.fail(w, sid, err)
-		return
-	}
-	if len(row.Parts) >= maxParts {
-		b.renderService(w, sid, http.StatusConflict, formOf(name, svc), "",
-			fmt.Sprintf("%s has %d values, the most a key holds: rewrap the ciphertexts under the oldest one, remove it on the key's page, then rotate.", svc.Key, maxParts), "")
-		return
-	}
-	keys, err := store.Load(b.StorePath)
-	if err != nil {
-		b.fail(w, sid, err)
-		return
-	}
-	// A damaged value refuses every call whatever key is first: rotating
-	// would only add a key no call can use until it is removed.
-	if broken := policy.SealBroken(svc, keys); len(broken) > 0 {
-		b.renderService(w, sid, http.StatusConflict, formOf(name, svc), "",
-			"Not rotated: "+svc.Key+" has damaged values ("+strings.Join(broken, ", ")+"), not seal keys the keyring generated, so every call is refused. Remove the damaged values on the key's page first, then rotate.", "")
 		return
 	}
 	before, err := b.loadMeta()
@@ -326,12 +323,6 @@ func (b *Backend) rotateSeal(w http.ResponseWriter, r *http.Request, sid string)
 		b.fail(w, sid, err)
 		return
 	}
-	keys[full] = value
-	cfg := b.Proxy.Config()
-	if err := b.Proxy.CheckStoredKeyChange(cfg.AccessList, keys); err != nil {
-		b.renderService(w, sid, http.StatusBadRequest, formOf(name, svc), "", err.Error(), "")
-		return
-	}
 	meta := maps.Clone(before)
 	if meta == nil {
 		meta = map[string]KeyMeta{}
@@ -342,21 +333,51 @@ func (b *Backend) rotateSeal(w http.ResponseWriter, r *http.Request, sid string)
 	now := b.Now().UTC()
 	m.UpdatedAt = &now
 	meta[svc.Key] = m
-	// Fenced: once the rotation returns, no encrypt answers with the key
-	// it put second.
-	if err := b.Proxy.SealFence(func() error {
-		if err := writeMeta(b.MetaPath, meta); err != nil {
-			return err
-		}
-		if err := store.Move(b.StorePath, nil, map[string]string{full: value}); err != nil {
-			if metaErr := writeMeta(b.MetaPath, before); metaErr != nil {
-				err = errors.Join(err, fmt.Errorf("putting the key notes back failed too: %w", metaErr))
+	if err := writeMeta(b.MetaPath, meta); err != nil {
+		b.fail(w, sid, err)
+		return
+	}
+	// Once the rotation returns, no encrypt answers with the key it put
+	// second.
+	var status int
+	var refusal string
+	_, err = CommitStore(b.Proxy, b.StorePath, StoreChange{
+		Order: valueOrder(meta),
+		Edit: func(cfg *policy.Config, keys map[string]string) error {
+			if in := cfg.Services[name]; in.Auth != policy.AuthAESGCMSeal || in.Key != svc.Key {
+				status, refusal = http.StatusConflict, "Not rotated: the service changed meanwhile. Open it again."
+				return errRefused
 			}
-			return err
+			if parts, _ := keyParts(cfg, keys, svc.Key, before[svc.Key]); len(parts) >= maxParts {
+				status, refusal = http.StatusConflict, fmt.Sprintf("%s has %d values, the most a key holds: rewrap the ciphertexts under the oldest one, remove it on the key's page, then rotate.", svc.Key, maxParts)
+				return errRefused
+			}
+			// A damaged value refuses every call whatever key is first:
+			// rotating would only add a key no call can use until it is
+			// removed.
+			if broken := policy.SealBroken(svc, keys); len(broken) > 0 {
+				status, refusal = http.StatusConflict, "Not rotated: "+svc.Key+" has damaged values ("+strings.Join(broken, ", ")+"), not seal keys the keyring generated, so every call is refused. Remove the damaged values on the key's page first, then rotate."
+				return errRefused
+			}
+			if err := store.MoveIn(keys, nil, map[string]string{full: value}); err != nil {
+				return err
+			}
+			if err := b.Proxy.CheckStoredKeyChange(cfg.AccessList, keys); err != nil {
+				status, refusal = http.StatusBadRequest, err.Error()
+				return errRefused
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		if metaErr := b.metaBack(before); metaErr != nil {
+			b.fail(w, sid, errors.Join(err, metaErr))
+			return
 		}
-		b.Proxy.SwapWithOrder(cfg, keys, valueOrder(meta))
-		return nil
-	}); err != nil {
+		if errors.Is(err, errRefused) {
+			b.renderService(w, sid, status, formOf(name, svc), "", refusal, "")
+			return
+		}
 		b.fail(w, sid, err)
 		return
 	}

@@ -319,22 +319,14 @@ func (in *Instance) commit(next *State, key []byte) error {
 		}
 		return badRequest("%v", err)
 	}
-	// Fenced: the new state can remove or replace a seal value or service,
-	// so it is written and published with no seal call answering between.
-	if err := in.proxy.SealFence(func() error {
-		if in.opt.StatePath != "" {
-			if err := fileutil.WriteAtomic(in.opt.StatePath, sealed, 0o600); err != nil {
-				return err
+	if in.opt.StatePath != "" {
+		if err := fileutil.WriteAtomic(in.opt.StatePath, sealed, 0o600); err != nil {
+			closeAll(opened)
+			if in.state == nil {
+				in.proxy, in.consent = nil, nil
 			}
+			return err
 		}
-		in.proxy.Swap(cfg, next.Keys)
-		return nil
-	}); err != nil {
-		closeAll(opened)
-		if in.state == nil {
-			in.proxy, in.consent = nil, nil
-		}
-		return err
 	}
 	in.state, in.key, in.sealed, in.bitcoinUses = next, key, sealed, uses
 	if loading {
@@ -342,6 +334,7 @@ func (in *Instance) commit(next *State, key []byte) error {
 			fmt.Fprintf(in.opt.Log, "%v: its calls are refused until it is replaced or deleted\n", &u)
 		}
 	}
+	in.proxy.Swap(cfg, next.Keys)
 	if in.google != nil {
 		in.google.SetState(next.Google)
 	}

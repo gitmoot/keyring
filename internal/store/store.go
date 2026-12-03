@@ -159,47 +159,46 @@ func DeleteAll(path string, names []string) error {
 	return err
 }
 
-// Move renames values (old name -> new name) and adds new ones (name ->
-// value) in one atomic store update. Every old name must be stored; no new or
-// added name may be (unless it is moved away in the same update): a move
-// never overwrites a value.
-func Move(path string, moves, add map[string]string) error {
-	_, err := Update(path, func(keys map[string]string) error {
-		values := make(map[string]string, len(moves))
-		for from := range moves {
-			v, ok := keys[from]
-			if !ok {
-				return fmt.Errorf("no key named %q", from)
-			}
-			values[from] = v
-			delete(keys, from)
+// MoveIn renames values in keys (old name -> new name) and adds new ones
+// (name -> value): a change for Update, so the caller checks and publishes
+// the very map written. Every old name must be stored; no new or added name
+// may be (unless it is moved away in the same change): a move never
+// overwrites a value. On an error keys may be partly changed; Update then
+// writes nothing.
+func MoveIn(keys, moves, add map[string]string) error {
+	values := make(map[string]string, len(moves))
+	for from := range moves {
+		v, ok := keys[from]
+		if !ok {
+			return fmt.Errorf("no key named %q", from)
 		}
-		put := func(name, value string) error {
-			if !ValidName(name) {
-				return fmt.Errorf("invalid key name %q: use letters, digits and _", name)
-			}
-			if value == "" {
-				return errors.New("empty value")
-			}
-			if _, taken := keys[name]; taken {
-				return fmt.Errorf("a key named %q exists", name)
-			}
-			keys[name] = value
-			return nil
+		values[from] = v
+		delete(keys, from)
+	}
+	put := func(name, value string) error {
+		if !ValidName(name) {
+			return fmt.Errorf("invalid key name %q: use letters, digits and _", name)
 		}
-		for from, to := range moves {
-			if err := put(to, values[from]); err != nil {
-				return err
-			}
+		if value == "" {
+			return errors.New("empty value")
 		}
-		for name, value := range add {
-			if err := put(name, value); err != nil {
-				return err
-			}
+		if _, taken := keys[name]; taken {
+			return fmt.Errorf("a key named %q exists", name)
 		}
+		keys[name] = value
 		return nil
-	})
-	return err
+	}
+	for from, to := range moves {
+		if err := put(to, values[from]); err != nil {
+			return err
+		}
+	}
+	for name, value := range add {
+		if err := put(name, value); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Update is every store write: under the store's lock it reads the store,

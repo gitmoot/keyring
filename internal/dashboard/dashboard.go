@@ -452,6 +452,66 @@ func (b *Backend) saveMeta(meta map[string]KeyMeta) error {
 	})
 }
 
+// metaBack writes the key notes before back once a change that wrote
+// them failed; its error says so, to join with the change's.
+func (b *Backend) metaBack(before map[string]KeyMeta) error {
+	if err := writeMeta(b.MetaPath, before); err != nil {
+		return fmt.Errorf("putting the key notes back failed too: %w", err)
+	}
+	return nil
+}
+
+// StoreChange is one store write and its publication (CommitStore).
+type StoreChange struct {
+	// Edit validates and edits keys, the map the write read under the
+	// store's lock, against cfg, the settings in force; an error writes
+	// nothing. It runs under the store's lock: it must not write the
+	// store nor wait on slow I/O.
+	Edit func(cfg *policy.Config, keys map[string]string) error
+	// Order, when not nil, is the value order published with the map;
+	// otherwise the order in force stays.
+	Order map[string][]string
+	// Then, when set, runs once the map is written and before it is
+	// published, and returns the settings it is published with. On an
+	// error nothing is published: Then undoes what must be.
+	Then func() (*policy.Config, error)
+}
+
+// errRefused: a StoreChange.Edit refused the map it read; nothing was
+// written, and the caller shows why.
+var errRefused = errors.New("change refused")
+
+// CommitStore writes c to the store at path and publishes in proxy exactly
+// the map written, inside proxy's seal fence. The change is decided on the
+// map the write reads, never on an earlier read: a value another writer
+// stored meanwhile is kept and put in force, and once CommitStore returns
+// no seal call answers with a value the change removed or replaced. It
+// returns the map published. Every key change of the dashboard and of
+// consent links goes through it; never call it inside another SealFence.
+func CommitStore(proxy *server.Handler, path string, c StoreChange) (map[string]string, error) {
+	var published map[string]string
+	err := proxy.SealFence(func() error {
+		cfg := proxy.Config()
+		keys, err := store.Update(path, func(keys map[string]string) error { return c.Edit(cfg, keys) })
+		if err != nil {
+			return err
+		}
+		if c.Then != nil {
+			if cfg, err = c.Then(); err != nil {
+				return err
+			}
+		}
+		if c.Order != nil {
+			proxy.SwapWithOrder(cfg, keys, c.Order)
+		} else {
+			proxy.Swap(cfg, keys)
+		}
+		published = keys
+		return nil
+	})
+	return published, err
+}
+
 // writeMeta writes the key notes at path, replacing the file atomically.
 func writeMeta(path string, meta map[string]KeyMeta) error {
 	raw, err := json.MarshalIndent(meta, "", "  ")
@@ -623,6 +683,33 @@ func (b *Backend) rowsOf(keys map[string]string) ([]keyRow, error) {
 		rows = append(rows, row)
 	}
 	return rows, nil
+}
+
+// keyParts is what rowsOf gives key name's row as Parts, built from keys
+// and cfg for this key alone: its values stored under a part and those a
+// service names, in its list order m, and whether a value is stored under
+// the bare name.
+func keyParts(cfg *policy.Config, keys map[string]string, name string, m KeyMeta) (parts []keyPart, baseStored bool) {
+	has := map[string]bool{}
+	for stored := range keys {
+		if base, part := store.SplitPart(stored); base == name && part != "" {
+			has[stored] = true
+		}
+	}
+	for _, svc := range cfg.Services {
+		for _, kn := range svc.KeyNames() {
+			if base, part := store.SplitPart(kn); base == name && part != "" && !has[kn] {
+				has[kn] = false
+			}
+		}
+	}
+	for _, full := range slices.Sorted(maps.Keys(has)) {
+		_, part := store.SplitPart(full)
+		parts = append(parts, keyPart{Name: part, Full: full, HasValue: has[full]})
+	}
+	orderParts(parts, m)
+	_, baseStored = keys[name]
+	return parts, baseStored
 }
 
 // poolsKey reports whether a key_pool service sends the values of key.
@@ -1227,19 +1314,9 @@ func (b *Backend) addKey(w http.ResponseWriter, r *http.Request, sid string) {
 		b.fail(w, sid, err)
 		return
 	}
-	// Taken if any value of it is stored. A name a service waits for, with
-	// nothing stored yet, can be added.
-	for stored := range keys {
-		if base, _ := store.SplitPart(stored); base == name {
-			b.renderNewKey(w, sid, http.StatusConflict, name, "A key with this name exists. Open it and use Replace.")
-			return
-		}
-	}
-	// A service may wait for this name already: no service but a Bitcoin
-	// signing service may get a Bitcoin key.
-	maps.Copy(keys, values)
-	if err := b.Proxy.CheckStoredKeyChange(b.Proxy.Config().AccessList, keys); err != nil {
-		b.renderNewKey(w, sid, http.StatusBadRequest, name, err.Error())
+	// Shown before the key notes are touched; the store write checks again.
+	if keyStored(keys, name) {
+		b.renderNewKey(w, sid, http.StatusConflict, name, "A key with this name exists. Open it and use Replace.")
 		return
 	}
 	// The key notes hold the value order a key pool follows: they are
@@ -1257,17 +1334,35 @@ func (b *Backend) addKey(w http.ResponseWriter, r *http.Request, sid string) {
 		b.fail(w, sid, err)
 		return
 	}
-	// Fenced, as every publication is: the store published can hold a hand
-	// edit that retires a seal value.
-	if err := b.Proxy.SealFence(func() error {
-		if err := store.Move(b.StorePath, nil, values); err != nil {
-			return err
+	var status int
+	var refusal string
+	_, err = CommitStore(b.Proxy, b.StorePath, StoreChange{
+		Order: valueOrder(meta),
+		Edit: func(cfg *policy.Config, keys map[string]string) error {
+			if keyStored(keys, name) {
+				status, refusal = http.StatusConflict, "A key with this name exists. Open it and use Replace."
+				return errRefused
+			}
+			if err := store.MoveIn(keys, nil, values); err != nil {
+				return err
+			}
+			// A service may wait for this name already: no service but a
+			// Bitcoin signing service may get a Bitcoin key.
+			if err := b.Proxy.CheckStoredKeyChange(cfg.AccessList, keys); err != nil {
+				status, refusal = http.StatusBadRequest, err.Error()
+				return errRefused
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		if metaErr := b.metaBack(before); metaErr != nil {
+			b.fail(w, sid, errors.Join(err, metaErr))
+			return
 		}
-		b.Proxy.SwapWithOrder(b.Proxy.Config(), keys, valueOrder(meta))
-		return nil
-	}); err != nil {
-		if metaErr := writeMeta(b.MetaPath, before); metaErr != nil {
-			err = errors.Join(err, fmt.Errorf("putting the key notes back failed too: %w", metaErr))
+		if errors.Is(err, errRefused) {
+			b.renderNewKey(w, sid, status, name, refusal)
+			return
 		}
 		b.fail(w, sid, err)
 		return
@@ -1986,107 +2081,107 @@ func (b *Backend) replaceKey(w http.ResponseWriter, r *http.Request, sid string)
 	btcPass := r.PostFormValue("bitcoin_passphrase")
 	b.Mu.Lock()
 	defer b.Mu.Unlock()
-	row, ok, err := b.row(name)
-	if err != nil || !ok {
+	// Shown before the store write; the write checks the key and its
+	// parts again on the store read it makes.
+	if _, ok, err := b.row(name); err != nil || !ok {
 		b.unknownKey(w, r, sid, err)
 		return
 	}
 	// A key with several values replaces one of them; Add a value adds one.
-	target := name
 	part := strings.TrimSpace(r.PostFormValue("part"))
-	if part != "" || len(row.Parts) > 0 {
-		if !slices.ContainsFunc(row.Parts, func(p keyPart) bool { return p.Name == part }) {
-			http.Redirect(w, r, "/keys/"+name+"?error=part", http.StatusSeeOther)
-			return
-		}
-		target = name + "." + part
-	}
-	keys, err := store.Load(b.StorePath)
-	if err != nil {
-		b.fail(w, sid, err)
-		return
-	}
-	// A seal key's values come from the keyring only, whatever names it.
-	if b.sealKey(keys, name) {
-		http.Redirect(w, r, "/keys/"+name+"?error=seal-edit", http.StatusSeeOther)
-		return
-	}
-	existingInfo, isExistingBitcoin := bitcoin.Inspect(keys[target])
-	isTargetBitcoinSvc := false
-	svcNet := ""
-	var targetBitcoinSvcs []string
-	cfg := b.Proxy.Config()
-	for svcName, svc := range cfg.Services {
-		if svc.Key == target && svc.Auth == policy.AuthBitcoinPSBTSign {
-			isTargetBitcoinSvc = true
-			targetBitcoinSvcs = append(targetBitcoinSvcs, svcName)
-			if svc.Bitcoin != nil && svcNet == "" {
-				svcNet = svc.Bitcoin.Network
-			}
-		}
-	}
-	sort.Strings(targetBitcoinSvcs)
-	var value string
-	seedMode := btcNet != "" || btcPass != "" || ((isExistingBitcoin || isTargetBitcoinSvc) && bitcoin.LooksLikeMnemonic(raw))
-	if seedMode {
-		net := btcNet
-		if net == "" {
-			if isExistingBitcoin && existingInfo.Networks == bitcoin.Mainnet {
-				net = bitcoin.Mainnet
-			} else if svcNet != "" {
-				net = svcNet
-			} else {
-				net = bitcoin.Regtest
-			}
-		}
-		resolved, seedErr := bitcoin.ResolveImport(raw, btcPass, net)
-		if seedErr != nil {
-			redirectSeedError(w, r, name, seedErr)
-			return
-		}
-		if valErr := bitcoin.ValidateKey(resolved, net); valErr != nil {
-			redirectSeedError(w, r, name, valErr)
-			return
-		}
-		value = resolved
-	} else if bitcoin.IsMnemonic(raw) {
-		http.Redirect(w, r, "/keys/"+name+"?error=seed-phrase", http.StatusSeeOther)
-		return
-	} else {
-		v, valErr := checkValue(raw)
-		if valErr != nil {
-			code := "value"
-			switch {
-			case errors.Is(valErr, errValueControl):
-				code = "value-control"
-			case errors.Is(valErr, errSealPasted):
-				code = "seal-pasted"
-			}
-			http.Redirect(w, r, "/keys/"+name+"?error="+code, http.StatusSeeOther)
-			return
-		}
-		value = v
-	}
-	keys[target] = value
-	if refusedStoredKey(w, r, name, b.Proxy.CheckStoredKeyChange(cfg.AccessList, keys)) {
-		return
-	}
-	for _, svcName := range targetBitcoinSvcs {
-		if bitcoinKeyProblem(cfg.AccessList, svcName, keys) != "" {
-			http.Redirect(w, r, "/keys/"+name+"?"+url.Values{"error": {"bitcoin-incompatible"}, "service": {svcName}}.Encode(), http.StatusSeeOther)
-			return
-		}
-	}
+	var (
+		target, value string
+		back          url.Values // the error shown on the key's page
+		seedErr       error      // a seed phrase that gave no key
+	)
+	refuse := func(q url.Values) error { back = q; return errRefused }
 	// Live at once with the running config, as upload does: nothing can fail
 	// after the value is stored, so the store and the keyring agree (#128).
-	// Fenced: replacing a value can retire a seal value.
-	if err := b.Proxy.SealFence(func() error {
-		if err := store.Set(b.StorePath, target, value); err != nil {
+	_, err := CommitStore(b.Proxy, b.StorePath, StoreChange{Edit: func(cfg *policy.Config, keys map[string]string) error {
+		parts, _ := keyParts(cfg, keys, name, KeyMeta{})
+		target = name
+		if part != "" || len(parts) > 0 {
+			if !slices.ContainsFunc(parts, func(p keyPart) bool { return p.Name == part }) {
+				return refuse(url.Values{"error": {"part"}})
+			}
+			target = name + "." + part
+		}
+		// A seal key's values come from the keyring only, whatever names it.
+		if b.sealKey(keys, name) {
+			return refuse(url.Values{"error": {"seal-edit"}})
+		}
+		existingInfo, isExistingBitcoin := bitcoin.Inspect(keys[target])
+		isTargetBitcoinSvc := false
+		svcNet := ""
+		var targetBitcoinSvcs []string
+		for svcName, svc := range cfg.Services {
+			if svc.Key == target && svc.Auth == policy.AuthBitcoinPSBTSign {
+				isTargetBitcoinSvc = true
+				targetBitcoinSvcs = append(targetBitcoinSvcs, svcName)
+				if svc.Bitcoin != nil && svcNet == "" {
+					svcNet = svc.Bitcoin.Network
+				}
+			}
+		}
+		sort.Strings(targetBitcoinSvcs)
+		seedMode := btcNet != "" || btcPass != "" || ((isExistingBitcoin || isTargetBitcoinSvc) && bitcoin.LooksLikeMnemonic(raw))
+		if seedMode {
+			net := btcNet
+			if net == "" {
+				if isExistingBitcoin && existingInfo.Networks == bitcoin.Mainnet {
+					net = bitcoin.Mainnet
+				} else if svcNet != "" {
+					net = svcNet
+				} else {
+					net = bitcoin.Regtest
+				}
+			}
+			resolved, err := bitcoin.ResolveImport(raw, btcPass, net)
+			if err == nil {
+				err = bitcoin.ValidateKey(resolved, net)
+			}
+			if err != nil {
+				seedErr = err
+				return errRefused
+			}
+			value = resolved
+		} else if bitcoin.IsMnemonic(raw) {
+			return refuse(url.Values{"error": {"seed-phrase"}})
+		} else {
+			v, err := checkValue(raw)
+			if err != nil {
+				code := "value"
+				switch {
+				case errors.Is(err, errValueControl):
+					code = "value-control"
+				case errors.Is(err, errSealPasted):
+					code = "seal-pasted"
+				}
+				return refuse(url.Values{"error": {code}})
+			}
+			value = v
+		}
+		keys[target] = value
+		if err := b.Proxy.CheckStoredKeyChange(cfg.AccessList, keys); err != nil {
 			return err
 		}
-		b.Proxy.Swap(cfg, keys)
+		for _, svcName := range targetBitcoinSvcs {
+			if bitcoinKeyProblem(cfg.AccessList, svcName, keys) != "" {
+				return refuse(url.Values{"error": {"bitcoin-incompatible"}, "service": {svcName}})
+			}
+		}
 		return nil
-	}); err != nil {
+	}})
+	switch {
+	case seedErr != nil:
+		redirectSeedError(w, r, name, seedErr)
+		return
+	case errors.Is(err, errRefused):
+		http.Redirect(w, r, "/keys/"+name+"?"+back.Encode(), http.StatusSeeOther)
+		return
+	case refusedStoredKey(w, r, name, err):
+		return
+	case err != nil:
 		b.fail(w, sid, err)
 		return
 	}
@@ -2179,7 +2274,8 @@ func (b *Backend) deleteKey(w http.ResponseWriter, r *http.Request, sid string) 
 	// Deleting a key that holds seal values makes every ciphertext under
 	// them unreadable for good, as removing one value does.
 	isSeal := b.Proxy.Config().SealKeyOf(name) != "" || sealHeld(keys, name)
-	if isSeal && r.PostFormValue("confirm_seal") != "yes" {
+	confirmedSeal := r.PostFormValue("confirm_seal") == "yes"
+	if isSeal && !confirmedSeal {
 		http.Redirect(w, r, "/keys/"+name+"?error=seal-delete-confirm", http.StatusSeeOther)
 		return
 	}
@@ -2223,28 +2319,39 @@ func (b *Backend) deleteKey(w http.ResponseWriter, r *http.Request, sid string) 
 		// reveals left are listed on the Agents page to mark done.
 		purgeErr = b.dropSealReveals(removedSeal)
 	}
-	// Fenced: once the values are gone, no seal call still answers with
-	// them. One store write: if it fails, no value is deleted and the proxy
-	// keeps what the store still holds.
-	if err := b.Proxy.SealFence(func() error {
-		after, err := store.Update(b.StorePath, func(keys map[string]string) error {
+	// No value stored: the access change above was the whole removal, and
+	// the store is not touched.
+	if len(stored) > 0 {
+		// Once the values are gone, no seal call still answers with them.
+		// One store write: if it fails, no value is deleted and the proxy
+		// keeps what the store still holds.
+		_, err := CommitStore(b.Proxy, b.StorePath, StoreChange{Edit: func(cfg *policy.Config, keys map[string]string) error {
+			if !confirmedSeal && (cfg.SealKeyOf(name) != "" || sealHeld(keys, name)) {
+				return errRefused
+			}
+			// The values deleted are the ones the confirmation was
+			// given for: one gone or added meanwhile deletes nothing.
 			for _, kn := range stored {
 				if _, ok := keys[kn]; !ok {
 					return fmt.Errorf("no key named %q", kn)
 				}
 				delete(keys, kn)
 			}
+			for kn := range keys {
+				if ofKey(kn) {
+					return fmt.Errorf("%s was stored meanwhile; nothing was deleted", kn)
+				}
+			}
 			return nil
-		})
-		if err != nil {
-			return err
+		}})
+		if errors.Is(err, errRefused) {
+			http.Redirect(w, r, "/keys/"+name+"?error=seal-delete-confirm", http.StatusSeeOther)
+			return
 		}
-		// Dropping metadata must not keep the deleted value live in the proxy.
-		b.Proxy.Swap(b.Proxy.Config(), after)
-		return nil
-	}); err != nil {
-		b.fail(w, sid, err)
-		return
+		if err != nil {
+			b.fail(w, sid, err)
+			return
+		}
 	}
 	meta, err := b.loadMeta()
 	if err == nil {

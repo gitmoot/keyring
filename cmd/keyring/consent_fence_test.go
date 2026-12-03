@@ -2,8 +2,14 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"maps"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,27 +19,59 @@ import (
 )
 
 // Consent links write and publish keys inside the seal fence, as the
-// dashboard does: a replaced or deleted value can be a seal key.
+// dashboard does: a replaced or deleted value can be a seal key. Each write
+// is decided on the map it reads and publishes that map, so a value another
+// writer stored while it waited on the fence is on disk and in force after.
 func TestConsentKeysWriteInsideTheFence(t *testing.T) {
-	rules, storePath := bitcoinRules(t)
-	cfg, err := policy.Load(rules)
+	var seen atomic.Value
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen.Store(r.Header.Get("Authorization"))
+	}))
+	t.Cleanup(api.Close)
+	dir := t.TempDir()
+	const token = "role-token-phobos-0123456789"
+	sum := sha256.Sum256([]byte(token))
+	cfg, err := policy.SaveAccess(
+		policy.Rules{Listen: "127.0.0.1:7701", AllowSources: []string{"127.0.0.1"}, AuditLog: filepath.Join(dir, "audit.log"), AccessFile: filepath.Join(dir, "access.json")},
+		policy.AccessList{
+			Services: map[string]policy.Service{"api": {Base: api.URL, Key: "API_KEY", Auth: policy.AuthBearer}},
+			Roles:    map[string]policy.Role{"phobos": {TokenSHA256: hex.EncodeToString(sum[:]), Access: map[string]policy.Access{"api": {Paths: []string{"/v1"}}}}},
+		})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Set(storePath, "OLD", "sk-old-0123456789"); err != nil {
+	storePath := filepath.Join(dir, "keys.json")
+	if err := store.Set(storePath, "API_KEY", "sk-api-0000000000"); err != nil {
 		t.Fatal(err)
 	}
-	k := storeKeys{path: storePath, metaPath: filepath.Join(filepath.Dir(storePath), "keymeta.json"), mu: &sync.Mutex{}, proxy: server.New(cfg, nil, &bytes.Buffer{})}
-	for _, c := range []struct {
+	keys, err := store.Load(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k := storeKeys{path: storePath, metaPath: filepath.Join(dir, "keymeta.json"), mu: &sync.Mutex{}, proxy: server.New(cfg, keys, &bytes.Buffer{})}
+	sent := func() string {
+		r := httptest.NewRequest("GET", "/api/v1/x", nil)
+		r.RemoteAddr = "127.0.0.1:5000"
+		r.Header.Set(server.TokenHeader, token)
+		w := httptest.NewRecorder()
+		k.proxy.ServeHTTP(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("proxy call: %d %s", w.Code, w.Body)
+		}
+		got, _ := seen.Load().(string)
+		return got
+	}
+	for i, c := range []struct {
 		name  string
 		write func() error
+		done  func(keys map[string]string) bool
 	}{
-		{"Set", func() error { return k.Set("API_KEY", "sk-api-0123456789") }},
-		{"SetAll", func() error { return k.SetAll(map[string]string{"OTHER": "sk-other-0123456789"}) }},
-		{"Delete", func() error { return k.Delete("API_KEY") }},
-		{"DeleteAll", func() error { return k.DeleteAll([]string{"OTHER"}) }},
+		{"Set", func() error { return k.Set("OTHER", "sk-other-0123456789") }, func(keys map[string]string) bool { return keys["OTHER"] == "sk-other-0123456789" }},
+		{"SetAll", func() error { return k.SetAll(map[string]string{"MORE": "sk-more-0123456789"}) }, func(keys map[string]string) bool { return keys["MORE"] == "sk-more-0123456789" }},
+		{"Delete", func() error { return k.Delete("OTHER") }, func(keys map[string]string) bool { _, ok := keys["OTHER"]; return !ok }},
+		{"DeleteAll", func() error { return k.DeleteAll([]string{"MORE"}) }, func(keys map[string]string) bool { _, ok := keys["MORE"]; return !ok }},
 	} {
-		name, write := c.name, c.write
+		rotated := "sk-api-rotated-" + string(rune('a'+i)) + "-0123456789"
 		before, err := store.Load(storePath)
 		if err != nil {
 			t.Fatal(err)
@@ -48,16 +86,38 @@ func TestConsentKeysWriteInsideTheFence(t *testing.T) {
 		}()
 		<-held
 		done := make(chan error, 1)
-		go func() { done <- write() }()
-		time.Sleep(200 * time.Millisecond)
-		now, _ := store.Load(storePath)
-		changed := len(now) != len(before)
+		go func() { done <- c.write() }()
+		for deadline := time.Now().Add(10 * time.Second); k.proxy.SealFenceWaiting() < 1; time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				close(release)
+				t.Fatalf("%s never reached the seal fence", c.name)
+			}
+		}
+		now, err := store.Load(storePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		changed := !maps.Equal(now, before)
+		// Another writer changes the key the proxy sends meanwhile.
+		if err := store.Set(storePath, "API_KEY", rotated); err != nil {
+			t.Fatal(err)
+		}
 		close(release)
 		if err := <-done; err != nil {
-			t.Fatalf("%s: %v", name, err)
+			t.Fatalf("%s: %v", c.name, err)
 		}
 		if changed {
-			t.Fatalf("%s wrote the store while the seal fence was held", name)
+			t.Fatalf("%s wrote the store while the seal fence was held", c.name)
+		}
+		after, err := store.Load(storePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !c.done(after) || after["API_KEY"] != rotated {
+			t.Fatalf("%s: the store on disk lacks a change: %v", c.name, after)
+		}
+		if got := sent(); got != "Bearer "+rotated {
+			t.Fatalf("%s: the proxy sends %q, not the store on disk", c.name, got)
 		}
 	}
 }

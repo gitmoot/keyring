@@ -1,9 +1,12 @@
 package dashboard
 
 import (
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -13,8 +16,8 @@ import (
 )
 
 // whileFenced holds the seal fence, as a seal call that already decided
-// does, starts send, and checks it has not finished (published) before the
-// fence is let go. during runs while the fence is held and send waits on it.
+// does, starts send, waits until send's change is waiting on the fence, runs
+// during and lets the fence go. It returns send's response.
 func (e *env) whileFenced(send func() *httptest.ResponseRecorder, during func()) *httptest.ResponseRecorder {
 	e.t.Helper()
 	held, release := make(chan struct{}), make(chan struct{})
@@ -31,18 +34,32 @@ func (e *env) whileFenced(send func() *httptest.ResponseRecorder, during func())
 	<-held
 	done := make(chan *httptest.ResponseRecorder, 1)
 	go func() { done <- send() }()
-	time.Sleep(300 * time.Millisecond)
-	select {
-	case w := <-done:
-		e.t.Fatalf("the change finished while the seal fence was held: %d %s", w.Code, w.Header().Get("Location"))
-	default:
+	for deadline := time.Now().Add(10 * time.Second); e.proxy.SealFenceWaiting() < 1; time.Sleep(time.Millisecond) {
+		select {
+		case w := <-done:
+			e.t.Fatalf("the change finished without waiting on the seal fence: %d %s", w.Code, w.Header().Get("Location"))
+		default:
+		}
+		if time.Now().After(deadline) {
+			e.t.Fatal("the change never reached the seal fence")
+		}
 	}
 	during()
 	let()
 	return <-done
 }
 
-// Creating a seal service publishes the access file and store it read
+// storeAt loads the store as it is on disk.
+func (e *env) storeAt() map[string]string {
+	e.t.Helper()
+	keys, err := store.Load(e.backend.StorePath)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return keys
+}
+
+// Creating a seal service publishes the access file and store it wrote
 // inside the seal fence, like every key or access change (#226).
 func TestSealCreatePublishesInsideTheFence(t *testing.T) {
 	e := newEnv(t)
@@ -55,11 +72,17 @@ func TestSealCreatePublishesInsideTheFence(t *testing.T) {
 		if _, ok := e.proxy.Config().Services["names"]; ok {
 			t.Fatal("the seal service was published while the fence was held")
 		}
+		if _, ok := e.storeAt()["NAMES.1"]; ok {
+			t.Fatal("the seal key was stored while the fence was held")
+		}
 	})
 	if w.Header().Get("Location") != "/services/names?done=seal-created" {
 		t.Fatalf("create seal service: %d %s", w.Code, w.Body)
 	}
-	if _, ok := e.proxy.Config().Services["names"]; !ok {
+	if _, ok := e.storeAt()["NAMES.1"]; !ok {
+		t.Fatal("the seal key is not stored")
+	}
+	if e.proxy.Config().Services["names"].Key != "NAMES" {
 		t.Fatal("the seal service is not published")
 	}
 }
@@ -83,12 +106,11 @@ func TestSealDeleteValuesIsOneWrite(t *testing.T) {
 	if w.Code == http.StatusSeeOther && !strings.Contains(w.Header().Get("Location"), "error") {
 		t.Fatalf("the delete succeeded though a value was gone: %s", w.Header().Get("Location"))
 	}
-	keys, err := store.Load(e.backend.StorePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := keys["NAMES.2"]; !ok {
+	if _, ok := e.storeAt()["NAMES.2"]; !ok {
 		t.Fatal("a failed delete removed NAMES.2 from the store; the proxy still serves it")
+	}
+	if e.proxy.Config().Services["names"].Key != "NAMES" {
+		t.Fatal("a failed delete changed the running seal service")
 	}
 }
 
@@ -108,45 +130,111 @@ func TestRemoveValueChecksTheStoreItWrites(t *testing.T) {
 	if loc := w.Header().Get("Location"); !strings.Contains(loc, "error=value-only") {
 		t.Fatalf("remove the last value: %d %s", w.Code, loc)
 	}
-	keys, err := store.Load(e.backend.StorePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := keys["CLAUDE_KEYS.1"]; !ok {
+	keys := e.storeAt()
+	if keys["CLAUDE_KEYS.1"] != "sk-ant-a-0000" {
 		t.Fatal("the key's last value was removed")
+	}
+	if code := e.proxyCall(); code != 200 || e.seenAuth.Load() != "Bearer "+oldValue {
+		t.Fatalf("the running keys after a refused removal: %d %v", code, e.seenAuth.Load())
 	}
 }
 
-// Every other store write the dashboard publishes waits for the seal fence
-// too: adding a key, replacing a value and uploading a key file (#226
-// audit).
-func TestKeyWritesPublishInsideTheFence(t *testing.T) {
-	for name, send := range map[string]func(e *env) *httptest.ResponseRecorder{
-		"add": func(e *env) *httptest.ResponseRecorder {
-			return e.request("POST", "/keys", url.Values{"name": {"NEW_KEY"}, "value": {"sk-new-0123456789"}, "password": {password}})
-		},
-		"replace": func(e *env) *httptest.ResponseRecorder {
-			return e.request("POST", "/keys/OLD_KEY/replace", url.Values{"value": {"sk-new-0123456789"}, "password": {password}})
-		},
-		"upload": func(e *env) *httptest.ResponseRecorder {
-			return e.upload(map[string]string{"name": "NEW_KEY", "password": password}, "key.txt", []byte("sk-new-0123456789"), e.csrf)
-		},
+// Every store write the dashboard makes is decided on the map the write
+// reads and publishes exactly that map, inside the seal fence: a value
+// another writer (keyring set, a consent link) stored while the change
+// waited on the fence is on disk and in force afterwards, never rolled back
+// in the proxy by a map read before the fence (#226 review).
+func TestKeyWritesPublishWhatTheyCommit(t *testing.T) {
+	const value = "sk-new-0123456789"
+	for _, c := range []struct {
+		name  string
+		setup func(e *env)
+		send  func(e *env) *httptest.ResponseRecorder
+		done  func(keys map[string]string) bool
+	}{
+		{"add", nil, func(e *env) *httptest.ResponseRecorder {
+			return e.request("POST", "/keys", url.Values{"name": {"NEW_KEY"}, "value": {value}, "password": {password}})
+		}, func(keys map[string]string) bool { return keys["NEW_KEY"] == value }},
+		{"replace", nil, func(e *env) *httptest.ResponseRecorder {
+			return e.request("POST", "/keys/OLD_KEY/replace", url.Values{"value": {value}, "password": {password}})
+		}, func(keys map[string]string) bool { return keys["OLD_KEY"] == value }},
+		{"upload", nil, func(e *env) *httptest.ResponseRecorder {
+			return e.upload(map[string]string{"name": "NEW_KEY", "password": password}, "key.txt", []byte(value), e.csrf)
+		}, func(keys map[string]string) bool { return keys["NEW_KEY"] == value }},
+		{"add-value", nil, func(e *env) *httptest.ResponseRecorder {
+			return e.request("POST", "/keys/OLD_KEY/add-value", url.Values{"value": {value}, "password": {password}})
+		}, func(keys map[string]string) bool {
+			return keys["OLD_KEY.1"] == "sk-old-0123456789" && keys["OLD_KEY.2"] == value
+		}},
+		{"rename", nil, func(e *env) *httptest.ResponseRecorder {
+			return e.request("POST", "/keys/OLD_KEY/rename", url.Values{"new_name": {"RENAMED"}, "password": {password}})
+		}, func(keys map[string]string) bool {
+			_, old := keys["OLD_KEY"]
+			return !old && keys["RENAMED"] == "sk-old-0123456789"
+		}},
+		{"remove-value", func(e *env) {
+			e.request("POST", "/keys", url.Values{"name": {"CLAUDE_KEYS"}, "value": {"sk-ant-a-0000", "sk-ant-b-1111"}, "password": {password}})
+		}, func(e *env) *httptest.ResponseRecorder {
+			return e.request("POST", "/keys/CLAUDE_KEYS/remove-value", url.Values{"part": {"1"}, "password": {password}})
+		}, func(keys map[string]string) bool {
+			_, one := keys["CLAUDE_KEYS.1"]
+			return !one && keys["CLAUDE_KEYS.2"] == "sk-ant-b-1111"
+		}},
+		{"delete", nil, func(e *env) *httptest.ResponseRecorder {
+			return e.request("POST", "/keys/OLD_KEY/delete", url.Values{"password": {password}})
+		}, func(keys map[string]string) bool { _, old := keys["OLD_KEY"]; return !old }},
+		{"seal-create", func(e *env) {
+			if err := e.proxy.OpenSeal(e.backend.StorePath); err != nil {
+				e.t.Fatal(err)
+			}
+		}, func(e *env) *httptest.ResponseRecorder {
+			return e.request("POST", "/new/seal", url.Values{"service": {"names"}, "password": {password}})
+		}, func(keys map[string]string) bool { _, ok := keys["NAMES.1"]; return ok }},
+		{"seal-rotate", func(e *env) { e.newSeal() }, func(e *env) *httptest.ResponseRecorder {
+			return e.request("POST", "/services/names/seal-rotate", url.Values{"password": {password}})
+		}, func(keys map[string]string) bool { _, ok := keys["NAMES.2"]; return ok }},
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(c.name, func(t *testing.T) {
 			e := newEnv(t)
 			e.request("POST", "/keys", url.Values{"name": {"OLD_KEY"}, "value": {"sk-old-0123456789"}, "password": {password}})
-			before, err := store.Load(e.backend.StorePath)
-			if err != nil {
-				t.Fatal(err)
+			if c.setup != nil {
+				c.setup(e)
 			}
-			w := e.whileFenced(func() *httptest.ResponseRecorder { return send(e) }, func() {
-				if now, _ := store.Load(e.backend.StorePath); len(now) != len(before) || now["OLD_KEY"] != before["OLD_KEY"] {
+			before := e.storeAt()
+			w := e.whileFenced(func() *httptest.ResponseRecorder { return c.send(e) }, func() {
+				if !maps.Equal(e.storeAt(), before) {
 					t.Fatal("the store was written while the seal fence was held")
+				}
+				// Another writer changes a key the proxy sends meanwhile.
+				if err := store.Set(e.backend.StorePath, "API_KEY", newValue); err != nil {
+					t.Fatal(err)
 				}
 			})
 			if w.Code != http.StatusSeeOther || strings.Contains(w.Header().Get("Location"), "error") {
-				t.Fatalf("%s: %d %s %s", name, w.Code, w.Header().Get("Location"), w.Body)
+				t.Fatalf("%s: %d %s %s", c.name, w.Code, w.Header().Get("Location"), w.Body)
+			}
+			keys := e.storeAt()
+			if !c.done(keys) || keys["API_KEY"] != newValue {
+				t.Fatalf("%s: the store on disk lacks a change: %v", c.name, slices.Sorted(maps.Keys(keys)))
+			}
+			if code := e.proxyCall(); code != 200 || e.seenAuth.Load() != "Bearer "+newValue {
+				t.Fatalf("%s: the proxy does not serve the store on disk: %d %v", c.name, code, e.seenAuth.Load())
 			}
 		})
+	}
+}
+
+// Remove completely, for a key no value of which is stored, is an access
+// change only: it does not touch the store, so a store that cannot be
+// locked (here its directory does not exist) does not fail it.
+func TestRemoveCompletelyWithoutValuesSkipsTheStore(t *testing.T) {
+	e := newEnv(t)
+	e.backend.StorePath = filepath.Join(t.TempDir(), "absent", "keys.json")
+	w := e.request("POST", "/keys/API_KEY/delete", url.Values{"password": {password}, "remove_services": {"yes"}, "confirm_in_use": {"yes"}})
+	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/keys?done=deleted" {
+		t.Fatalf("remove completely: %d %s %s", w.Code, w.Header().Get("Location"), w.Body)
+	}
+	if _, ok := e.proxy.Config().Services["api"]; ok {
+		t.Fatal("the service that used the key is still in force")
 	}
 }

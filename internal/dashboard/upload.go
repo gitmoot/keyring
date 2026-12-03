@@ -15,6 +15,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/gitmoot/keyring/internal/policy"
 	"github.com/gitmoot/keyring/internal/seal"
 	"github.com/gitmoot/keyring/internal/store"
 )
@@ -157,45 +158,41 @@ func (b *Backend) uploadKey(w http.ResponseWriter, r *http.Request, sid string) 
 	value := string(raw)
 	b.Mu.Lock()
 	defer b.Mu.Unlock()
-	keys, err := store.Load(b.StorePath)
-	if err != nil {
-		b.fail(w, sid, err)
-		return
-	}
-	_, exists := keys[name]
-	// A seal key is never replaced, Replace ticked or not: a value under
-	// name holding one (bare or numbered, named by a service or not)
-	// refuses the upload, so no ciphertext loses its key.
-	if b.sealKey(keys, name) {
-		again(http.StatusConflict, name+" holds seal keys: the keyring generates them, so they are never replaced by an upload. Nothing was saved.")
-		return
-	}
-	for stored := range keys {
-		if base, part := store.SplitPart(stored); base == name && part != "" {
-			again(http.StatusConflict, name+" has several values; replace them one by one on its page.")
-			return
-		}
-	}
-	if exists && r.PostFormValue("replace") != "yes" {
-		again(http.StatusConflict, "A key named "+name+" exists. Tick Replace to overwrite it, or pick another name.")
-		return
-	}
-	keys[name] = value
-	if err := b.Proxy.CheckStoredKeyChange(b.Proxy.Config().AccessList, keys); err != nil {
-		again(http.StatusBadRequest, err.Error())
-		return
-	}
 	// The running config with the new value: keys parsed at load (APNs,
 	// signers) pick it up. Nothing here can fail after the value is stored,
-	// so the store and the running keyring never disagree. Fenced, as every
-	// publication is.
-	if err := b.Proxy.SealFence(func() error {
-		if err := store.Set(b.StorePath, name, value); err != nil {
-			return err
+	// so the store and the running keyring never disagree.
+	replace := r.PostFormValue("replace") == "yes"
+	var exists bool
+	var status int
+	var refusal string
+	refuse := func(code int, msg string) error { status, refusal = code, msg; return errRefused }
+	_, err = CommitStore(b.Proxy, b.StorePath, StoreChange{Edit: func(cfg *policy.Config, keys map[string]string) error {
+		_, exists = keys[name]
+		// A seal key is never replaced, Replace ticked or not: a value
+		// under name holding one (bare or numbered, named by a service or
+		// not) refuses the upload, so no ciphertext loses its key.
+		if b.sealKey(keys, name) {
+			return refuse(http.StatusConflict, name+" holds seal keys: the keyring generates them, so they are never replaced by an upload. Nothing was saved.")
 		}
-		b.Proxy.Swap(b.Proxy.Config(), keys)
+		for stored := range keys {
+			if base, part := store.SplitPart(stored); base == name && part != "" {
+				return refuse(http.StatusConflict, name+" has several values; replace them one by one on its page.")
+			}
+		}
+		if exists && !replace {
+			return refuse(http.StatusConflict, "A key named "+name+" exists. Tick Replace to overwrite it, or pick another name.")
+		}
+		keys[name] = value
+		if err := b.Proxy.CheckStoredKeyChange(cfg.AccessList, keys); err != nil {
+			return refuse(http.StatusBadRequest, err.Error())
+		}
 		return nil
-	}); err != nil {
+	}})
+	if errors.Is(err, errRefused) {
+		again(status, refusal)
+		return
+	}
+	if err != nil {
 		b.fail(w, sid, err)
 		return
 	}
