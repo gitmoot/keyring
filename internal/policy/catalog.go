@@ -131,24 +131,7 @@ func PoolMembers(svc Service, keys map[string]string, order []string) []string {
 	if !svc.KeyPool {
 		return nil
 	}
-	var parts []string
-	for name, value := range keys {
-		if base, part := store.SplitPart(name); base == svc.Key && part != "" && value != "" {
-			parts = append(parts, part)
-		}
-	}
-	if len(parts) == 0 {
-		if keys[svc.Key] != "" {
-			return []string{svc.Key}
-		}
-		return nil
-	}
-	store.OrderParts(parts, order)
-	out := make([]string, len(parts))
-	for i, part := range parts {
-		out[i] = svc.Key + "." + part
-	}
-	return out
+	return keyValues(svc.Key, keys, order)
 }
 
 // InPool reports whether svc, a key-pool service, may send the store key

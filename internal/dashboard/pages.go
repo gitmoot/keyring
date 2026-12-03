@@ -120,6 +120,17 @@ First failure: {{.FirstFailure.UTC.Format "2006-01-02T15:04:05Z"}}; last failure
 {{template "password" .}}
 <div class="actions"><button>Upload</button></div>
 </form></div>
+<div class="card" id="seal"><h2>Create a seal service</h2>
+<p class="hint">For short private text agents must not hold, such as a person's name: agents encrypt it and get a ciphertext back, check a candidate against one (match), ask you to read one (reveal) and move one to the newest key (rewrap). The keyring generates the service's key now; a seal key is never typed, pasted or shown. Agents get no op until you tick it in their grant.</p>
+{{with .SealError}}<p class="error">{{.}}</p>{{end}}
+<form method="post" action="/new/seal"><input type="hidden" name="csrf" value="{{.CSRF}}">
+<label>Service<input name="service" pattern="[a-z0-9][a-z0-9\-]*" placeholder="openapi-names" autocapitalize="none" autocomplete="off" spellcheck="false"></label>
+<label>Key name <span class="mute">optional, from the service name</span><input name="key" pattern="[A-Za-z_][A-Za-z0-9_]*" placeholder="OPENAPI_NAMES" autocapitalize="characters" autocomplete="off" spellcheck="false"></label>
+<label>Project <span class="mute">optional</span><input name="project" pattern="[a-z0-9][a-z0-9\-]*" autocapitalize="none" autocomplete="off" spellcheck="false"></label>
+<label>Or paste the settings an agent gave you<textarea name="pasted" rows="2" spellcheck="false" placeholder='{"service":"openapi-names","auth":"aes-gcm-seal"}'></textarea></label>
+{{template "password" .}}
+<div class="actions"><button>Create seal service</button></div>
+</form></div>
 {{template "bottom"}}{{end}}
 
 {{define "key"}}{{template "top" .}}
@@ -189,13 +200,15 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 <div class="actions"><button>Connect</button></div>
 </form>{{end}}</details>
 
-<div class="card" id="add-value"><h2>Add a value</h2>
+{{if .SealHeld}}<div class="card" id="add-value"><h2>Seal keys</h2>
+<p class="hint">This key holds seal keys: the keyring generates them, so they are never added, replaced or renamed here. Use Rotate on {{with .SealService}}<a href="/services/{{.}}">{{.}}</a>'s page{{else}}its seal service's page{{end}} for a new one.</p></div>
+{{else}}<div class="card" id="add-value"><h2>Add a value</h2>
 <p class="hint">It goes last in the list. Without a name it gets the next number{{if not .Row.Parts}}; this key's value becomes value 1 and services using {{.Row.Name}} change to {{.Row.Name}}.1{{end}}.</p>
 <form method="post" action="/keys/{{.Row.Name}}/add-value"><input type="hidden" name="csrf" value="{{.CSRF}}">
 <label>Value<input type="password" name="value" autocomplete="off" required></label>
 <details class="more"><summary>Label or name</summary><div class="two"><label>Label (optional)<input name="label" maxlength="80" placeholder="e.g. Jerry's Max account" autocomplete="off"></label>
 <label>Value name (optional)<input name="part" pattern="[a-z0-9_]{1,32}" placeholder="empty: numbered" autocapitalize="none" autocomplete="off" spellcheck="false"></label></div></details>
-{{template "password" .}}<div class="actions"><button class="ghost">Add value</button></div></form></div>
+{{template "password" .}}<div class="actions"><button class="ghost">Add value</button></div></form></div>{{end}}
 
 {{if .Row.Parts}}<details class="card" id="values"><summary>Order and labels</summary>
 <form method="post" action="/keys/{{.Row.Name}}/move-up"><input type="hidden" name="csrf" value="{{.CSRF}}">
@@ -211,7 +224,7 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 <p class="hint">A label is for you only: it is not secret and does not change which value is sent.</p>
 </details>{{end}}
 
-<div class="card"><h2>Replace {{if .Row.Parts}}a value{{else}}value{{end}}</h2><form method="post" action="/keys/{{.Row.Name}}/replace"><input type="hidden" name="csrf" value="{{.CSRF}}">
+{{if not .SealHeld}}<div class="card"><h2>Replace {{if .Row.Parts}}a value{{else}}value{{end}}</h2><form method="post" action="/keys/{{.Row.Name}}/replace"><input type="hidden" name="csrf" value="{{.CSRF}}">
 {{if .Row.Parts}}<label>Which value<select name="part">{{range .Row.Parts}}<option value="{{.Name}}">{{.Name}}{{with .Label}} · {{.}}{{end}}</option>{{end}}</select></label>{{end}}
 <label>New value<input type="password" name="value" autocomplete="off" required></label>{{if .BitcoinReplace}}<details class="more"><summary>Bitcoin seed phrase options (network &amp; passphrase)</summary><div class="two"><label>Network<select name="bitcoin_network"><option value="" selected>Not a seed phrase (or use key's network)</option><option value="mainnet">mainnet (real bitcoin)</option><option value="regtest">regtest</option><option value="testnet">testnet</option><option value="signet">signet</option></select></label><label>BIP39 passphrase (optional, 25th word)<input type="password" name="bitcoin_passphrase" autocomplete="off" placeholder="empty if none"></label></div></details>{{end}}{{template "password" .}}<div class="actions"><button>Replace</button></div></form></div>
 
@@ -224,20 +237,24 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 <label>New value name<input name="new_part" required pattern="[a-z0-9_]{1,32}" autocapitalize="none" autocomplete="off" spellcheck="false"></label></div>
 {{template "password" .}}<div class="actions"><button class="ghost">Rename value</button></div></form>{{end}}
 <p class="hint">Services that use the key or value are changed to the new name; agents keep their access. A key pool's counts and set-aside state for renamed values start over.</p>
-</details>
+</details>{{end}}
 
 <details class="card danger"><summary>Leaked or no longer needed</summary>
 <form method="post" action="/keys/{{.Row.Name}}/leaked"><input type="hidden" name="csrf" value="{{.CSRF}}"><p class="mute">Marking it leaked shows a warning until you replace it.</p>{{template "password" .}}<div class="actions"><button class="ghost">Mark as leaked</button></div></form>
-{{if .Row.Parts}}<hr>
+{{if or .Row.Parts .SealBare}}<hr>
 <form method="post" action="/keys/{{.Row.Name}}/remove-value"><input type="hidden" name="csrf" value="{{.CSRF}}">
 <p>Remove one value. A value a service names (its key or an extra header) is kept; a key pool's values can go (the pool stops using them).</p>
-<label>Value<select name="part">{{range .Row.Parts}}{{if .HasValue}}<option value="{{.Name}}">{{.Name}}{{with .Label}} · {{.}}{{end}}</option>{{end}}{{end}}</select></label>
+<label>Value<select name="part"{{if .SealHeld}} required{{end}}>{{if .SealHeld}}<option value="" selected disabled>Pick a value</option>{{with .SealBare}}<option value="-">{{.}} (not a seal key)</option>{{end}}{{end}}{{range .Row.Parts}}{{if .HasValue}}<option value="{{.Name}}">{{.Name}}{{with .Label}} · {{.}}{{end}}</option>{{end}}{{end}}</select></label>
+{{if .SealHeld}}<p class="warnbox">{{with .SealService}}These are the seal keys of {{.}}.{{else}}This key holds seal keys.{{end}} Every ciphertext under a removed seal value becomes unreadable for good: rewrap them first (the rewrap op moves a ciphertext to the current value).</p>
+<label class="check"><input type="checkbox" name="confirm_seal" value="yes" required> Every ciphertext under this value is rewrapped</label>{{end}}
 {{template "password" .}}<div class="actions"><button class="ghost">Remove value</button></div></form>{{end}}
 <hr>
 <form method="post" action="/keys/{{.Row.Name}}/delete"><input type="hidden" name="csrf" value="{{.CSRF}}">
 <p>Delete only the stored value to keep the service settings for later, or remove this key completely.</p>
-{{if .Row.Services}}<p>Remove completely also deletes these services and all agents' access to them: {{range $i, $s := .Row.Services}}{{if $i}}, {{end}}<strong>{{$s}}</strong>{{end}}. Other stored keys are kept.</p>{{end}}
+{{if .Row.Services}}<p>Remove completely also deletes these services and all agents' access to them: {{range $i, $s := .Row.Services}}{{if $i}}, {{end}}<strong>{{$s}}</strong>{{end}}{{if .SealHeld}}, and the pending reveals of its seal services{{end}}. Other stored keys are kept.</p>{{end}}
 {{if .Row.UsedBy}}<label class="check"><input type="checkbox" name="confirm_in_use" value="yes"> Delete even though {{range $i, $r := .Row.UsedBy}}{{if $i}}, {{end}}{{$r}}{{end}} {{if eq (len .Row.UsedBy) 1}}uses{{else}}use{{end}} it</label>{{end}}
+{{if .SealHeld}}<p class="warnbox">This key holds seal keys: every ciphertext under them becomes unreadable for good.</p>
+<label class="check"><input type="checkbox" name="confirm_seal" value="yes"> Every ciphertext under this key is no longer needed</label>{{end}}
 {{template "password" .}}<div class="actions">{{if .Row.HasValue}}<button class="ghost">Delete value only</button>{{end}}<button class="danger" name="remove_services" value="yes">Remove completely</button></div></form>
 </details>
 {{template "bottom"}}{{end}}
@@ -269,6 +286,13 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 {{template "password" $}}
 <div class="actions"><button name="answer" value="approve">Approve</button><button class="ghost" name="answer" value="decline">Decline</button></div>
 </form>{{end}}{{end}}
+{{if .SealOrphans}}<h2 class="section" id="seal-orphans">Reveals for removed services</h2>
+<p class="hint">An agent asked you to read these, but their seal service was removed, so they cannot be opened: mark each done.</p>
+{{range .SealOrphans}}<form method="post" action="/seal-reveals/{{.Service}}/{{.ID}}/done" class="card"><input type="hidden" name="csrf" value="{{$.CSRF}}">
+<p><b>{{.Role}}</b> on <b>{{.Service}}</b>{{with .Ticket}}, ticket <code>{{.}}</code>{{end}}, {{.Time.Format "2 Jan 15:04"}} UTC: <span class="pill warn">service removed</span></p>
+{{template "password" $}}
+<div class="actions"><button class="ghost">Done</button></div>
+</form>{{end}}{{end}}
 <div class="bar"><h1>Agents <span class="count">{{len .Rows}}</span></h1><a class="btn" href="/new/agent">Add agent</a></div>
 {{template "projectfilters" .ProjectFilters}}
 <div class="tablewrap"><table class="t">
@@ -293,6 +317,11 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 {{with .Via}}<p class="hint">{{$.Form.Role}} can already use this service through its grant for the whole project <a href="/projects/{{.}}">{{.}}</a>, with the limits shown below. Saving here makes a grant for this service only, which then applies instead of the project grant. Switching it off here does not take the access away; remove the project grant on the project page.</p>{{end}}
 <form method="post" action="/access/{{.Form.Role}}/{{.Form.Service}}"><input type="hidden" name="csrf" value="{{.CSRF}}">
 <label class="switch"><input type="checkbox" name="on" value="yes"{{if .Form.On}} checked{{end}}> <span>{{.Form.Role}} may use {{.Form.Service}}</span></label>
+{{if .Seal}}<p class="lbl">Seal ops</p>
+<div class="methods">{{$f := .Form}}{{range .SealOps}}<label class="check"><input type="checkbox" name="seal_op" value="{{.}}"{{if $f.HasSeal .}} checked{{end}}> {{.}}</label>{{end}}</div>
+<div class="two"><label>Matches per day (UTC)<input name="max_matches" inputmode="numeric" value="{{.Form.MaxMatches}}" placeholder="needed with match"></label>
+<label>Reveals per day (UTC)<input name="max_reveals" inputmode="numeric" value="{{.Form.MaxReveals}}" placeholder="1 to {{.SealMaxReveals}}, needed with reveal"></label></div>
+<p class="hint">The agent gets only the ops ticked: encrypt and rewrap make ciphertexts, match checks a candidate against one, and reveal shows you its plaintext on the service's page (never to the agent). A limit applies only with its op. The methods and paths below still apply: each op is a POST to /{op}.</p>{{end}}
 <details{{if or .Mainnet (ne .Form.Mode "full") (ne .Form.Paths "/") .Form.Daily .Form.Expires .Form.MaxSatsTx .Form.MaxSatsDay}} open{{end}}><summary>{{if and (eq .Form.Mode "full") (eq .Form.Paths "/") (not .Form.Daily) (not .Form.Expires) (not .Form.MaxSatsTx) (not .Form.MaxSatsDay)}}Full access · Limit access{{else}}Limited access{{end}}</summary>
 <p class="lbl">Allowed</p>
 <div class="seg" role="radiogroup" aria-label="Allowed methods">
@@ -391,6 +420,9 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 <dt>Calls</dt><dd class="mono">POST /_keyring/bitcoin/{{$.Name}}/sign-psbt<br>GET /_keyring/bitcoin/{{$.Name}}/addresses?path=…</dd>{{end}}
 {{with .BitcoinKeyError}}<dt>Bitcoin key</dt><dd><span class="pill warn">cannot sign</span> {{.}}</dd>{{end}}
 {{with .BitcoinFingerprint}}<dt>Fingerprint</dt><dd class="mono">{{.}} <span class="mute">key never shown</span></dd>{{end}}
+{{if eq .Kind "aes-gcm-seal"}}<dt>Current seal key</dt><dd class="mono">{{with .SealCurrent}}{{.}} <span class="mute">never shown</span>{{else}}<span class="pill warn">none</span>{{end}}</dd>
+<dt>Older seal keys</dt><dd class="mono">{{range .SealOlder}}{{.}}<br>{{else}}<span class="mute">none</span>{{end}}</dd>
+<dt>Calls</dt><dd class="mono">POST /_keyring/seal/{{$.Name}}/encrypt<br>POST /_keyring/seal/{{$.Name}}/match<br>POST /_keyring/seal/{{$.Name}}/reveal<br>POST /_keyring/seal/{{$.Name}}/rewrap</dd>{{end}}
 </dl></div>
 {{if .BitcoinWatch}}<div class="card"><h2>Watch-only</h2>
 <div class="tablewrap"><table class="t"><thead><tr><th>Path</th><th>Descriptor</th><th>First address</th></tr></thead><tbody>
@@ -412,6 +444,24 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 <dt>Channels offered</dt><dd>{{range $i, $c := .NoticeChannels}}{{if $i}}, {{end}}{{$c}}{{end}}</dd></dl>
 {{if .Notices}}<form method="post" action="/services/{{.Name}}/test-notice"><input type="hidden" name="csrf" value="{{.CSRF}}">{{template "password" .}}<div class="actions"><button class="ghost">Send test notice</button></div></form>{{end}}
 <p class="hint">Every mainnet signature sends you a notice through this channel; a refusal or a test network sends none. The channel is picked in the rules file ("notify"), which root owns: change it there, then send the keyring SIGHUP. Gram is the only channel for now.</p></div>{{end}}
+{{if eq .Kind "aes-gcm-seal"}}<div class="card"><h2>Seal keys</h2>
+{{if eq .Notice "seal-created"}}<p class="notice">Created, with a new seal key. Give agents the ops they need in their grant for this service.</p>{{end}}
+{{if eq .Notice "seal-rotated"}}<p class="notice">Rotated: encrypt and rewrap now use {{.SealCurrent}}. Ciphertexts under the older keys still open; rewrap them, then remove the old value on the key's page.</p>{{end}}
+{{with .EditError}}<p class="error">{{.}}</p>{{end}}
+{{with .SealKeyError}}<p class="warnbox">{{.}}</p>{{end}}
+{{with .SealBroken}}<p class="warnbox">{{range $i, $k := .}}{{if $i}}, {{end}}{{$k}}{{end}} {{if eq (len .) 1}}is a damaged value: not a seal key{{else}}are damaged values: not seal keys{{end}} the keyring generated, so every call is refused. Remove {{if eq (len .) 1}}it{{else}}them{{end}} on the key's page.</p>{{end}}
+<form method="post" action="/services/{{.Name}}/seal-rotate"><input type="hidden" name="csrf" value="{{.CSRF}}">{{template "password" .}}<div class="actions"><button class="ghost">Rotate</button></div></form>
+<p class="hint">Rotate generates a new seal key and puts it first: encrypt and rewrap use it, while match, reveal and rewrap still open ciphertexts under the older ones. A ciphertext names its key (key_id), so seal keys keep their names.</p></div>
+<h2 class="section" id="reveals">Reveals</h2>
+{{if eq .Notice "seal-done"}}<p class="notice">Done: the reveal is gone.</p>{{end}}
+{{with .SealInboxError}}<div class="card"><p class="warnbox">reveal inbox unavailable: {{.}}</p></div>{{else}}{{range .SealReveals}}<form method="post" action="/services/{{$.Name}}/seal-reveals/{{.ID}}/done" class="card request"><input type="hidden" name="csrf" value="{{$.CSRF}}">
+<p class="reqtitle"><b>{{.Role}}</b> asks you to read ticket <span class="mono">{{.Ticket}}</span></p>
+{{if .Problem}}<p><span class="pill warn">cannot show</span> {{.Problem}}</p>{{else}}<label>Plaintext<textarea id="seal-{{.ID}}" data-exact="{{.Exact}}" readonly autocomplete="off" spellcheck="false" rows="4">
+{{.Plaintext}}</textarea></label><div class="actions"><button type="button" class="ghost" data-copy="seal-{{.ID}}">Copy</button></div>{{end}}
+<p class="mute">Context <span class="mono">{{.AAD}}</span> · key <span class="mono">{{.KeyID}}</span> · {{.Time.Format "2006-01-02 15:04"}} UTC</p>
+{{template "password" $}}<div class="actions"><button class="ghost">Done</button></div></form>
+{{else}}<div class="card"><p class="mute">No reveals waiting.</p></div>{{end}}{{end}}
+<p class="hint">An agent's reveal waits here for you; the plaintext is shown only on this page, and only to you. Mark it done once handled: it is gone then. Reveals not marked done are dropped after 30 days.</p>{{end}}
 {{if .Editable}}
 <div class="card"><h2>Edit</h2>
 <p class="hint">{{if .Mainnet}}Changes the signing rules and the project. Agents with their own grant for this service keep it, with the same paths and sats limits. A mainnet service is reached by grants of its own only: a project grant never gives access to it, so changing the project changes no agent's access.{{else if .BitcoinForm}}Changes the signing rules and the project. Agents with their own grant for this service keep it, with the same paths and sats limits. Changing the project changes which whole-project grants reach it: agents with a grant for the old project lose this service, those with one for the new project gain it and may sign with it, without sats limits (a project grant has none; give an agent its own grant for limits).{{else}}Changes the settings only. Agents with their own grant for this service keep it, with the same methods, paths and limits. Changing the project changes which whole-project grants reach it: agents with a grant for the old project lose this service, those with one for the new project gain it. The key is sent to the base URL below, so check it.{{end}}</p>

@@ -51,6 +51,8 @@ func askHint(role, service string) string {
 
 func serviceKind(s policy.Service) string {
 	switch {
+	case s.Auth == policy.AuthAESGCMSeal:
+		return "seal"
 	case s.SignOnly():
 		return "sign"
 	case s.Auth == policy.AuthEgressProxy:
@@ -73,6 +75,8 @@ func serviceCall(name string, s policy.Service) string {
 		return "POST " + minisignPrefix + name
 	case policy.AuthBitcoinPSBTSign:
 		return "POST " + bitcoinPrefix + name + "/" + bitcoinSignAction
+	case policy.AuthAESGCMSeal:
+		return "POST " + sealPrefix + name + "/<" + strings.Join(policy.SealOps, "|") + ">"
 	case policy.AuthEgressProxy, policy.AuthGcloudLogin:
 		return ""
 	}

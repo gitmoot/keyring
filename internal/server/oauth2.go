@@ -282,7 +282,7 @@ func (h *Handler) fetchAccessToken(ctx context.Context, cfg policy.OAuth2, refre
 	// Every refresh comes here, including those for Workspace accounts,
 	// whose tokens no service names: a Bitcoin key never goes to a token
 	// endpoint. It is refused like a rejected token, to be replaced.
-	if err := policy.RefuseBitcoinKeys(refresh, secret); err != nil {
+	if err := policy.RefuseStoredKeys(refresh, secret); err != nil {
 		return fail(true, "%v", err)
 	}
 	form := url.Values{

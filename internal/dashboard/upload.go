@@ -15,6 +15,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/gitmoot/keyring/internal/seal"
 	"github.com/gitmoot/keyring/internal/store"
 )
 
@@ -47,6 +48,10 @@ func inspectKeyFile(filename string, raw []byte) (keyFile, string) {
 	}
 	if !utf8.Valid(raw) || strings.ContainsRune(string(raw), 0) {
 		return keyFile{}, "The file is not a text key file. Upload the .p8 or .pem file itself."
+	}
+	// A seal key is never uploaded, wherever in the file it is (#221).
+	if strings.Contains(string(raw), seal.Prefix) {
+		return keyFile{}, errSealPasted.Error()
 	}
 	lower := strings.ToLower(filename)
 	p8 := strings.HasSuffix(lower, ".p8")
@@ -158,6 +163,13 @@ func (b *Backend) uploadKey(w http.ResponseWriter, r *http.Request, sid string) 
 		return
 	}
 	_, exists := keys[name]
+	// A seal key is never replaced, Replace ticked or not: a value under
+	// name holding one (bare or numbered, named by a service or not)
+	// refuses the upload, so no ciphertext loses its key.
+	if b.sealKey(keys, name) {
+		again(http.StatusConflict, name+" holds seal keys: the keyring generates them, so they are never replaced by an upload. Nothing was saved.")
+		return
+	}
 	for stored := range keys {
 		if base, part := store.SplitPart(stored); base == name && part != "" {
 			again(http.StatusConflict, name+" has several values; replace them one by one on its page.")
@@ -169,7 +181,7 @@ func (b *Backend) uploadKey(w http.ResponseWriter, r *http.Request, sid string) 
 		return
 	}
 	keys[name] = value
-	if err := b.Proxy.CheckBitcoinChange(b.Proxy.Config().AccessList, keys); err != nil {
+	if err := b.Proxy.CheckStoredKeyChange(b.Proxy.Config().AccessList, keys); err != nil {
 		again(http.StatusBadRequest, err.Error())
 		return
 	}

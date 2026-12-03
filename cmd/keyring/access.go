@@ -202,7 +202,11 @@ func (rl reloader) reload() (*policy.Config, map[string]string, error) {
 			return nil, nil, err
 		}
 	}
-	rl.handler.Swap(cfg, keys)
+	// Fenced: the files read can remove a seal value or service.
+	_ = rl.handler.SealFence(func() error {
+		rl.handler.Swap(cfg, keys)
+		return nil
+	})
 	if rl.dashboard != nil && rl.dashboard.SetPassword(password) {
 		rl.dashboard.WriteAudit(map[string]any{"time": time.Now().UTC().Format(time.RFC3339), "admin": "password_changed_sessions_ended"})
 	}
@@ -222,13 +226,13 @@ func reloadMessage(cfg *policy.Config, err error, keysMissing []string) string {
 
 // bitcoinKeyWarnings are the lines serve and a reload log for each stored
 // Bitcoin key a service other than a Bitcoin signing service would use
-// (policy.BitcoinKeyUses). They do not stop the keyring: every other
+// (policy.StoredKeyUses). They do not stop the keyring: every other
 // service keeps working, the proxy refuses those calls before anything is
 // sent, and the owner fixes the key or the service in the dashboard. Changes
 // that would add such a use are refused.
 func bitcoinKeyWarnings(cfg *policy.Config, keys map[string]string) []string {
 	var lines []string
-	for _, u := range cfg.BitcoinKeyUses(keys) {
+	for _, u := range cfg.StoredKeyUses(keys) {
 		lines = append(lines, "warning: "+u.Error()+"; its calls are refused until the key or the service is changed")
 	}
 	return lines

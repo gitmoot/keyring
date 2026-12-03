@@ -198,7 +198,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			err = checkBitcoinValue(*configPath, *storePath, fs.Arg(0), value)
 		}
 		if err == nil {
-			err = store.Set(*storePath, fs.Arg(0), value)
+			err = setKey(*storePath, fs.Arg(0), value)
 		}
 		if err == nil {
 			fmt.Fprintf(stdout, "stored %s\n", fs.Arg(0))
@@ -207,7 +207,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		if !need("store") || fs.NArg() != 1 {
 			return 2
 		}
-		if err = store.Delete(*storePath, fs.Arg(0)); err == nil {
+		if err = deleteKey(*storePath, fs.Arg(0)); err == nil {
 			fmt.Fprintf(stdout, "deleted %s\n", fs.Arg(0))
 		}
 	case "list":
@@ -294,7 +294,7 @@ func check(configPath, storePath string, stdout io.Writer) error {
 		return err
 	}
 	// A check refuses what serve only warns about (bitcoinKeyWarnings).
-	if err := cfg.CheckBitcoinKeys(keys); err != nil {
+	if err := cfg.CheckStoredKeys(keys); err != nil {
 		return err
 	}
 	fmt.Fprintf(stdout, "rules ok: %d services, %d roles\n", len(cfg.Services), len(cfg.Roles))
@@ -317,9 +317,10 @@ func check(configPath, storePath string, stdout io.Writer) error {
 func missingKeys(cfg *policy.Config, keys map[string]string) []string {
 	var missing []string
 	for _, svc := range cfg.Services {
-		if svc.KeyPool {
-			// A pool names its key; any stored value of it will do.
-			if len(policy.PoolMembers(svc, keys, nil)) == 0 {
+		if svc.KeyPool || svc.Auth == policy.AuthAESGCMSeal {
+			// A pool names its key; any stored value of it will do. A seal
+			// service's values are its seal keys.
+			if len(policy.PoolMembers(svc, keys, nil)) == 0 && len(policy.SealValues(svc, keys, nil)) == 0 {
 				missing = append(missing, svc.Key)
 			}
 			continue
@@ -368,6 +369,13 @@ func serve(configPath, storePath string, stderr io.Writer) error {
 		// until the file is fixed; the file is never replaced.
 		fmt.Fprintf(stderr, "bitcoin daily totals unavailable: %v\n", err)
 	}
+	if err := handler.OpenSeal(storePath); err != nil {
+		// Kept closed likewise: capped seal operations and reveals are
+		// refused until the files are fixed.
+		fmt.Fprintf(stderr, "seal counts or reveals unavailable: %v\n", err)
+	}
+	// Stops the hourly reveal pruner when the server stops.
+	defer handler.CloseSeal()
 	usageFile := usagePath(storePath)
 	if rows, err := loadUsage(usageFile); err != nil {
 		// Usage is only statistics: start without it rather than not start.

@@ -43,14 +43,14 @@ func (k storeKeys) SetAll(values map[string]string) error {
 
 // set stores values and puts them in force. The store write itself checks
 // the map it is about to write, so the change gives no service but a Bitcoin
-// signing service a Bitcoin key (server.Handler.CheckBitcoinChange), and
+// signing service a Bitcoin key (server.Handler.CheckStoredKeyChange), and
 // that same map is written and swapped into the proxy (store.SetChecked).
 func (k storeKeys) set(values map[string]string) error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	cfg := k.proxy.Config()
 	keys, err := store.SetChecked(k.path, values, func(keys map[string]string) error {
-		return k.proxy.CheckBitcoinChange(cfg.AccessList, keys)
+		return k.proxy.CheckStoredKeyChange(cfg.AccessList, keys)
 	})
 	if err != nil {
 		return err

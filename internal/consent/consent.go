@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"github.com/gitmoot/keyring/internal/policy"
+	"github.com/gitmoot/keyring/internal/seal"
 	"github.com/gitmoot/keyring/internal/workspace"
 )
 
@@ -530,10 +531,10 @@ func (s *Server) deleteOAuthKey(w http.ResponseWriter, r *http.Request, name str
 }
 
 // revoke tells the provider a refresh token is no longer used (RFC 7009).
-// A stored Bitcoin key is never sent (policy.RefuseBitcoinKeys): the local
+// A stored Bitcoin key is never sent (policy.RefuseStoredKeys): the local
 // delete stands, and the revoke reports the refusal.
 func (s *Server) revoke(ctx context.Context, cfg policy.OAuth2, token, secret string) error {
-	if err := policy.RefuseBitcoinKeys(token, secret); err != nil {
+	if err := policy.RefuseStoredKeys(token, secret); err != nil {
 		return err
 	}
 	form := url.Values{"token": {token}, "token_type_hint": {"refresh_token"}, "client_id": {cfg.ClientID}}
@@ -717,6 +718,16 @@ func (s *Server) linkSubmit(w http.ResponseWriter, r *http.Request, id string, p
 				retry.Message = "Paste every credential on one line."
 			}
 			values[key] = extra
+		}
+		// A seal key is never pasted, wherever in the form it is: the
+		// keyring generates seal keys (#221). Every posted field is
+		// checked as typed, names included: a value read from them may no
+		// longer show the prefix (proxyValue encodes into a URL).
+		for field, typed := range r.PostForm {
+			if strings.Contains(field, seal.Prefix) || slices.ContainsFunc(typed, func(v string) bool { return strings.Contains(v, seal.Prefix) }) {
+				err = errors.New("a seal key")
+				retry.Message = "Not saved: a seal key is never pasted; the keyring generates seal keys."
+			}
 		}
 		if err != nil {
 			// The link stays usable: the person can correct the form.
@@ -918,10 +929,10 @@ func done(data pageData, said, back string) pageData {
 // exchange trades the authorization code for tokens (RFC 6749 4.1.3, RFC
 // 7636) and returns the refresh token and optional verified Workspace email.
 // A stored Bitcoin key is never sent as the client secret
-// (policy.RefuseBitcoinKeys). Errors never include tokens, secrets or the
+// (policy.RefuseStoredKeys). Errors never include tokens, secrets or the
 // provider's free text.
 func (s *Server) exchange(ctx context.Context, cfg policy.OAuth2, code, verifier, redirectURI, secret string, verifyIdentity bool) (string, string, error) {
-	if err := policy.RefuseBitcoinKeys(secret); err != nil {
+	if err := policy.RefuseStoredKeys(secret); err != nil {
 		return "", "", err
 	}
 	form := url.Values{

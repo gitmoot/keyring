@@ -105,6 +105,13 @@ func (b *Backend) servicePage(w http.ResponseWriter, r *http.Request, sid string
 		b.notFound(w, sid)
 		return
 	}
+	// HEAD (which GET routes also answer) never opens a seal service's
+	// reveals: showing them decrypts and is audited, and HEAD shows nothing.
+	if r.Method == http.MethodHead && svc.Auth == policy.AuthAESGCMSeal {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		return
+	}
 	b.renderService(w, sid, http.StatusOK, formOf(name, svc), r.URL.Query().Get("done"), "", "")
 }
 
@@ -113,10 +120,16 @@ func (b *Backend) servicePage(w http.ResponseWriter, r *http.Request, sid string
 func (b *Backend) renderService(w http.ResponseWriter, sid string, status int, f serviceForm, notice, msg, noticeError string) {
 	cfg := b.Proxy.Config()
 	svc := cfg.Services[f.Name]
-	_, _, keys, err := b.keyChoices()
-	if err != nil {
-		b.fail(w, sid, err)
-		return
+	// The key menu is only for the edit card: a page without one (a seal
+	// service's, with its reveal inbox) does not depend on reading the
+	// keys and their notes, and says itself what it could not read.
+	var keys []string
+	if editableService(svc) {
+		var err error
+		if _, _, keys, err = b.keyChoices(); err != nil {
+			b.fail(w, sid, err)
+			return
+		}
 	}
 	var agents []string
 	for role, rl := range cfg.Roles {
@@ -158,6 +171,9 @@ func (b *Backend) renderService(w http.ResponseWriter, sid string, status int, f
 		}
 		// The stored service tells a WIF key (script) from an extended one.
 		data["BitcoinForm"] = bitcoinFormOf(shown, svc.Bitcoin != nil && svc.Bitcoin.Script != "", false)
+	}
+	if svc.Auth == policy.AuthAESGCMSeal {
+		maps.Copy(data, b.sealPage(sid, f.Name, svc))
 	}
 	b.render(w, status, "service", sid, data)
 }
@@ -253,6 +269,10 @@ func (b *Backend) saveService(w http.ResponseWriter, r *http.Request, sid string
 	// with the key, and this key is never sent anywhere.
 	if (cur.Auth == policy.AuthBitcoinPSBTSign) != (f.Auth == policy.AuthBitcoinPSBTSign) {
 		again(http.StatusBadRequest, "A Bitcoin signing service stays one, and another service does not become one. Connect a new service for the other kind.")
+		return
+	}
+	if f.Auth == policy.AuthAESGCMSeal {
+		again(http.StatusBadRequest, "A service does not become a seal service: a seal service makes its own keys. Create one under Add key, Seal service.")
 		return
 	}
 	pool := cur.KeyPool

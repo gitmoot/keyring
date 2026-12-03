@@ -71,47 +71,54 @@ func BitcoinSpendPath(base string) string {
 	return base + ".bitcoin-spend.json"
 }
 
-// bitcoinKeyRefused is the note of a call refused because its service, not
-// a Bitcoin signing service, would send a stored Bitcoin key.
-var bitcoinKeyRefused = policy.ErrBitcoinKeyRefused.Error()
-
-// refusedValues are the values of keys that policy.RefuseBitcoinKeys refuses
-// to send, nil when there are none; Swap finds them once per snapshot, so a
-// call only looks its values up.
-func refusedValues(keys map[string]string) map[string]bool {
-	var refused map[string]bool
+// refusedValues are the values of keys that policy.RefuseStoredKeys refuses
+// to send, with the error a call is refused with for one
+// (policy.ErrBitcoinKeyRefused, policy.ErrSealKeyRefused), nil when there
+// are none; Swap finds them once per snapshot, so a call only looks its
+// values up.
+func refusedValues(keys map[string]string) map[string]error {
+	var refused map[string]error
 	for _, value := range keys {
-		if policy.RefuseBitcoinKeys(value) != nil {
+		if err := policy.RefuseStoredKeys(value); err != nil {
 			if refused == nil {
-				refused = map[string]bool{}
+				refused = map[string]error{}
 			}
-			refused[value] = true
+			refused[value] = err
 		}
 	}
 	return refused
 }
 
-// sendsBitcoinKey reports whether svc, other than a Bitcoin signing service,
-// would send a value policy.RefuseBitcoinKeys refuses: key, a value of pool,
-// or a value it names (extra headers, OAuth client secret).
-func (s *snapshot) sendsBitcoinKey(svc policy.Service, key string, pool []string) bool {
-	if len(s.refusedValues) == 0 || svc.Auth == policy.AuthBitcoinPSBTSign {
-		return false
+// sendsRefusedKey is the error to refuse a call with when svc would send a
+// value policy.RefuseStoredKeys refuses: key, a value of pool, or a value
+// it names (extra headers, OAuth client secret); nil when it would not. A
+// Bitcoin signing service uses its Bitcoin key and a seal service its seal
+// keys, without sending either.
+func (s *snapshot) sendsRefusedKey(svc policy.Service, key string, pool []string) error {
+	if len(s.refusedValues) == 0 || svc.Auth == policy.AuthAESGCMSeal {
+		return nil
 	}
-	if s.refusedValues[key] {
-		return true
+	refused := func(value string) error {
+		err := s.refusedValues[value]
+		if errors.Is(err, policy.ErrBitcoinKeyRefused) && svc.Auth == policy.AuthBitcoinPSBTSign {
+			return nil
+		}
+		return err
+	}
+	if err := refused(key); err != nil {
+		return err
 	}
 	for _, name := range pool {
-		if s.refusedValues[s.keys[name]] {
-			return true
+		if err := refused(s.keys[name]); err != nil {
+			return err
 		}
 	}
 	for _, name := range svc.KeyNames() {
-		if s.refusedValues[s.keys[name]] {
-			return true
+		if err := refused(s.keys[name]); err != nil {
+			return err
 		}
 	}
-	return false
+	return nil
 }
 
 type bitcoinSignRequest struct {
@@ -332,19 +339,20 @@ func (b *bitcoinSpend) sign(role, service string, limit int64, plan *bitcoin.Pla
 }
 
 // serveBitcoin answers a bitcoin-psbt-sign call after access and the daily
-// request limit were checked.
+// request limit were checked; a refused call is refunded on day, the UTC
+// day take counted it on.
 func (h *Handler) serveBitcoin(w http.ResponseWriter, snap *snapshot, svc policy.Service, key, role, service string, access policy.Access,
-	action string, signReq bitcoinSignRequest, query bitcoinAddressQuery, start time.Time, rec *auditRecord, fail func(int, string)) {
+	action string, signReq bitcoinSignRequest, query bitcoinAddressQuery, day string, rec *auditRecord, fail func(int, string)) {
 	rules, err := svc.Bitcoin.Rules()
 	if err != nil {
-		h.refund(role, service, access.DailyRequests, start)
+		h.refund(role, service, access.DailyRequests, day)
 		fail(http.StatusServiceUnavailable, "bitcoin settings unavailable")
 		return
 	}
 	k, err := bitcoin.ParseKey(key, rules)
 	if err != nil {
 		// The key errors are fixed texts; never the value.
-		h.refund(role, service, access.DailyRequests, start)
+		h.refund(role, service, access.DailyRequests, day)
 		fail(http.StatusServiceUnavailable, "bitcoin key unavailable: "+err.Error())
 		return
 	}
@@ -361,7 +369,7 @@ func (h *Handler) serveBitcoin(w http.ResponseWriter, snap *snapshot, svc policy
 		// The key check needs the store, which validation does not read;
 		// the grant check repeats validation's (policy.Config.Validate).
 		if other := snap.bitcoinKeyClash[service]; other != "" {
-			h.refund(role, service, access.DailyRequests, start)
+			h.refund(role, service, access.DailyRequests, day)
 			fail(http.StatusServiceUnavailable, "bitcoin key unavailable: service "+other+" signs with the same key on another network; mainnet and the test networks need different keys")
 			return
 		}
@@ -369,12 +377,12 @@ func (h *Handler) serveBitcoin(w http.ResponseWriter, snap *snapshot, svc policy
 			// No channel, or one whose token is not stored, would sign
 			// without telling the owner.
 			if snap.config.Notify == nil || snap.keys[snap.config.Notify.TokenKey] == "" {
-				h.refund(role, service, access.DailyRequests, start)
+				h.refund(role, service, access.DailyRequests, day)
 				fail(http.StatusServiceUnavailable, "bitcoin unavailable: no owner notification configured")
 				return
 			}
 			if err := policy.CheckBitcoinMainnetGrant(access); err != nil {
-				h.refund(role, service, access.DailyRequests, start)
+				h.refund(role, service, access.DailyRequests, day)
 				fail(http.StatusServiceUnavailable, "bitcoin grant unavailable: "+err.Error())
 				return
 			}

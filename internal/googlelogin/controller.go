@@ -79,12 +79,19 @@ type answer struct {
 	seq     uint64
 }
 
+// New is NewAt with the container's login directory,
+// policy.ContainerGoogleRoot.
 func New(save func(context.Context, string, *Snapshot) error) *Controller {
+	return NewAt(policy.ContainerGoogleRoot, save)
+}
+
+// NewAt controls a managed Google login whose files live under root.
+func NewAt(root string, save func(context.Context, string, *Snapshot) error) *Controller {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	return &Controller{
 		ops: make(chan struct{}, 1), save: save,
-		executable: policy.ContainerGoogleExecutable, root: policy.ContainerGoogleRoot,
+		executable: policy.ContainerGoogleExecutable, root: root,
 		client: &http.Client{Transport: transport, Timeout: 15 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}

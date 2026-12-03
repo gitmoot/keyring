@@ -72,16 +72,16 @@ func TestValidateBitcoinService(t *testing.T) {
 // A stored Bitcoin key goes only to a Bitcoin signing service: any other
 // service that would send it (its key, a pool value, an extra header, an
 // OAuth client secret) is refused, naming the service and the store name.
-func TestCheckBitcoinKeys(t *testing.T) {
+func TestCheckStoredKeys(t *testing.T) {
 	keys := map[string]string{"BTC_ORD": bitcointest.Master, "OPENROUTER_API_KEY": "sk-or-0123456789"}
-	if err := bitcoinConfig().CheckBitcoinKeys(keys); err != nil {
+	if err := bitcoinConfig().CheckStoredKeys(keys); err != nil {
 		t.Fatalf("the signing service's own key: %v", err)
 	}
 	// Another value of the same key is not sent by a service naming one
 	// value; only a pool sends them all.
 	named := bitcoinConfig()
 	named.Services["openrouter"] = Service{Base: "https://openrouter.ai", Key: "MIXED.token", Auth: AuthBearer}
-	if err := named.CheckBitcoinKeys(map[string]string{"MIXED.token": "sk-or-0123456789", "MIXED.btc": bitcointest.WIF}); err != nil {
+	if err := named.CheckStoredKeys(map[string]string{"MIXED.token": "sk-or-0123456789", "MIXED.btc": bitcointest.WIF}); err != nil {
 		t.Fatalf("a named value beside a Bitcoin value: %v", err)
 	}
 	for name, c := range map[string]struct {
@@ -102,8 +102,8 @@ func TestCheckBitcoinKeys(t *testing.T) {
 	} {
 		cfg := validConfig()
 		cfg.Services["openrouter"] = c.svc
-		err := cfg.CheckBitcoinKeys(c.keys)
-		var refused *BitcoinKeyError
+		err := cfg.CheckStoredKeys(c.keys)
+		var refused *StoredKeyError
 		if !errors.As(err, &refused) || refused.Service != "openrouter" || refused.Key != c.key {
 			t.Errorf("%s: %v", name, err)
 			continue

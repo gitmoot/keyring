@@ -147,13 +147,18 @@ func sortedNames[V any](m map[string]V) []string {
 }
 
 var accessErrors = map[string]string{
-	"password": "Enter your dashboard password to answer a request.",
-	"gone":     "That request was already answered.",
+	"password":          "Enter your dashboard password to answer a request.",
+	"gone":              "That request was already answered.",
+	"seal-orphan-pass":  "Enter your dashboard password to mark the reveal done.",
+	"seal-orphan-gone":  "That reveal is not waiting any more.",
+	"seal-orphan-saved": "The reveal could not be marked done: the reveals file could not be saved. Try again.",
+	"seal-orphans-left": "Key deleted, but the pending reveals of its removed seal services could not be removed (the reveals file could not be saved): mark them done below.",
 }
 
 var accessNotices = map[string]string{
-	"saved":   "Access saved. It applies to the next call.",
-	"revoked": "Agent revoked. Its token no longer works.",
+	"saved":            "Access saved. It applies to the next call.",
+	"revoked":          "Agent revoked. Its token no longer works.",
+	"seal-orphan-done": "Reveal marked done.",
 }
 
 func (b *Backend) accessPage(w http.ResponseWriter, r *http.Request, sid string) {
@@ -250,7 +255,7 @@ func (b *Backend) accessPage(w http.ResponseWriter, r *http.Request, sid string)
 	}
 	notice := accessNotices[r.URL.Query().Get("done")]
 	if notice == "" {
-		notice = requestNotices[r.URL.Query().Get("done")]
+		notice = requestNotice(r.URL.Query())
 	}
 	pending, err := b.pendingRequests()
 	errMsg := accessErrors[r.URL.Query().Get("error")]
@@ -299,6 +304,9 @@ func (b *Backend) accessPage(w http.ResponseWriter, r *http.Request, sid string)
 		"Project": project, "ProjectFilters": projectChips, "Mainnet": mainnet,
 		"MainnetMaxTx": policy.BitcoinMainnetMaxSatsPerTx, "MainnetMaxDay": policy.BitcoinMainnetMaxSatsPerDay,
 		"KeyMenu": keyMenu, "KeySuggest": suggest, "NewKeyChoice": newKeyChoice, "Taken": taken,
+		// Reveals whose seal service was removed: never opened, only
+		// marked done.
+		"SealOrphans": b.Proxy.SealOrphanReveals(),
 	})
 }
 
@@ -313,9 +321,48 @@ type cellForm struct {
 	Expires       string // YYYY-MM-DD, UTC
 	// MaxSatsTx and MaxSatsDay are a bitcoin-psbt-sign grant's limits.
 	MaxSatsTx, MaxSatsDay string
+	// SealOps, MaxMatches and MaxReveals are an aes-gcm-seal grant's ops
+	// and daily caps (#221).
+	SealOps                []string
+	MaxMatches, MaxReveals string
 }
 
 func (f cellForm) Has(method string) bool { return slices.Contains(f.Methods, method) }
+
+// HasSeal reports whether the form ticks seal operation op.
+func (f cellForm) HasSeal(op string) bool { return slices.Contains(f.SealOps, op) }
+
+// sealAccess puts the form's seal ops and caps in acc, a grant on a seal
+// service; a cap goes only with its op. It returns the message for a form
+// that does not make a grant, or "".
+func (f cellForm) sealAccess(acc *policy.Access) string {
+	for _, op := range policy.SealOps {
+		if f.HasSeal(op) {
+			acc.SealOps = append(acc.SealOps, op)
+		}
+	}
+	switch {
+	case len(acc.SealOps) != len(f.SealOps):
+		return "Pick seal ops from the list."
+	case len(acc.SealOps) == 0:
+		return "Tick at least one seal op (encrypt, match, reveal or rewrap): a grant on a seal service allows only the ops ticked here."
+	}
+	if acc.AllowsSeal(policy.SealMatch) {
+		n, err := strconv.Atoi(strings.TrimSpace(f.MaxMatches))
+		if err != nil || n < 1 {
+			return "Give the matches per day, a whole number of 1 or more: match is capped."
+		}
+		acc.SealMaxMatchesPerDay = n
+	}
+	if acc.AllowsSeal(policy.SealReveal) {
+		n, err := strconv.Atoi(strings.TrimSpace(f.MaxReveals))
+		if err != nil || n < 1 || n > policy.SealMaxRevealsCeiling {
+			return fmt.Sprintf("Give the reveals per day, from 1 to %d: each shows you a plaintext here.", policy.SealMaxRevealsCeiling)
+		}
+		acc.SealMaxRevealsPerDay = n
+	}
+	return ""
+}
 
 func formFromAccess(role, service string, acc policy.Access, on bool) cellForm {
 	// A service not granted yet opens ready for full access: switched on,
@@ -333,6 +380,13 @@ func formFromAccess(role, service string, acc policy.Access, on bool) cellForm {
 	}
 	if acc.BitcoinMaxSatsPerDay > 0 {
 		f.MaxSatsDay = strconv.FormatInt(acc.BitcoinMaxSatsPerDay, 10)
+	}
+	f.SealOps = slices.Clone(acc.SealOps)
+	if acc.SealMaxMatchesPerDay > 0 {
+		f.MaxMatches = strconv.Itoa(acc.SealMaxMatchesPerDay)
+	}
+	if acc.SealMaxRevealsPerDay > 0 {
+		f.MaxReveals = strconv.Itoa(acc.SealMaxRevealsPerDay)
 	}
 	if acc.Expires != nil {
 		f.Expires = acc.Expires.UTC().Format(time.DateOnly)
@@ -438,7 +492,8 @@ func (b *Backend) renderCell(w http.ResponseWriter, sid string, status int, f ce
 	}
 	b.render(w, status, "cell", sid, map[string]any{"Form": f, "Error": msg, "AllMethods": fullMethods, "Via": via,
 		"Bitcoin": cfg.Services[f.Service].Auth == policy.AuthBitcoinPSBTSign, "Mainnet": cfg.Services[f.Service].BitcoinMainnet(),
-		"MainnetMaxTx": policy.BitcoinMainnetMaxSatsPerTx, "MainnetMaxDay": policy.BitcoinMainnetMaxSatsPerDay})
+		"MainnetMaxTx": policy.BitcoinMainnetMaxSatsPerTx, "MainnetMaxDay": policy.BitcoinMainnetMaxSatsPerDay,
+		"Seal": cfg.Services[f.Service].Auth == policy.AuthAESGCMSeal, "SealOps": policy.SealOps, "SealMaxReveals": policy.SealMaxRevealsCeiling})
 }
 
 func (b *Backend) saveCell(w http.ResponseWriter, r *http.Request, sid string) {
@@ -447,6 +502,7 @@ func (b *Backend) saveCell(w http.ResponseWriter, r *http.Request, sid string) {
 		Mode: r.PostFormValue("mode"), Methods: r.PostForm["method"], Paths: r.PostFormValue("paths"),
 		Daily: r.PostFormValue("daily"), Expires: r.PostFormValue("expires"),
 		MaxSatsTx: r.PostFormValue("max_sats_tx"), MaxSatsDay: r.PostFormValue("max_sats_day"),
+		SealOps: r.PostForm["seal_op"], MaxMatches: r.PostFormValue("max_matches"), MaxReveals: r.PostFormValue("max_reveals"),
 	}
 	if !b.Admin.Confirm(sid, r.PostFormValue("password")) {
 		b.renderCell(w, sid, http.StatusForbidden, f, "Enter your dashboard password to change access.")
@@ -474,6 +530,12 @@ func (b *Backend) saveCell(w http.ResponseWriter, r *http.Request, sid string) {
 	}
 	if rl.Access == nil {
 		rl.Access = map[string]policy.Access{}
+	}
+	if f.On && next.Services[f.Service].Auth == policy.AuthAESGCMSeal {
+		if msg := f.sealAccess(&acc); msg != "" {
+			b.renderCell(w, sid, http.StatusBadRequest, f, msg)
+			return
+		}
 	}
 	before, had := rl.Access[f.Service]
 	if f.On {
@@ -505,6 +567,9 @@ func (b *Backend) saveCell(w http.ResponseWriter, r *http.Request, sid string) {
 		if acc.BitcoinMaxSatsPerTx > 0 || acc.BitcoinMaxSatsPerDay > 0 {
 			fields["bitcoin_max_sats_per_tx"], fields["bitcoin_max_sats_per_day"] = acc.BitcoinMaxSatsPerTx, acc.BitcoinMaxSatsPerDay
 		}
+		if len(acc.SealOps) > 0 {
+			fields["seal_ops"], fields["seal_max_matches_per_day"], fields["seal_max_reveals_per_day"] = acc.SealOps, acc.SealMaxMatchesPerDay, acc.SealMaxRevealsPerDay
+		}
 		if acc.Expires != nil {
 			fields["expires"] = acc.Expires.Format(time.DateOnly)
 		}
@@ -527,19 +592,23 @@ func (b *Backend) saveAndApply(next policy.AccessList) error {
 
 // saveAndApplyKeys is saveAndApply with keys already loaded, for a caller
 // that checked the very values it puts in force. It saves nothing and
-// returns a *policy.BitcoinKeyError when the change would have a service
-// other than a Bitcoin signing service use a stored Bitcoin key
-// (server.Handler.CheckBitcoinChange). Callers hold b.Mu.
+// returns a *policy.StoredKeyError when the change would have a service
+// use a stored key it may not, such as a Bitcoin key outside a Bitcoin
+// signing service (server.Handler.CheckStoredKeyChange). The save and swap
+// run inside the seal fence: a change can remove or replace a seal service
+// or withdraw a grant on one. Callers hold b.Mu, outside any SealFence.
 func (b *Backend) saveAndApplyKeys(next policy.AccessList, keys map[string]string) error {
-	if err := b.Proxy.CheckBitcoinChange(next, keys); err != nil {
+	if err := b.Proxy.CheckStoredKeyChange(next, keys); err != nil {
 		return err
 	}
-	cfg, err := policy.SaveAccess(b.rules(), next)
-	if err != nil {
-		return err
-	}
-	b.Proxy.Swap(cfg, keys)
-	return nil
+	return b.Proxy.SealFence(func() error {
+		cfg, err := policy.SaveAccess(b.rules(), next)
+		if err != nil {
+			return err
+		}
+		b.Proxy.Swap(cfg, keys)
+		return nil
+	})
 }
 
 // saveChecked saves next like saveAndApply when the service name, as next
@@ -562,7 +631,7 @@ func (b *Backend) saveChecked(next policy.AccessList, name string) (string, erro
 		}
 	}
 	err = b.saveAndApplyKeys(next, keys)
-	if refused := (*policy.BitcoinKeyError)(nil); errors.As(err, &refused) {
+	if refused := (*policy.StoredKeyError)(nil); errors.As(err, &refused) {
 		return refused.Error(), nil
 	}
 	return "", err

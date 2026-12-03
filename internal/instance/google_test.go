@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gitmoot/keyring/internal/googlelogin"
+	sealkey "github.com/gitmoot/keyring/internal/seal"
 	"github.com/gitmoot/keyring/internal/server"
 )
 
@@ -252,4 +253,64 @@ func TestContainerGoogleSealedRefusalStatus(t *testing.T) {
 		t.Fatal("a late seal saved the refusal")
 	}
 	check("unsealed refusal", true)
+}
+
+// /unlock checks the whole state before restoring the Google login files:
+// a state it refuses, here one holding a seal key, leaves them as they
+// were.
+func TestUnlockRefusedLeavesGoogleLogin(t *testing.T) {
+	opt := Options{AdminListen: freeAddr(t), AdminTokenSHA256: sha(adminToken), Container: true, Audit: io.Discard, AuditName: "test"}
+	in, err := New(opt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(in.Close)
+	x := &inst{t: t, in: in, admin: in.AdminHandler()}
+	key := newKey(t)
+	x.must("POST", "/create", map[string]any{"id": "person", "data_key": key, "listen": freeAddr(t)})
+	login := &googlelogin.Snapshot{Generation: strings.Repeat("c", 32), Account: "person@example.test", Project: "owned-project-1", Ready: true,
+		Files: map[string][]byte{"credentials.db": []byte("synthetic-credential")}}
+	value, err := sealkey.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := sealedWith(t, in, func(s *State) { s.Google = login; s.Keys["OTHER"] = value })
+	accepted := sealedWith(t, in, func(s *State) { s.Google = login })
+	in.Close()
+
+	y, err := New(opt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(y.Close)
+	root := t.TempDir()
+	if err := os.Chmod(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	y.google = googlelogin.NewAt(root, y.saveGoogle)
+	dir := filepath.Join(root, login.Generation)
+	marker := filepath.Join(dir, "marker")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(marker, []byte("left by the last login"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	yx := &inst{t: t, in: y, admin: y.AdminHandler()}
+	code, out := yx.call("POST", "/unlock", map[string]any{"data_key": key, "state": refused})
+	if msg, _ := out["error"].(string); code != http.StatusBadRequest || !strings.Contains(msg, "key OTHER: a seal key value is not stored in an instance") {
+		t.Fatalf("unlock with a seal value: %d %v", code, out)
+	}
+	entries, err := os.ReadDir(dir)
+	if raw, _ := os.ReadFile(marker); err != nil || len(entries) != 1 || string(raw) != "left by the last login" {
+		t.Fatalf("a refused unlock changed the Google login files: %v %v", entries, err)
+	}
+	// The same login in a state unlock accepts is restored there.
+	yx.must("POST", "/unlock", map[string]any{"data_key": key, "state": accepted})
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("restored login kept the old file: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "configurations", "config_default")); err != nil {
+		t.Fatalf("login not restored: %v", err)
+	}
 }

@@ -21,7 +21,10 @@ import (
 	"github.com/gitmoot/keyring/internal/fileutil"
 )
 
-var namePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[a-z0-9_]{1,32})?$`)
+// MaxPartLen is the longest part a name may have ("KEY.<part>").
+const MaxPartLen = 32
+
+var namePattern = regexp.MustCompile(fmt.Sprintf(`^[A-Za-z_][A-Za-z0-9_]*(\.[a-z0-9_]{1,%d})?$`, MaxPartLen))
 
 // ValidName reports whether name can be a key name: an env-style identifier,
 // optionally with one ".part" for one of several values of the same key
@@ -38,7 +41,7 @@ func SplitPart(name string) (key, part string) {
 // ValidPart reports whether part can name one value of a key.
 func ValidPart(part string) bool { return partPattern.MatchString(part) }
 
-var partPattern = regexp.MustCompile(`^[a-z0-9_]{1,32}$`)
+var partPattern = regexp.MustCompile(fmt.Sprintf(`^[a-z0-9_]{1,%d}$`, MaxPartLen))
 
 // Load returns every key in the store. A missing file is an empty store. A
 // file other users can read or write is refused: fix its mode first.
@@ -112,7 +115,7 @@ func SetChecked(path string, values map[string]string, check func(map[string]str
 			return nil, errors.New("empty value")
 		}
 	}
-	return update(path, func(keys map[string]string) error {
+	return Update(path, func(keys map[string]string) error {
 		maps.Copy(keys, values)
 		if check == nil {
 			return nil
@@ -124,7 +127,7 @@ func SetChecked(path string, values map[string]string, check func(map[string]str
 // Delete removes one key. Deleting a missing key is an error, so a typo is
 // not mistaken for a removal.
 func Delete(path, name string) error {
-	_, err := update(path, func(keys map[string]string) error {
+	_, err := Update(path, func(keys map[string]string) error {
 		if _, ok := keys[name]; !ok {
 			return fmt.Errorf("no key named %q", name)
 		}
@@ -147,7 +150,7 @@ func SetAll(path string, values map[string]string) error {
 
 // DeleteAll removes the named credentials together, including partial bundles.
 func DeleteAll(path string, names []string) error {
-	_, err := update(path, func(keys map[string]string) error {
+	_, err := Update(path, func(keys map[string]string) error {
 		for _, name := range names {
 			delete(keys, name)
 		}
@@ -161,7 +164,7 @@ func DeleteAll(path string, names []string) error {
 // added name may be (unless it is moved away in the same update): a move
 // never overwrites a value.
 func Move(path string, moves, add map[string]string) error {
-	_, err := update(path, func(keys map[string]string) error {
+	_, err := Update(path, func(keys map[string]string) error {
 		values := make(map[string]string, len(moves))
 		for from := range moves {
 			v, ok := keys[from]
@@ -199,10 +202,10 @@ func Move(path string, moves, add map[string]string) error {
 	return err
 }
 
-// update is every store write: under the store's lock it reads the store,
+// Update is every store write: under the store's lock it reads the store,
 // lets change edit the map (or refuse, writing nothing), writes that map and
 // returns it.
-func update(path string, change func(keys map[string]string) error) (map[string]string, error) {
+func Update(path string, change func(keys map[string]string) error) (map[string]string, error) {
 	unlock, err := lock(path)
 	if err != nil {
 		return nil, err

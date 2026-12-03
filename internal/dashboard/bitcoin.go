@@ -11,6 +11,7 @@ import (
 
 	"github.com/gitmoot/keyring/internal/bitcoin"
 	"github.com/gitmoot/keyring/internal/policy"
+	"github.com/gitmoot/keyring/internal/seal"
 	"github.com/gitmoot/keyring/internal/server"
 	"github.com/gitmoot/keyring/internal/store"
 )
@@ -24,17 +25,21 @@ import (
 // (rules "notify") is never shown either: it goes to the notice channel only.
 
 // neverShown reports whether row's values must never be shown, with what may
-// be said about the first one that is a bitcoin key.
+// be said about the first one that is a bitcoin key. Seal keys (#221) are
+// never shown either: the key of a seal service, or any value that is one.
 func neverShown(cfg *policy.Config, row keyRow, keys map[string]string) (*bitcoin.Info, bool) {
 	never := row.Name == cfg.NotifyTokenKey()
 	for _, svc := range cfg.Services {
-		if base, _ := store.SplitPart(svc.Key); base == row.Name && svc.Auth == policy.AuthBitcoinPSBTSign {
+		if base, _ := store.SplitPart(svc.Key); base == row.Name && (svc.Auth == policy.AuthBitcoinPSBTSign || svc.Auth == policy.AuthAESGCMSeal) {
 			never = true
 		}
 	}
 	for _, full := range row.valueNames() {
 		if info, ok := bitcoin.Inspect(keys[full]); ok {
 			return &info, true
+		}
+		if seal.IsKey(keys[full]) {
+			never = true
 		}
 	}
 	return nil, never

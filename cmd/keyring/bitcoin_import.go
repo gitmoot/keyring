@@ -59,7 +59,7 @@ func bitcoinImport(configPath, storePath, network, name string, stdin io.Reader,
 	if err := checkBitcoinValue(configPath, storePath, name, value); err != nil {
 		return err
 	}
-	if err := store.Set(storePath, name, value); err != nil {
+	if err := setKey(storePath, name, value); err != nil {
 		return err
 	}
 	fmt.Fprintf(stdout, "stored %s\nfingerprint: %s\nnetwork:     %s\nkind:        %s\nfirst receive addresses (check them in your wallet):\n", name, d.Fingerprint, d.Network, d.Kind)
@@ -71,10 +71,11 @@ func bitcoinImport(configPath, storePath, network, name string, stdin io.Reader,
 
 // checkBitcoinValue refuses to store value as name when it is a Bitcoin key
 // that a service other than a Bitcoin signing service in the settings of
-// configPath would then use (policy.CheckAddedBitcoinKeys): a proxy service
+// configPath would then use (policy.CheckAddedStoredKeys): a proxy service
 // would send it upstream, and the keyring could only refuse those calls.
 // Without the settings that cannot be checked, so a Bitcoin key needs
-// configPath. A raw BIP39 seed phrase is never stored directly.
+// configPath. A raw BIP39 seed phrase is never stored directly; a value
+// holding a seal key is refused by setKey, the one check for every CLI write.
 func checkBitcoinValue(configPath, storePath, name, value string) error {
 	if bitcoin.IsMnemonic(value) {
 		return errors.New("seed phrases are converted on import and never stored directly; use keyring bitcoin-import --network mainnet|regtest|testnet|signet")
@@ -95,5 +96,5 @@ func checkBitcoinValue(configPath, storePath, name, value string) error {
 			keys[k] = v
 		}
 	}
-	return cfg.CheckAddedBitcoinKeys(keys, cfg.AccessList, before)
+	return cfg.CheckAddedStoredKeys(keys, cfg.AccessList, before)
 }

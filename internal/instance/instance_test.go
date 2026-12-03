@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/gitmoot/keyring/internal/bitcoin/bitcointest"
+	sealkey "github.com/gitmoot/keyring/internal/seal"
 )
 
 const adminToken = "supervisor-admin-token"
@@ -449,6 +450,66 @@ func TestRefusedChangesLeaveTheStateAlone(t *testing.T) {
 		t.Fatal("state file changed by a refused create")
 	}
 	y.must("POST", "/unlock", map[string]any{"data_key": key})
+}
+
+// Seal services are host mode only (#221): an instance refuses an
+// aes-gcm-seal service, and any key value carrying a seal key, whole or
+// inside a longer value.
+func TestSealIsHostModeOnly(t *testing.T) {
+	up := upstreamEcho(t)
+	statePath := filepath.Join(t.TempDir(), "state.sealed")
+	x := newInst(t, statePath)
+	x.setUp("dana", newKey(t), up.URL, "dana-value")
+	before := stateBlob(t, x)
+
+	code, out := x.call("PUT", "/services/names", map[string]any{"key": "SEAL", "auth": "aes-gcm-seal"})
+	if msg, _ := out["error"].(string); code != http.StatusBadRequest || !strings.Contains(msg, "aes-gcm-seal services are not available in instance mode") {
+		t.Fatalf("seal service in an instance: %d %v", code, out)
+	}
+	value, err := sealkey.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []string{value, `{"token":"` + value + `"}`, sealkey.Prefix + "not-a-key"} {
+		code, out := x.call("PUT", "/keys/OTHER", map[string]any{"value": v})
+		if msg, _ := out["error"].(string); code != http.StatusBadRequest || !strings.Contains(msg, "seal services are host mode only") {
+			t.Fatalf("seal value %q in an instance: %d %v", v, code, out)
+		}
+	}
+	if err := (instanceKeys{x.in}).Set("OTHER", value); err == nil {
+		t.Fatal("consent link stored a seal value")
+	}
+	if !bytes.Equal(stateBlob(t, x), before) {
+		t.Fatal("state changed by a refused seal change")
+	}
+}
+
+// A restored state holding a seal key, whole or inside a longer value, is
+// refused by /unlock: the instance stays locked.
+func TestUnlockRefusesSealValue(t *testing.T) {
+	up := upstreamEcho(t)
+	value, err := sealkey.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	x := newInst(t, "")
+	key := newKey(t)
+	x.setUp("fern", key, up.URL, "fern-value")
+	var blobs []string
+	for _, v := range []string{value, `{"token":"` + value + `"}`} {
+		blobs = append(blobs, sealedWith(t, x.in, func(s *State) { s.Keys["OTHER"] = v }))
+	}
+	x.in.Close()
+	for i, blob := range blobs {
+		y := newInst(t, "")
+		code, out := y.call("POST", "/unlock", map[string]any{"data_key": key, "state": blob})
+		if msg, _ := out["error"].(string); code != http.StatusBadRequest || !strings.Contains(msg, "key OTHER: a seal key value is not stored in an instance") || strings.Contains(msg, value) {
+			t.Fatalf("unlock %d with a seal value: %d %v", i, code, out)
+		}
+		if _, out := y.call("GET", "/status", nil); out["unlocked"] != false {
+			t.Fatalf("unlocked with a seal value: %v", out)
+		}
+	}
 }
 
 func TestNetworkMoveRebindsTheProxy(t *testing.T) {

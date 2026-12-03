@@ -24,6 +24,7 @@ import (
 	"github.com/gitmoot/keyring/internal/fileutil"
 	"github.com/gitmoot/keyring/internal/googlelogin"
 	"github.com/gitmoot/keyring/internal/policy"
+	sealkey "github.com/gitmoot/keyring/internal/seal"
 	"github.com/gitmoot/keyring/internal/server"
 	"github.com/gitmoot/keyring/internal/store"
 )
@@ -70,10 +71,10 @@ type Instance struct {
 	google    *googlelogin.Controller // fixed at construction for container mode
 	listeners map[string]*running
 	wiped     chan struct{}
-	// bitcoinUses are the bitcoinKeyUses of state. A change may keep one
+	// bitcoinUses are the storedKeyUses of state. A change may keep one
 	// that came with the state it unlocked, never add one: it is refused
 	// at request time and shown as failing until the owner fixes it.
-	bitcoinUses []policy.BitcoinKeyError
+	bitcoinUses []policy.StoredKeyError
 }
 
 type running struct {
@@ -258,7 +259,10 @@ func badRequest(format string, args ...any) error {
 
 // commit makes next the state in use, sealed with key: it validates next,
 // opens any new listeners, writes the sealed state, swaps it into the proxy
-// and closes listeners no longer used. On any error nothing changes.
+// and closes listeners no longer used. On any error nothing changes, but
+// for a state being loaded (/create, /unlock): its Google login files are
+// restored once it is validated and sealed, before the listeners open, and
+// a listener or the state file failing afterwards leaves them restored.
 //
 // A change that would have anything but a Bitcoin signing service send a
 // stored Bitcoin key is refused. A state unlocked with such a use is still
@@ -271,16 +275,21 @@ func (in *Instance) commit(next *State, key []byte) error {
 	if err != nil {
 		return badRequest("%v", err)
 	}
-	uses := next.bitcoinKeyUses(cfg)
+	uses := next.storedKeyUses(cfg)
 	loading := in.state == nil
 	if !loading {
-		if err := policy.AddedBitcoinKeyUse(uses, next.Keys, in.bitcoinUses, in.state.Keys); err != nil {
+		if err := policy.AddedStoredKeyUse(uses, next.Keys, in.bitcoinUses, in.state.Keys); err != nil {
 			return badRequest("%v", err)
 		}
 	}
 	sealed, err := seal(next, key)
 	if err != nil {
 		return err
+	}
+	if loading && in.google != nil {
+		if err := in.google.Restore(next.Google); err != nil {
+			return badRequest("cannot restore private Google login")
+		}
 	}
 	if in.proxy == nil {
 		in.proxy = server.New(cfg, next.Keys, in.opt.Audit)
@@ -366,6 +375,9 @@ func (k instanceKeys) Load() (map[string]string, error) {
 }
 
 func (k instanceKeys) Set(name, value string) error {
+	if err := refuseSealValue(value); err != nil {
+		return err
+	}
 	_, err := k.in.changeBindings(name, func(s *State) error { s.Keys[name] = value; return nil })
 	return err
 }
@@ -376,6 +388,11 @@ func (k instanceKeys) Delete(name string) error {
 }
 
 func (k instanceKeys) SetAll(values map[string]string) error {
+	for _, value := range values {
+		if err := refuseSealValue(value); err != nil {
+			return err
+		}
+	}
 	_, err := k.in.changeMatchingBindings(func(name string) bool { _, exists := values[name]; return exists }, func(s *State) error {
 		for name, value := range values {
 			s.Keys[name] = value
@@ -393,6 +410,15 @@ func (k instanceKeys) DeleteAll(names []string) error {
 		return nil
 	})
 	return err
+}
+
+// refuseSealValue refuses a key value that carries a seal key anywhere in
+// it: seal services are host mode only, so an instance never holds one.
+func refuseSealValue(value string) error {
+	if strings.Contains(value, sealkey.Prefix) {
+		return badRequest("a seal key value is not stored in an instance: seal services are host mode only")
+	}
+	return nil
 }
 
 // ---- admin API ----
@@ -578,12 +604,6 @@ func (in *Instance) unlock(w http.ResponseWriter, r *http.Request) {
 		in.writeAudit("unlock_refused", nil)
 		writeError(w, &httpError{http.StatusForbidden, err.Error()})
 		return
-	}
-	if in.google != nil {
-		if err := in.google.Restore(s.Google); err != nil {
-			writeError(w, badRequest("cannot restore private Google login"))
-			return
-		}
 	}
 	if err := in.commit(s, key); err != nil {
 		writeError(w, err)
@@ -833,6 +853,10 @@ func (in *Instance) putKey(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Value == "" || len(req.Value) > 64<<10 {
 		writeError(w, badRequest("value: 1 byte to 64 KiB"))
+		return
+	}
+	if err := refuseSealValue(req.Value); err != nil {
+		writeError(w, err)
 		return
 	}
 	v, err := in.changeBindings(name, func(s *State) error { s.Keys[name] = req.Value; return nil })

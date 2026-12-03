@@ -33,6 +33,7 @@ import (
 	"github.com/gitmoot/keyring/internal/fileutil"
 	"github.com/gitmoot/keyring/internal/policy"
 	"github.com/gitmoot/keyring/internal/requests"
+	"github.com/gitmoot/keyring/internal/seal"
 	"github.com/gitmoot/keyring/internal/server"
 	"github.com/gitmoot/keyring/internal/store"
 )
@@ -212,20 +213,26 @@ func valueOrder(meta map[string]KeyMeta) map[string][]string {
 // the start, and a dashboard change must not roll that back.
 func (b *Backend) rules() policy.Rules { return b.Proxy.Config().Rules }
 
-// diskConfig is the settings a reload would load: the running rules and the
-// access file on disk, validated. Validate stores parsed forms in the
-// consent settings, so they get their own copy: the running ones are read
-// by consent requests without b.Mu.
-func (b *Backend) diskConfig() (*policy.Config, error) {
-	access, err := policy.LoadAccess(b.rules().AccessFile)
-	if err != nil {
-		return nil, err
-	}
+// ownRules is a copy of the running rules a change may validate: Validate
+// stores parsed forms in the consent settings, so the copy has its own;
+// the running ones are read by consent requests without b.Mu.
+func (b *Backend) ownRules() policy.Rules {
 	rules := b.rules()
 	if rules.Consent != nil {
 		consent := *rules.Consent
 		rules.Consent = &consent
 	}
+	return rules
+}
+
+// diskConfig is the settings a reload would load: the running rules (their
+// own copy, ownRules) and the access file on disk, validated.
+func (b *Backend) diskConfig() (*policy.Config, error) {
+	access, err := policy.LoadAccess(b.rules().AccessFile)
+	if err != nil {
+		return nil, err
+	}
+	rules := b.ownRules()
 	cfg := &policy.Config{Rules: rules, AccessList: access}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -259,6 +266,7 @@ func Register(b *Backend) {
 	a.Handle("POST /keys/{name}/label", b.labelValue)
 	a.Handle("POST /keys/{name}/move-up", b.moveValueUp)
 	registerServices(b)
+	registerSeal(b)
 	registerProjects(b)
 	registerActivity(b)
 	registerAccess(b)
@@ -431,13 +439,17 @@ func readMeta(path string) (map[string]KeyMeta, error) {
 	return meta, nil
 }
 
-// saveMeta writes the key notes and gives the proxy the value order in them.
+// saveMeta writes the key notes and gives the proxy the value order in them,
+// inside the seal fence: a new order can retire a seal value from use.
+// Never call it inside another SealFence.
 func (b *Backend) saveMeta(meta map[string]KeyMeta) error {
-	if err := writeMeta(b.MetaPath, meta); err != nil {
-		return err
-	}
-	b.Proxy.SetValueOrder(valueOrder(meta))
-	return nil
+	return b.Proxy.SealFence(func() error {
+		if err := writeMeta(b.MetaPath, meta); err != nil {
+			return err
+		}
+		b.Proxy.SetValueOrder(valueOrder(meta))
+		return nil
+	})
 }
 
 // writeMeta writes the key notes at path, replacing the file atomically.
@@ -1025,6 +1037,9 @@ func checkValue(raw string) (string, error) {
 	if !server.HeaderSafe(v) {
 		return "", errValueControl
 	}
+	if strings.Contains(v, seal.Prefix) {
+		return "", errSealPasted
+	}
 	return v, nil
 }
 
@@ -1097,6 +1112,9 @@ func readRows(r *http.Request) ([]valueRow, string) {
 			what := "the value"
 			if rows[i].Name != "" {
 				what = "the value for " + rows[i].Name
+			}
+			if errors.Is(err, errSealPasted) {
+				return nil, keyEditErrors["seal-pasted"]
 			}
 			if errors.Is(err, errValueControl) {
 				return nil, "The" + strings.TrimPrefix(what, "the") + " has a line break or control character inside it. Paste only the key itself."
@@ -1220,7 +1238,7 @@ func (b *Backend) addKey(w http.ResponseWriter, r *http.Request, sid string) {
 	// A service may wait for this name already: no service but a Bitcoin
 	// signing service may get a Bitcoin key.
 	maps.Copy(keys, values)
-	if err := b.Proxy.CheckBitcoinChange(b.Proxy.Config().AccessList, keys); err != nil {
+	if err := b.Proxy.CheckStoredKeyChange(b.Proxy.Config().AccessList, keys); err != nil {
 		b.renderNewKey(w, sid, http.StatusBadRequest, name, err.Error())
 		return
 	}
@@ -1572,6 +1590,10 @@ func (b *Backend) connectKey(w http.ResponseWriter, r *http.Request, sid string)
 		again(http.StatusBadRequest, formProblem)
 		return
 	}
+	if f.Auth == policy.AuthAESGCMSeal {
+		again(http.StatusBadRequest, "A seal service makes its own keys: create it under Add key, Seal service. Nothing was saved.")
+		return
+	}
 	if f.Service == "" {
 		again(http.StatusBadRequest, "Name the service.")
 		return
@@ -1763,11 +1785,19 @@ func (b *Backend) renderKey(w http.ResponseWriter, r *http.Request, sid string, 
 	} else if hasSole && info != nil {
 		noticeFP = info.Fingerprint
 	}
+	// A seal key's plain value is never a seal key: the removal form offers
+	// it so a key that fails closed can be repaired.
+	isSeal := b.sealKey(values, name)
+	sealBare := ""
+	if isSeal && row.baseStored && len(row.Parts) > 0 {
+		sealBare = name
+	}
 	b.render(w, status, "key", sid, map[string]any{
 		"Row": row, "Meta": meta[name], "Testable": b.testService(b.Proxy.Config(), name) != "",
 		"Notice": r.URL.Query().Get("done"), "NoticeFingerprint": noticeFP, "Error": r.URL.Query().Get("error"), "EditError": b.keyEditError(r.URL.Query()), "ConnectError": msg,
 		"Connect": f, "Presets": presetOptions(), "Bitcoin": info, "NeverShown": never, "NoticeToken": name == b.Proxy.Config().NotifyTokenKey(),
-		"BitcoinForm": btc, "BitcoinKeyPart": btcPart, "BitcoinReplace": btcReplace,
+		"BitcoinForm": btc, "BitcoinKeyPart": btcPart, "BitcoinReplace": btcReplace, "SealService": b.Proxy.Config().SealKeyOf(name),
+		"SealHeld": isSeal, "SealBare": sealBare,
 	})
 }
 
@@ -1966,6 +1996,11 @@ func (b *Backend) replaceKey(w http.ResponseWriter, r *http.Request, sid string)
 		b.fail(w, sid, err)
 		return
 	}
+	// A seal key's values come from the keyring only, whatever names it.
+	if b.sealKey(keys, name) {
+		http.Redirect(w, r, "/keys/"+name+"?error=seal-edit", http.StatusSeeOther)
+		return
+	}
 	existingInfo, isExistingBitcoin := bitcoin.Inspect(keys[target])
 	isTargetBitcoinSvc := false
 	svcNet := ""
@@ -2011,8 +2046,11 @@ func (b *Backend) replaceKey(w http.ResponseWriter, r *http.Request, sid string)
 		v, valErr := checkValue(raw)
 		if valErr != nil {
 			code := "value"
-			if errors.Is(valErr, errValueControl) {
+			switch {
+			case errors.Is(valErr, errValueControl):
 				code = "value-control"
+			case errors.Is(valErr, errSealPasted):
+				code = "seal-pasted"
 			}
 			http.Redirect(w, r, "/keys/"+name+"?error="+code, http.StatusSeeOther)
 			return
@@ -2020,7 +2058,7 @@ func (b *Backend) replaceKey(w http.ResponseWriter, r *http.Request, sid string)
 		value = v
 	}
 	keys[target] = value
-	if refusedBitcoinKey(w, r, name, b.Proxy.CheckBitcoinChange(cfg.AccessList, keys)) {
+	if refusedStoredKey(w, r, name, b.Proxy.CheckStoredKeyChange(cfg.AccessList, keys)) {
 		return
 	}
 	for _, svcName := range targetBitcoinSvcs {
@@ -2122,8 +2160,17 @@ func (b *Backend) deleteKey(w http.ResponseWriter, r *http.Request, sid string) 
 		http.Redirect(w, r, "/keys/"+name+"?error=no-value", http.StatusSeeOther)
 		return
 	}
+	// Deleting a key that holds seal values makes every ciphertext under
+	// them unreadable for good, as removing one value does.
+	isSeal := b.Proxy.Config().SealKeyOf(name) != "" || sealHeld(keys, name)
+	if isSeal && r.PostFormValue("confirm_seal") != "yes" {
+		http.Redirect(w, r, "/keys/"+name+"?error=seal-delete-confirm", http.StatusSeeOther)
+		return
+	}
 	ofKey := func(k string) bool { b, _ := store.SplitPart(k); return b == name }
 	var removed []string
+	var removedSeal []string
+	var purgeErr error
 	if complete {
 		next, err := policy.LoadAccess(b.rules().AccessFile)
 		if err != nil {
@@ -2133,6 +2180,9 @@ func (b *Backend) deleteKey(w http.ResponseWriter, r *http.Request, sid string) 
 		for service, svc := range next.Services {
 			if slices.ContainsFunc(svc.KeyNames(), ofKey) {
 				removed = append(removed, service)
+				if svc.Auth == policy.AuthAESGCMSeal {
+					removedSeal = append(removedSeal, service)
+				}
 				delete(next.Services, service)
 				for _, role := range next.Roles {
 					delete(role.Access, service)
@@ -2151,16 +2201,28 @@ func (b *Backend) deleteKey(w http.ResponseWriter, r *http.Request, sid string) 
 			return
 		}
 		b.Admin.Audit("services_removed", sid, map[string]any{"key": name, "services": removed})
+		// Dropped once access is applied: no reveal is kept for these
+		// services after this (the proxy checks the running access under
+		// the same lock). A failed save does not stop the deletion: the
+		// reveals left are listed on the Agents page to mark done.
+		purgeErr = b.dropSealReveals(removedSeal)
 	}
-	for _, kn := range stored {
-		if err := store.Delete(b.StorePath, kn); err != nil {
-			b.fail(w, sid, err)
-			return
+	// Fenced: once the values are gone, no seal call still answers with
+	// them.
+	if err := b.Proxy.SealFence(func() error {
+		for _, kn := range stored {
+			if err := store.Delete(b.StorePath, kn); err != nil {
+				return err
+			}
+			delete(keys, kn)
 		}
-		delete(keys, kn)
+		// Dropping metadata must not keep the deleted value live in the proxy.
+		b.Proxy.Swap(b.Proxy.Config(), keys)
+		return nil
+	}); err != nil {
+		b.fail(w, sid, err)
+		return
 	}
-	// Dropping metadata must not keep the deleted value live in the proxy.
-	b.Proxy.Swap(b.Proxy.Config(), keys)
 	meta, err := b.loadMeta()
 	if err == nil {
 		delete(meta, name)
@@ -2174,6 +2236,10 @@ func (b *Backend) deleteKey(w http.ResponseWriter, r *http.Request, sid string) 
 		return
 	}
 	b.Admin.Audit("key_deleted", sid, map[string]any{"key": name})
+	if purgeErr != nil {
+		http.Redirect(w, r, "/access?error=seal-orphans-left#seal-orphans", http.StatusSeeOther)
+		return
+	}
 	http.Redirect(w, r, "/keys?done=deleted", http.StatusSeeOther)
 }
 
