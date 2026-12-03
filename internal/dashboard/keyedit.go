@@ -46,6 +46,7 @@ var keyEditErrors = map[string]string{
 	"not-seal-key":         "{service} is a seal service: its key holds only seal keys the keyring generated, and {value} would not be one. Use Rotate on the service's page for a new seal key. Nothing was saved.",
 	"seal-pasted":          "A seal key is never typed or pasted: the keyring generates seal keys (create a seal service, or use Rotate on its page). Nothing was saved.",
 	"seal-rename":          "Seal keys and their values keep their names: every ciphertext names its value (key_id). Nothing was saved.",
+	"seal-edit":            "This key holds seal keys: the keyring generates them, so its values are never added or replaced here. Use Rotate on its seal service's page for a new seal key. Nothing was saved.",
 	"seal-remove-confirm":  "Removing a seal value makes every ciphertext under it unreadable: rewrap them first, then tick the box to confirm. Nothing was removed.",
 	"seal-delete-confirm":  "This key holds seal keys: deleting it makes every ciphertext under them unreadable. Tick the box to confirm. Nothing was deleted.",
 }
@@ -126,14 +127,14 @@ func redirectSeedError(w http.ResponseWriter, r *http.Request, name string, err 
 }
 
 // refusedBitcoinKey sends the browser back to key name's page with the
-// message for err when it is a *policy.BitcoinKeyError (a Bitcoin or seal
+// message for err when it is a *policy.StoredKeyError (a Bitcoin or seal
 // key where it may not be) or errSealRename, and reports whether it did.
 func refusedBitcoinKey(w http.ResponseWriter, r *http.Request, name string, err error) bool {
 	if errors.Is(err, errSealRename) {
 		http.Redirect(w, r, "/keys/"+name+"?error=seal-rename", http.StatusSeeOther)
 		return true
 	}
-	var refused *policy.BitcoinKeyError
+	var refused *policy.StoredKeyError
 	if !errors.As(err, &refused) {
 		return false
 	}
@@ -197,7 +198,7 @@ func renameRefs(access *policy.AccessList, moves map[string]string) []string {
 // (name -> value), points every service reference at the new names and
 // applies notes to the key notes, which hold each key's value order; it
 // returns the services changed. The new access list, and the keys it puts
-// in force (a *policy.BitcoinKeyError if a service other than a Bitcoin
+// in force (a *policy.StoredKeyError if a service other than a Bitcoin
 // signing service would use a Bitcoin key), are checked before anything is
 // written. The key notes are written first. When no service
 // reference moves, the store then changes in one atomic write. Otherwise
@@ -214,8 +215,14 @@ func (b *Backend) moveValues(moves, add map[string]string, notes func(meta map[s
 		return nil, err
 	}
 	// A ciphertext names its seal value (key_id): seal values never move.
+	// The stored values decide, so a seal key no service names is held too.
+	keys, err := store.Load(b.StorePath)
+	if err != nil {
+		return nil, err
+	}
 	for from := range moves {
-		if b.Proxy.Config().SealKeyOf(from) != "" || next.SealKeyOf(from) != "" {
+		base, _ := store.SplitPart(from)
+		if b.sealKey(keys, base) || next.SealKeyOf(from) != "" {
 			return nil, errSealRename
 		}
 	}
@@ -224,10 +231,6 @@ func (b *Backend) moveValues(moves, add map[string]string, notes func(meta map[s
 		if err := (&policy.Config{Rules: b.rules(), AccessList: next}).Validate(); err != nil {
 			return nil, err
 		}
-	}
-	keys, err := store.Load(b.StorePath)
-	if err != nil {
-		return nil, err
 	}
 	stored := map[string]string{}
 	put := maps.Clone(add)
@@ -251,7 +254,7 @@ func (b *Backend) moveValues(moves, add map[string]string, notes func(meta map[s
 	if len(services) > 0 {
 		inForce = next
 	}
-	if err := b.Proxy.CheckBitcoinChange(inForce, after); err != nil {
+	if err := b.Proxy.CheckStoredKeyChange(inForce, after); err != nil {
 		return nil, err
 	}
 	before, err := b.loadMeta()
@@ -383,6 +386,13 @@ func (b *Backend) addValue(w http.ResponseWriter, r *http.Request, sid string) {
 	}
 	if bitcoin.IsMnemonic(raw) {
 		back("seed-phrase")
+		return
+	}
+	if keys, err := store.Load(b.StorePath); err != nil {
+		b.fail(w, sid, err)
+		return
+	} else if b.sealKey(keys, name) {
+		back("seal-edit")
 		return
 	}
 	switch {
@@ -620,12 +630,22 @@ func (b *Backend) removeValue(w http.ResponseWriter, r *http.Request, sid string
 	if !ok {
 		return
 	}
+	keys, err := store.Load(b.StorePath)
+	if err != nil {
+		b.fail(w, sid, err)
+		return
+	}
+	cfg := b.Proxy.Config()
+	isSeal := b.sealKey(keys, name)
+	// Under a seal key, "-" is its plain value: never a seal key (those
+	// are numbered), so removing it repairs a key that fails closed.
+	bare := isSeal && part == "-" && row.baseStored
 	if len(row.Parts) == 0 {
 		back("value-only")
 		return
 	}
 	i := partIndex(row, part)
-	if i < 0 || !row.Parts[i].HasValue {
+	if !bare && (i < 0 || !row.Parts[i].HasValue) {
 		back("value-unknown")
 		return
 	}
@@ -640,21 +660,23 @@ func (b *Backend) removeValue(w http.ResponseWriter, r *http.Request, sid string
 		return
 	}
 	full := name + "." + part
-	cfg := b.Proxy.Config()
-	if cfg.SealKeyOf(full) != "" && r.PostFormValue("confirm_seal") != "yes" {
+	if bare {
+		full = name
+	}
+	if isSeal && r.PostFormValue("confirm_seal") != "yes" {
 		back("seal-remove-confirm")
 		return
 	}
 	for _, sname := range sortedNames(cfg.Services) {
-		if slices.Contains(cfg.Services[sname].KeyNames(), full) {
+		svc := cfg.Services[sname]
+		// A seal service names its key, not one value of it.
+		if bare && svc.Auth == policy.AuthAESGCMSeal {
+			continue
+		}
+		if slices.Contains(svc.KeyNames(), full) {
 			http.Redirect(w, r, "/keys/"+name+"?"+url.Values{"error": {"value-used"}, "service": {sname}}.Encode(), http.StatusSeeOther)
 			return
 		}
-	}
-	keys, err := store.Load(b.StorePath)
-	if err != nil {
-		b.fail(w, sid, err)
-		return
 	}
 	if err := store.Delete(b.StorePath, full); err != nil {
 		b.fail(w, sid, err)
@@ -662,6 +684,11 @@ func (b *Backend) removeValue(w http.ResponseWriter, r *http.Request, sid string
 	}
 	delete(keys, full)
 	b.Proxy.Swap(cfg, keys)
+	if bare {
+		b.Admin.Audit("key_value_removed", sid, map[string]any{"key": full})
+		http.Redirect(w, r, "/keys/"+name+"?done=value-removed", http.StatusSeeOther)
+		return
+	}
 	if meta, err := b.loadMeta(); err == nil {
 		delete(meta, full)
 		m := meta[name]

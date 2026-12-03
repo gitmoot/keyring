@@ -12,8 +12,10 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"strings"
 	"unicode"
@@ -63,6 +65,27 @@ func Generate() (string, error) {
 		return "", err
 	}
 	return Prefix + base64.StdEncoding.EncodeToString(key), nil
+}
+
+// KeyIDSuffixLen is how much KeyID adds to a value's store name: "~" and
+// 16 hex digits.
+const KeyIDSuffixLen = 1 + 16
+
+// KeyID is the key_id ciphertexts under value carry: its store name, "~"
+// and the first 8 bytes, in hex, of SHA-256("keyring-seal-id-v1" || key
+// bytes). A value made again under the same name gets another key_id, so a
+// ciphertext's key_id never names a newer key. "" when value is not a seal
+// key.
+func KeyID(name, value string) string {
+	key, ok := keyBytes(value)
+	if !ok {
+		return ""
+	}
+	h := sha256.New()
+	h.Write([]byte("keyring-seal-id-v1"))
+	h.Write(key)
+	clear(key)
+	return name + "~" + hex.EncodeToString(h.Sum(nil)[:8])
 }
 
 // NonceSize is the size of the random GCM nonce of every ciphertext.

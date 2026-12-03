@@ -258,6 +258,51 @@ func TestCreateUseRotateDelete(t *testing.T) {
 	}
 }
 
+// Delete stops serving before any file goes, removes a symlinked sidecar
+// as a link (its target untouched), and refuses a sidecar that is not a
+// regular file, leaving the state in place to delete again.
+func TestDeleteSidecarsSafely(t *testing.T) {
+	up := upstreamEcho(t)
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.sealed")
+	x := newInst(t, statePath)
+	listen, token := x.setUp("alice", newKey(t), up.URL, "alice-secret-value")
+
+	target := filepath.Join(t.TempDir(), "elsewhere.json")
+	if err := os.WriteFile(target, []byte("keep me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, server.SealCountsPath(statePath)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(server.SealRevealsPath(statePath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if code, _ := x.call("DELETE", "/instance", nil); code/100 == 2 {
+		t.Fatal("delete removed a sidecar that is a directory")
+	}
+	if _, err := os.Stat(statePath); err != nil {
+		t.Fatalf("state after a failed delete: %v", err)
+	}
+	if code, _ := proxyGet(t, listen, token, "/api/v1/x"); code != 0 {
+		t.Fatalf("proxy answers after a failed delete: %d", code)
+	}
+	if raw, err := os.ReadFile(target); err != nil || string(raw) != "keep me" {
+		t.Fatalf("symlink target: %q %v", raw, err)
+	}
+	if _, err := os.Lstat(server.SealCountsPath(statePath)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("symlinked sidecar after delete: %v", err)
+	}
+
+	if err := os.Remove(server.SealRevealsPath(statePath)); err != nil {
+		t.Fatal(err)
+	}
+	x.must("DELETE", "/instance", nil)
+	if _, err := os.Stat(statePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("state file after delete: %v", err)
+	}
+}
+
 func mustJSON(v any) string {
 	b, _ := json.Marshal(v)
 	return string(b)

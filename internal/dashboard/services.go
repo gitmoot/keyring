@@ -105,6 +105,13 @@ func (b *Backend) servicePage(w http.ResponseWriter, r *http.Request, sid string
 		b.notFound(w, sid)
 		return
 	}
+	// HEAD (which GET routes also answer) never opens a seal service's
+	// reveals: showing them decrypts and is audited, and HEAD shows nothing.
+	if r.Method == http.MethodHead && svc.Auth == policy.AuthAESGCMSeal {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		return
+	}
 	b.renderService(w, sid, http.StatusOK, formOf(name, svc), r.URL.Query().Get("done"), "", "")
 }
 

@@ -21,7 +21,10 @@ import (
 	"github.com/gitmoot/keyring/internal/fileutil"
 )
 
-var namePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[a-z0-9_]{1,32})?$`)
+// MaxPartLen is the longest part a name may have ("KEY.<part>").
+const MaxPartLen = 32
+
+var namePattern = regexp.MustCompile(fmt.Sprintf(`^[A-Za-z_][A-Za-z0-9_]*(\.[a-z0-9_]{1,%d})?$`, MaxPartLen))
 
 // ValidName reports whether name can be a key name: an env-style identifier,
 // optionally with one ".part" for one of several values of the same key
@@ -38,7 +41,7 @@ func SplitPart(name string) (key, part string) {
 // ValidPart reports whether part can name one value of a key.
 func ValidPart(part string) bool { return partPattern.MatchString(part) }
 
-var partPattern = regexp.MustCompile(`^[a-z0-9_]{1,32}$`)
+var partPattern = regexp.MustCompile(fmt.Sprintf(`^[a-z0-9_]{1,%d}$`, MaxPartLen))
 
 // Load returns every key in the store. A missing file is an empty store. A
 // file other users can read or write is refused: fix its mode first.

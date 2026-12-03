@@ -11,17 +11,31 @@ import (
 	"github.com/gitmoot/keyring/internal/store"
 )
 
-// keyring set never stores a seal key: the keyring generates them.
+// keyring set and set --file never store a seal key, wherever in the value
+// it is: the keyring generates them.
 func TestSetRefusesASealKey(t *testing.T) {
-	storePath := filepath.Join(t.TempDir(), "keys.json")
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "keys.json")
 	key, _ := seal.Generate()
-	for _, value := range []string{key, seal.Prefix + "anything"} {
+	file := filepath.Join(dir, "value.txt")
+	if err := os.WriteFile(file, []byte("Bearer "+key), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		args  []string
+		value string
+	}{
+		{[]string{"set", "--store", storePath, "NAMES.1"}, key},
+		{[]string{"set", "--store", storePath, "NAMES.1"}, seal.Prefix + "anything"},
+		{[]string{"set", "--store", storePath, "NAMES.1"}, "x" + key},
+		{[]string{"set", "--store", storePath, "--file", file, "OTHER"}, key},
+	} {
 		var out, errOut bytes.Buffer
-		code := run([]string{"set", "--store", storePath, "NAMES.1"}, strings.NewReader(value+"\n"), &out, &errOut)
+		code := run(c.args, strings.NewReader(c.value+"\n"), &out, &errOut)
 		if code == 0 || !strings.Contains(errOut.String(), "a seal key is never typed or pasted") {
-			t.Fatalf("exit %d: %s", code, errOut.String())
+			t.Fatalf("%v: exit %d: %s", c.args, code, errOut.String())
 		}
-		if strings.Contains(out.String()+errOut.String(), value) {
+		if strings.Contains(out.String()+errOut.String(), c.value) || strings.Contains(out.String()+errOut.String(), key) {
 			t.Fatal("the refusal repeats the value")
 		}
 		if names, _ := store.Names(storePath); len(names) != 0 {

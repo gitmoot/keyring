@@ -87,6 +87,43 @@ func sealRoute(path string) (service, op string) {
 func SealCountsPath(base string) string  { return base + ".seal-counts.json" }
 func SealRevealsPath(base string) string { return base + ".seal-reveals.json" }
 
+// sealIndex is a seal service's keys, found once per snapshot: ids are
+// their key_ids (seal.KeyID) in the key's list order (policy.SealValues),
+// the first the current one; names maps each key_id to its store name;
+// broken is the first value of its key that is not a seal key it may use
+// (policy.SealBroken), or "".
+type sealIndex struct {
+	ids    []string
+	names  map[string]string
+	broken string
+}
+
+// indexSeal indexes the keys of every seal service of config. It runs
+// whenever the keys or their order change, so encrypt always uses the
+// first key in the order in force.
+func indexSeal(config *policy.Config, keys map[string]string, order map[string][]string) map[string]sealIndex {
+	out := map[string]sealIndex{}
+	for name, svc := range config.Services {
+		if svc.Auth != policy.AuthAESGCMSeal {
+			continue
+		}
+		idx := sealIndex{names: map[string]string{}}
+		if broken := policy.SealBroken(svc, keys); len(broken) > 0 {
+			idx.broken = broken[0]
+		}
+		for _, value := range policy.SealValues(svc, keys, order[svc.Key]) {
+			id := seal.KeyID(value, keys[value])
+			if id == "" {
+				continue // listed in broken
+			}
+			idx.ids = append(idx.ids, id)
+			idx.names[id] = value
+		}
+		out[name] = idx
+	}
+	return out
+}
+
 // sealCall is a decoded seal request.
 type sealCall struct {
 	plaintext, candidate string
@@ -305,36 +342,38 @@ func (h *Handler) serveSeal(w http.ResponseWriter, r *http.Request, snap *snapsh
 			return
 		}
 	}
-	values := snap.sealValues[service]
+	idx := snap.seal[service]
 	unavailable := func(name string) {
 		h.refund(role, service, access.DailyRequests, start)
 		fail(http.StatusServiceUnavailable, "seal key unavailable: "+name+" is not a seal key the keyring generated under a number", sealNote(op, c, name, "unavailable"))
 	}
-	if len(values) == 0 {
+	if len(idx.ids) == 0 {
 		h.refund(role, service, access.DailyRequests, start)
 		fail(http.StatusServiceUnavailable, "seal key unavailable: "+svc.Key+" has no value; the owner generates one on the service's page", sealNote(op, c, "", "unavailable"))
 		return
 	}
 	// A damaged key set fails closed: no op runs while any value of the
 	// key is not a seal key it may use.
-	if broken := snap.sealBroken[service]; broken != "" {
-		unavailable(broken)
+	if idx.broken != "" {
+		unavailable(idx.broken)
 		return
 	}
-	current := values[0]
+	currentID := idx.ids[0]
+	current := idx.names[currentID]
 	var plain []byte
 	defer func() { clear(plain) }()
 	if op != policy.SealEncrypt {
-		if !slices.Contains(values, c.keyID) {
+		name, known := idx.names[c.keyID]
+		if !known {
 			fail(http.StatusUnprocessableEntity, "unknown key_id", sealNote(op, c, c.keyID, "unknown-key-id"))
 			return
 		}
-		if plain, err = seal.Open(snap.keys[c.keyID], service, c.aad, c.ct, c.nonce); err != nil {
+		rec.Key = name
+		if plain, err = seal.Open(snap.keys[name], service, c.aad, c.ct, c.nonce); err != nil {
 			fail(http.StatusUnprocessableEntity, "cannot open", sealNote(op, c, c.keyID, "cannot-open"))
 			return
 		}
 	}
-	rec.Key = c.keyID
 	switch op {
 	case policy.SealMatch:
 		matched := seal.Match(string(plain), c.candidate)
@@ -359,12 +398,12 @@ func (h *Handler) serveSeal(w http.ResponseWriter, r *http.Request, snap *snapsh
 		ct, nonce, err := seal.Encrypt(value, service, c.aad, text)
 		if err != nil {
 			h.refund(role, service, access.DailyRequests, start)
-			fail(http.StatusServiceUnavailable, "seal unavailable", sealNote(op, c, current, "failed"))
+			fail(http.StatusServiceUnavailable, "seal unavailable", sealNote(op, c, currentID, "failed"))
 			return
 		}
 		rec.Key = current
-		rec.Note = sealNote(op, c, current, "ok")
-		reply(http.StatusOK, map[string]string{"ct": base64.StdEncoding.EncodeToString(ct), "nonce": base64.StdEncoding.EncodeToString(nonce), "key_id": current})
+		rec.Note = sealNote(op, c, currentID, "ok")
+		reply(http.StatusOK, map[string]string{"ct": base64.StdEncoding.EncodeToString(ct), "nonce": base64.StdEncoding.EncodeToString(nonce), "key_id": currentID})
 	}
 }
 
@@ -396,6 +435,10 @@ type sealBook struct {
 	day                                   string
 	counts                                map[[3]string]int
 	reveals                               []SealReveal
+	// closed is set by CloseSeal: no seal state file is written after it.
+	// stop ends the pruner OpenSeal starts.
+	closed bool
+	stop   chan struct{}
 	// inbox is set once the owner's dashboard shows the reveals
 	// (ServeSealInbox); without it reveal is refused.
 	inbox atomic.Bool
@@ -404,6 +447,85 @@ type sealBook struct {
 // ServeSealInbox says the owner's dashboard shows this keyring's reveals.
 // Until it is called, reveal is refused: no one would see the plaintext.
 func (h *Handler) ServeSealInbox() { h.seal.inbox.Store(true) }
+
+// sealPruneEvery is how often a running keyring drops expired reveals.
+const sealPruneEvery = time.Hour
+
+// errSealClosed: CloseSeal was called; no seal state is written any more.
+var errSealClosed = errors.New("seal state is closed")
+
+// CloseSeal stops the reveal pruner and fences the seal state files: every
+// later write of them fails (a count, a reveal, a done). Call it before the
+// files are removed, so none is written again behind the removal.
+func (h *Handler) CloseSeal() {
+	b := &h.seal
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.closed = true
+	if b.stop != nil {
+		close(b.stop)
+		b.stop = nil
+	}
+}
+
+// pruneSealEvery drops expired reveals every interval until stop closes,
+// so none stays on disk past sealRevealDays while the keyring runs.
+func (h *Handler) pruneSealEvery(stop <-chan struct{}, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			h.pruneSeal()
+		}
+	}
+}
+
+// pruneSeal drops the reveals older than sealRevealDays and saves the rest.
+// Unsaved, they stay dropped in memory; the next save drops them on disk.
+func (h *Handler) pruneSeal() {
+	b := &h.seal
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.revealsPath == "" || b.revealsUnavailable || b.closed {
+		return
+	}
+	if b.prune(h.now()) {
+		_ = b.saveReveals()
+	}
+}
+
+// DropSealReveals removes every reveal of service, as when the service is
+// removed: its reveals would otherwise wait for a service that is gone.
+func (h *Handler) DropSealReveals(service string) error {
+	b := &h.seal
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	of := func(r SealReveal) bool { return r.Service == service }
+	if !slices.ContainsFunc(b.reveals, of) {
+		return nil
+	}
+	before := b.reveals
+	b.reveals = slices.DeleteFunc(slices.Clone(b.reveals), of)
+	if b.revealsPath != "" && !b.revealsUnavailable {
+		if err := b.saveReveals(); err != nil {
+			b.reveals = before
+			return errors.New("the reveals file could not be saved")
+		}
+	}
+	return nil
+}
+
+// write writes a seal state file unless CloseSeal was called; callers hold
+// b.mu.
+func (b *sealBook) write(path string, v any) error {
+	if b.closed {
+		return errSealClosed
+	}
+	return writeSealState(path, v)
+}
 
 type sealCountsFile struct {
 	Version int         `json:"version"`
@@ -469,6 +591,10 @@ func (h *Handler) OpenSeal(base string) error {
 			}
 		}
 	}
+	if b.stop == nil && !b.closed {
+		b.stop = make(chan struct{})
+		go h.pruneSealEvery(b.stop, sealPruneEvery)
+	}
 	return errors.Join(errs...)
 }
 
@@ -493,7 +619,9 @@ func readSealState(path, what string, v any) (bool, error) {
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
-	if dec.Decode(v) != nil {
+	// One JSON value and nothing after it: a file with more is not one
+	// this keyring wrote.
+	if dec.Decode(v) != nil || dec.Decode(&struct{}{}) != io.EOF {
 		return false, errors.New(what + " file is not valid")
 	}
 	return true, nil
@@ -539,7 +667,7 @@ func (b *sealBook) count(role, service, op string, limit int, now func() time.Ti
 	for k, n := range b.counts {
 		file.Counts = append(file.Counts, sealCount{Role: k[0], Service: k[1], Op: k[2], Count: n})
 	}
-	if err := writeSealState(b.countsPath, file); err != nil {
+	if err := b.write(b.countsPath, file); err != nil {
 		b.counts[k]--
 		return http.StatusServiceUnavailable, "the daily seal count could not be saved"
 	}
@@ -570,7 +698,7 @@ func (b *sealBook) saveReveals() error {
 	if reveals == nil {
 		reveals = []SealReveal{}
 	}
-	return writeSealState(b.revealsPath, sealRevealsFile{Version: 1, Reveals: reveals})
+	return b.write(b.revealsPath, sealRevealsFile{Version: 1, Reveals: reveals})
 }
 
 // errRevealInboxFull: sealRevealsMax reveals wait already, or one more
@@ -645,21 +773,22 @@ func (h *Handler) SealReveals(service string) ([]SealRevealView, error) {
 		}
 	}
 	b.mu.Unlock()
-	values := snap.sealValues[service]
+	names := snap.seal[service].names
 	views := make([]SealRevealView, 0, len(list))
 	for _, r := range list {
 		v := SealRevealView{SealReveal: r}
 		ct, errCT := base64.StdEncoding.DecodeString(r.CT)
 		nonce, errNonce := base64.StdEncoding.DecodeString(r.Nonce)
+		name, known := names[r.KeyID]
 		switch {
 		case !ok || svc.Auth != policy.AuthAESGCMSeal:
 			v.Problem = "the service is no longer a seal service"
-		case !slices.Contains(values, r.KeyID):
+		case !known:
 			v.Problem = "its key " + r.KeyID + " was removed"
 		case errCT != nil || errNonce != nil:
 			v.Problem = "cannot open"
 		default:
-			plain, err := seal.Open(snap.keys[r.KeyID], service, r.AAD, ct, nonce)
+			plain, err := seal.Open(snap.keys[name], service, r.AAD, ct, nonce)
 			if err != nil {
 				v.Problem = "cannot open"
 			} else {

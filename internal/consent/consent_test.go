@@ -19,6 +19,7 @@ import (
 	"github.com/gitmoot/keyring/internal/bitcoin/bitcointest"
 	"github.com/gitmoot/keyring/internal/googlelogin"
 	"github.com/gitmoot/keyring/internal/policy"
+	"github.com/gitmoot/keyring/internal/seal"
 )
 
 const (
@@ -330,6 +331,29 @@ func TestValueLinkIsSingleUseAndBoundToItsService(t *testing.T) {
 	}
 	if strings.Contains(e.audit.String(), "proxy-secret-value") || strings.Contains(e.audit.String(), strings.TrimPrefix(path, "/p/alice/c/")) {
 		t.Fatalf("audit log holds the value or the link:\n%s", e.audit)
+	}
+}
+
+// A value holding a seal key anywhere is refused before the link is used:
+// the form comes back and the link still works.
+func TestValueLinkRefusesSealKey(t *testing.T) {
+	e := newEnv(t)
+	path := e.link("proxy")
+	key, err := seal.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []string{key, "Bearer " + key} {
+		w := e.page("POST", path, url.Values{"value": {v}}, fromPage)
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "seal key is never pasted") || strings.Contains(w.Body.String(), key) {
+			t.Fatalf("POST a seal key: %d %s", w.Code, w.Body)
+		}
+	}
+	if e.keys.get("PROXY_KEY") == key || strings.Contains(e.audit.String(), key) {
+		t.Fatal("the seal key was stored or audited")
+	}
+	if w := e.page("POST", path, url.Values{"value": {"proxy-secret-value"}}, fromPage); w.Code != http.StatusOK || e.keys.get("PROXY_KEY") != "proxy-secret-value" {
+		t.Fatalf("the link was used up by the refused value: %d", w.Code)
 	}
 }
 

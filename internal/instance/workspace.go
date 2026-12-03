@@ -129,19 +129,19 @@ func (s *State) validateWorkspace(container bool) error {
 	return nil
 }
 
-// bitcoinKeyUses lists what in s would send a stored Bitcoin or seal key
+// storedKeyUses lists what in s would send a stored Bitcoin or seal key
 // though it is not that key's signing or seal service: services naming the
-// key (policy.BitcoinKeyUses), by name, then Workspace accounts whose
+// key (policy.StoredKeyUses), by name, then Workspace accounts whose
 // refresh key holds one, which the Workspace services send though no
 // service names it, by ID.
-func (s *State) bitcoinKeyUses(cfg *policy.Config) []policy.BitcoinKeyError {
-	uses := cfg.BitcoinKeyUses(s.Keys)
+func (s *State) storedKeyUses(cfg *policy.Config) []policy.StoredKeyError {
+	uses := cfg.StoredKeyUses(s.Keys)
 	for _, id := range slices.Sorted(maps.Keys(s.WorkspaceAccounts)) {
 		a := s.WorkspaceAccounts[id]
 		if bitcoin.IsKey(s.Keys[a.Key]) {
-			uses = append(uses, policy.BitcoinKeyError{Account: a.Alias, Key: a.Key})
+			uses = append(uses, policy.StoredKeyError{Account: a.Alias, Key: a.Key})
 		} else if sealkey.IsKey(s.Keys[a.Key]) {
-			uses = append(uses, policy.BitcoinKeyError{Account: a.Alias, Key: a.Key, Kind: policy.KeyUseSeal})
+			uses = append(uses, policy.StoredKeyError{Account: a.Alias, Key: a.Key, Kind: policy.KeyUseSeal})
 		}
 	}
 	return uses
@@ -230,7 +230,7 @@ func (in *Instance) viewLocked(a workspace.Record) workspace.View {
 			v.Status = "identity_pending"
 		}
 	}
-	bitcoinRefused := slices.ContainsFunc(in.bitcoinUses, func(u policy.BitcoinKeyError) bool { return u.Account == a.Alias })
+	bitcoinRefused := slices.ContainsFunc(in.bitcoinUses, func(u policy.StoredKeyError) bool { return u.Account == a.Alias })
 	for _, name := range v.AffectedServices {
 		svc := s.Services[name]
 		svc.Key = a.Key

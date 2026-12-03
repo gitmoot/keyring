@@ -18,7 +18,7 @@ open **Add key** and use **Create a seal service**. Give:
 
 - the service name;
 - optionally the key name (by default the service name in capitals, so
-  `names` gets `NAMES`); at most 95 characters, so every `key_id` under it
+  `names` gets `NAMES`); at most 78 characters, so every `key_id` under it
   fits in 128;
 - optionally a project.
 
@@ -35,14 +35,18 @@ A seal key is `keyring-seal-v1:` followed by the standard base64 (with
 padding) of 32 random bytes. Keyring refuses such a value wherever a value
 can be typed or pasted, and a file that holds the prefix anywhere:
 
-- **Add key** and **Add value** on the dashboard;
-- uploads and consent links;
+- **Add key**, **Add value** and **Replace** on the dashboard;
+- uploads and consent links (a refused consent value leaves the link usable);
 - `keyring set` (and `set --file`).
 
 A seal service's key holds only numbered values (`NAMES.1`, `NAMES.2`, …),
 each a seal key keyring generated. `keyring set` and `keyring delete` refuse
 any name under a key that holds seal values: seal keys change only on the
-dashboard.
+dashboard. There, a key that holds a seal value is a seal key whether or not
+a service names it: its page offers no Add value, Replace or Rename, and
+removing any of its values needs a ticked confirmation. A plain value
+stored beside its seal values (which makes every call fail) can be removed
+there too.
 
 You cannot connect an existing key as a seal service, and an existing service
 cannot be switched to `aes-gcm-seal`.
@@ -149,10 +153,12 @@ and nothing else from the body.
 
 ## 4. Rotation and rewrap
 
-Each value of the service's key is one seal key; its name (`NAMES.1`,
-`NAMES.2`, …) is the `key_id` that ciphertexts carry. The first value in the
-key's order is current: encrypt and rewrap use it, and match and reveal open
-with whichever value the `key_id` names.
+Each value of the service's key is one seal key. Its `key_id` is the value's
+name, `~`, and 16 hex characters that identify the key bytes (for example
+`NAMES.1~3f0a9c21d4e5b687`). The first value in the key's order is current:
+encrypt and rewrap use it, and match and reveal open with whichever value
+the `key_id` names. **Move up** on the key's page changes which one is
+current.
 
 To rotate, open the service's page and use **Rotate** (it asks for your
 password). Keyring generates the next value, which becomes current, and
@@ -160,12 +166,13 @@ keeps the older ones. Rewrap each stored ciphertext, then remove the old
 value on the key's page. Removing a seal value, or deleting a key that holds
 seal values (**Delete value only** or **Remove completely**), needs a ticked
 confirmation, because every ciphertext still under it stops opening
-(`unknown key_id`).
+(`unknown key_id`). **Remove completely** also deletes the pending reveals of
+the seal services it removes.
 
-Seal keys and their values cannot be renamed or moved, because that would
-change their `key_id`. Numbers are never reused, even after the whole key is
-deleted and made again under the same name, so an old ciphertext's `key_id`
-never names a newer key.
+Seal keys and their values cannot be renamed or moved. Because a `key_id`
+names the key bytes as well as the value, a key deleted and made again
+under the same name (`NAMES.1` again) gets a new `key_id`, so an old
+ciphertext never names a newer key.
 
 ## 5. Reveals
 
@@ -176,7 +183,9 @@ shows the plaintext in a read-only box with an exact Copy button, and records
 `seal_reveals_shown` in the audit log with the count and ids of the reveals
 whose plaintext it showed. When you have dealt with the request, press
 **Done** (it asks for your password) to remove it. Reveals not marked done
-are dropped after 30 days, when the file is loaded and when the page is read.
+are dropped after 30 days: when the file is loaded, when the page is read,
+and by an hourly cleanup while keyring runs. Opening the page with `HEAD`
+shows and records nothing.
 At most 1000 reveals wait; past that a reveal is refused with 503 `reveal
 inbox full` until you mark some done. If the reveals file cannot be read, the
 page says `reveal inbox unavailable` and why.
@@ -194,4 +203,7 @@ Next to the key store (or the instance state), keyring keeps two files:
 
 Neither holds a plaintext. If either file is unreadable, keyring leaves it as
 it is and refuses capped ops (or reveals) with 503 until you fix it. Deleting
-an instance removes both with its state.
+an instance first stops it, including its seal state, so nothing writes
+these files again; then it shreds the counts, the reveals and the state, in
+that order. A sidecar that is a symlink is removed, never followed. If a step
+fails, the instance stays stopped but not deleted; delete it again.

@@ -570,7 +570,7 @@ var ErrSealKeyRefused = errors.New("seal key refused")
 // ErrBitcoinKeyRefused, before anything is sent, when one of them is a
 // Bitcoin private key, and ErrSealKeyRefused when one is a seal key (#221),
 // which nothing ever sends. Changes may not add such a use
-// (CheckBitcoinKeys), but settings and keys loaded as they are can hold
+// (CheckStoredKeys), but settings and keys loaded as they are can hold
 // one; this stops it.
 func RefuseStoredKeys(values ...string) error {
 	for _, v := range values {
@@ -584,7 +584,7 @@ func RefuseStoredKeys(values ...string) error {
 	return nil
 }
 
-// Kinds of BitcoinKeyError besides a Bitcoin key ("").
+// Kinds of StoredKeyError besides a Bitcoin key ("").
 const (
 	// KeyUseSeal: a service other than the key's seal service would use a
 	// seal key.
@@ -594,20 +594,20 @@ const (
 	KeyUseNotSeal = "not-seal"
 )
 
-// BitcoinKeyError refuses settings in which a service other than a Bitcoin
+// StoredKeyError refuses settings in which a service other than a Bitcoin
 // signing service would use a stored Bitcoin private key: a proxy service
 // would send it upstream as its credential, a Workspace account to Google
 // as its refresh token. With Kind it refuses the same for seal keys (#221):
 // a seal key used by any other service (KeyUseSeal), or a seal service's
 // key holding a value the keyring did not generate (KeyUseNotSeal).
-type BitcoinKeyError struct {
+type StoredKeyError struct {
 	Service string // the service that would use the key, or
 	Account string // the alias of the Workspace account that would
 	Key     string // the store name of the key, never its value
 	Kind    string // "" (a Bitcoin key), KeyUseSeal or KeyUseNotSeal
 }
 
-func (e *BitcoinKeyError) Error() string {
+func (e *StoredKeyError) Error() string {
 	who := "service " + e.Service
 	if e.Account != "" {
 		who = "Workspace account " + e.Account
@@ -621,37 +621,38 @@ func (e *BitcoinKeyError) Error() string {
 	return fmt.Sprintf("%s: %s is a Bitcoin key; it can only be used by a Bitcoin signing service", who, e.Key)
 }
 
-// CheckBitcoinKeys returns a *BitcoinKeyError when a service other than a
-// bitcoin-psbt-sign one would use a value of keys that bitcoin.IsKey
-// recognises as a Bitcoin private key (BitcoinKeyUses). Validation does not
-// read the store, so every place that changes settings or stored values
-// calls it, or CheckAddedBitcoinKeys, before anything is written.
-func (a AccessList) CheckBitcoinKeys(keys map[string]string) error {
-	if uses := a.BitcoinKeyUses(keys); len(uses) > 0 {
+// CheckStoredKeys returns a *StoredKeyError when a service would use a
+// stored key it may not (StoredKeyUses): a Bitcoin private key outside a
+// bitcoin-psbt-sign service, or a seal key outside its seal service.
+// Validation does not read the store, so every place that changes settings
+// or stored values calls it, or CheckAddedStoredKeys, before anything is
+// written.
+func (a AccessList) CheckStoredKeys(keys map[string]string) error {
+	if uses := a.StoredKeyUses(keys); len(uses) > 0 {
 		return &uses[0]
 	}
 	return nil
 }
 
-// CheckAddedBitcoinKeys is CheckBitcoinKeys for a change from the settings
+// CheckAddedStoredKeys is CheckStoredKeys for a change from the settings
 // before with the stored values beforeKeys: it refuses only a use the change
-// adds (AddedBitcoinKeyUse).
-func (a AccessList) CheckAddedBitcoinKeys(keys map[string]string, before AccessList, beforeKeys map[string]string) error {
-	uses := a.BitcoinKeyUses(keys)
+// adds (AddedStoredKeyUse).
+func (a AccessList) CheckAddedStoredKeys(keys map[string]string, before AccessList, beforeKeys map[string]string) error {
+	uses := a.StoredKeyUses(keys)
 	if len(uses) == 0 {
 		return nil
 	}
-	return AddedBitcoinKeyUse(uses, keys, before.BitcoinKeyUses(beforeKeys), beforeKeys)
+	return AddedStoredKeyUse(uses, keys, before.StoredKeyUses(beforeKeys), beforeKeys)
 }
 
-// AddedBitcoinKeyUse returns the first of uses, of the stored values keys,
-// that is not one of kept, of beforeKeys, as a *BitcoinKeyError; nil when
+// AddedStoredKeyUse returns the first of uses, of the stored values keys,
+// that is not one of kept, of beforeKeys, as a *StoredKeyError; nil when
 // there is none. A use is kept when the same service or Workspace account
 // uses the same key name, holding the same value. A use already in force
 // (settings and a store loaded as they are) is refused at request time
 // instead (RefuseStoredKeys); it never blocks another change, nor the
 // change that fixes it.
-func AddedBitcoinKeyUse(uses []BitcoinKeyError, keys map[string]string, kept []BitcoinKeyError, beforeKeys map[string]string) error {
+func AddedStoredKeyUse(uses []StoredKeyError, keys map[string]string, kept []StoredKeyError, beforeKeys map[string]string) error {
 	for _, u := range uses {
 		if !slices.Contains(kept, u) || beforeKeys[u.Key] != keys[u.Key] {
 			return &u
@@ -660,12 +661,12 @@ func AddedBitcoinKeyUse(uses []BitcoinKeyError, keys map[string]string, kept []B
 	return nil
 }
 
-// BitcoinKeyUses lists, by service then key name, every use of a stored
+// StoredKeyUses lists, by service then key name, every use of a stored
 // Bitcoin private key by a service other than a bitcoin-psbt-sign one, and
 // of a seal key by a service other than an aes-gcm-seal one: one of its
 // KeyNames, or, for a key pool, any value of its key. It also lists each
 // value of a seal service's key that is not a seal key (KeyUseNotSeal).
-func (a AccessList) BitcoinKeyUses(keys map[string]string) []BitcoinKeyError {
+func (a AccessList) StoredKeyUses(keys map[string]string) []StoredKeyError {
 	var found, sealed []string
 	for name, value := range keys {
 		if bitcoin.IsKey(value) {
@@ -677,12 +678,12 @@ func (a AccessList) BitcoinKeyUses(keys map[string]string) []BitcoinKeyError {
 	}
 	slices.Sort(found)
 	slices.Sort(sealed)
-	var uses []BitcoinKeyError
+	var uses []StoredKeyError
 	for _, name := range slices.Sorted(maps.Keys(a.Services)) {
 		svc := a.Services[name]
 		if svc.Auth == AuthAESGCMSeal {
 			for _, key := range SealBroken(svc, keys) {
-				uses = append(uses, BitcoinKeyError{Service: name, Key: key, Kind: KeyUseNotSeal})
+				uses = append(uses, StoredKeyError{Service: name, Key: key, Kind: KeyUseNotSeal})
 			}
 			continue
 		}
@@ -691,7 +692,7 @@ func (a AccessList) BitcoinKeyUses(keys map[string]string) []BitcoinKeyError {
 			for _, key := range list {
 				base, _ := store.SplitPart(key)
 				if slices.Contains(names, key) || svc.KeyPool && base == svc.Key {
-					uses = append(uses, BitcoinKeyError{Service: name, Key: key, Kind: kind})
+					uses = append(uses, StoredKeyError{Service: name, Key: key, Kind: kind})
 				}
 			}
 		}
@@ -1754,7 +1755,9 @@ func (a Access) validate() error {
 			return fmt.Errorf("path %q must start with / and contain no .. or %%", p)
 		}
 	}
-	if a.DailyRequests < 0 || a.DailyBytes < 0 || a.BitcoinMaxSatsPerTx < 0 || a.BitcoinMaxSatsPerDay < 0 || a.SealMaxMatchesPerDay < 0 || a.SealMaxRevealsPerDay < 0 {
+	// Negative seal caps are refused by CheckSealGrant, or as seal fields
+	// on a service that is not a seal service.
+	if a.DailyRequests < 0 || a.DailyBytes < 0 || a.BitcoinMaxSatsPerTx < 0 || a.BitcoinMaxSatsPerDay < 0 {
 		return errors.New("daily_requests, daily_bytes or a bitcoin limit is negative")
 	}
 	if a.BitcoinMaxSatsPerTx > bitcoin.MaxSats || a.BitcoinMaxSatsPerDay > bitcoin.MaxSats {

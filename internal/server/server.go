@@ -125,11 +125,9 @@ type snapshot struct {
 	// signs on the other side of mainnet, that other service
 	// (policy.AccessList.BitcoinKeyOnOtherNetwork): it signs nothing.
 	bitcoinKeyClash map[string]string
-	// sealValues and sealBroken are, per seal service, its seal keys in
-	// list order (policy.SealValues) and the first value of its key that is
-	// not one (policy.SealBroken), found once per snapshot.
-	sealValues map[string][]string
-	sealBroken map[string]string
+	// seal indexes each seal service's keys (indexSeal); rebuilt whenever
+	// the keys or their order change.
+	seal map[string]sealIndex
 }
 
 // New builds a handler. keys maps key names to values; audit receives one JSON
@@ -201,14 +199,14 @@ func (h *Handler) clientFor(svc policy.Service) *http.Client {
 // Config returns the settings in use.
 func (h *Handler) Config() *policy.Config { return h.snap.Load().config }
 
-// CheckBitcoinChange refuses settings next with stored values keys when,
+// CheckStoredKeyChange refuses settings next with stored values keys when,
 // compared with the settings and keys in use, they add a use of a stored
 // Bitcoin key by a service other than a Bitcoin signing service
-// (policy.CheckAddedBitcoinKeys). A use already in force is refused at
+// (policy.CheckAddedStoredKeys). A use already in force is refused at
 // request time instead, and blocks no change.
-func (h *Handler) CheckBitcoinChange(next policy.AccessList, keys map[string]string) error {
+func (h *Handler) CheckStoredKeyChange(next policy.AccessList, keys map[string]string) error {
 	in := h.snap.Load()
-	return next.CheckAddedBitcoinKeys(keys, in.config.AccessList, in.keys)
+	return next.CheckAddedStoredKeys(keys, in.config.AccessList, in.keys)
 }
 
 // SetValueOrder sets each key's list order of its value names (key ->
@@ -218,6 +216,7 @@ func (h *Handler) SetValueOrder(order map[string][]string) {
 	defer h.pool.mu.Unlock()
 	next := *h.snap.Load()
 	next.order = order
+	next.seal = indexSeal(next.config, next.keys, order)
 	h.snap.Store(&next)
 }
 
@@ -243,19 +242,13 @@ func (h *Handler) SwapWithOrder(config *policy.Config, keys map[string]string, o
 	}
 	snap.signInWithAppleKeys = map[string]*ecdsa.PrivateKey{}
 	snap.bitcoinKeyClash = map[string]string{}
-	snap.sealValues, snap.sealBroken = map[string][]string{}, map[string]string{}
+	snap.seal = indexSeal(config, keys, order)
 	for name, svc := range config.Services {
 		if svc.Auth == policy.AuthSignInWithAppleSign {
 			snap.signInWithAppleKeys[name] = parseAppleSigningKey(keys[svc.Key])
 		}
 		if other := config.BitcoinKeyOnOtherNetwork(name, keys); other != "" {
 			snap.bitcoinKeyClash[name] = other
-		}
-		if svc.Auth == policy.AuthAESGCMSeal {
-			snap.sealValues[name] = policy.SealValues(svc, keys, order[svc.Key])
-			if broken := policy.SealBroken(svc, keys); len(broken) > 0 {
-				snap.sealBroken[name] = broken[0]
-			}
 		}
 	}
 	var previous map[string]*apnsSigner
@@ -670,7 +663,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// Changes never let a service other than a Bitcoin signing service use
-	// a Bitcoin key (policy.CheckBitcoinKeys), but settings and a store
+	// a Bitcoin key (policy.CheckStoredKeys), but settings and a store
 	// loaded as they are (serve, a reload, an unlocked instance) may: such
 	// a call is refused here, before anything is sent or charged.
 	if err := snap.sendsRefusedKey(svc, key, members); err != nil {

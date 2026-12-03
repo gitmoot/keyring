@@ -121,7 +121,7 @@ func TestSealServiceFromCreateToRevealDone(t *testing.T) {
 	var again struct {
 		KeyID string `json:"key_id"`
 	}
-	if w := e.sealCall("encrypt", map[string]string{"plaintext": "x", "aad": "a"}); json.Unmarshal(w.Body.Bytes(), &again) != nil || again.KeyID != "NAMES.2" {
+	if w := e.sealCall("encrypt", map[string]string{"plaintext": "x", "aad": "a"}); json.Unmarshal(w.Body.Bytes(), &again) != nil || !strings.HasPrefix(again.KeyID, "NAMES.2~") {
 		t.Fatalf("encrypt after rotation: %s", w.Body)
 	}
 	if !strings.Contains(e.request("GET", "/services/names", nil).Body.String(), name) {
@@ -178,7 +178,7 @@ func TestSealKeyIsNeverPasted(t *testing.T) {
 	if !strings.Contains(w.Body.String(), "never typed or pasted") && !strings.Contains(w.Header().Get("Location"), "seal-pasted") {
 		t.Fatalf("new key with a seal value: %d %s %s", w.Code, w.Header().Get("Location"), w.Body)
 	}
-	w = e.request("POST", "/keys/NAMES/add-value", url.Values{"part": {"9"}, "value": {pasted}, "password": {password}})
+	w = e.request("POST", "/keys/API_KEY/add-value", url.Values{"part": {"9"}, "value": {pasted}, "password": {password}})
 	if !strings.Contains(w.Header().Get("Location"), "seal-pasted") {
 		t.Fatalf("value with a seal key: %d %s", w.Code, w.Header().Get("Location"))
 	}

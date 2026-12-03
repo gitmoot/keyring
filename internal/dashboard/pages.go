@@ -200,13 +200,15 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 <div class="actions"><button>Connect</button></div>
 </form>{{end}}</details>
 
-<div class="card" id="add-value"><h2>Add a value</h2>
+{{if .SealHeld}}<div class="card" id="add-value"><h2>Seal keys</h2>
+<p class="hint">This key holds seal keys: the keyring generates them, so they are never added, replaced or renamed here. Use Rotate on {{with .SealService}}<a href="/services/{{.}}">{{.}}</a>'s page{{else}}its seal service's page{{end}} for a new one.</p></div>
+{{else}}<div class="card" id="add-value"><h2>Add a value</h2>
 <p class="hint">It goes last in the list. Without a name it gets the next number{{if not .Row.Parts}}; this key's value becomes value 1 and services using {{.Row.Name}} change to {{.Row.Name}}.1{{end}}.</p>
 <form method="post" action="/keys/{{.Row.Name}}/add-value"><input type="hidden" name="csrf" value="{{.CSRF}}">
 <label>Value<input type="password" name="value" autocomplete="off" required></label>
 <details class="more"><summary>Label or name</summary><div class="two"><label>Label (optional)<input name="label" maxlength="80" placeholder="e.g. Jerry's Max account" autocomplete="off"></label>
 <label>Value name (optional)<input name="part" pattern="[a-z0-9_]{1,32}" placeholder="empty: numbered" autocapitalize="none" autocomplete="off" spellcheck="false"></label></div></details>
-{{template "password" .}}<div class="actions"><button class="ghost">Add value</button></div></form></div>
+{{template "password" .}}<div class="actions"><button class="ghost">Add value</button></div></form></div>{{end}}
 
 {{if .Row.Parts}}<details class="card" id="values"><summary>Order and labels</summary>
 <form method="post" action="/keys/{{.Row.Name}}/move-up"><input type="hidden" name="csrf" value="{{.CSRF}}">
@@ -222,7 +224,7 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 <p class="hint">A label is for you only: it is not secret and does not change which value is sent.</p>
 </details>{{end}}
 
-<div class="card"><h2>Replace {{if .Row.Parts}}a value{{else}}value{{end}}</h2><form method="post" action="/keys/{{.Row.Name}}/replace"><input type="hidden" name="csrf" value="{{.CSRF}}">
+{{if not .SealHeld}}<div class="card"><h2>Replace {{if .Row.Parts}}a value{{else}}value{{end}}</h2><form method="post" action="/keys/{{.Row.Name}}/replace"><input type="hidden" name="csrf" value="{{.CSRF}}">
 {{if .Row.Parts}}<label>Which value<select name="part">{{range .Row.Parts}}<option value="{{.Name}}">{{.Name}}{{with .Label}} · {{.}}{{end}}</option>{{end}}</select></label>{{end}}
 <label>New value<input type="password" name="value" autocomplete="off" required></label>{{if .BitcoinReplace}}<details class="more"><summary>Bitcoin seed phrase options (network &amp; passphrase)</summary><div class="two"><label>Network<select name="bitcoin_network"><option value="" selected>Not a seed phrase (or use key's network)</option><option value="mainnet">mainnet (real bitcoin)</option><option value="regtest">regtest</option><option value="testnet">testnet</option><option value="signet">signet</option></select></label><label>BIP39 passphrase (optional, 25th word)<input type="password" name="bitcoin_passphrase" autocomplete="off" placeholder="empty if none"></label></div></details>{{end}}{{template "password" .}}<div class="actions"><button>Replace</button></div></form></div>
 
@@ -235,23 +237,23 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 <label>New value name<input name="new_part" required pattern="[a-z0-9_]{1,32}" autocapitalize="none" autocomplete="off" spellcheck="false"></label></div>
 {{template "password" .}}<div class="actions"><button class="ghost">Rename value</button></div></form>{{end}}
 <p class="hint">Services that use the key or value are changed to the new name; agents keep their access. A key pool's counts and set-aside state for renamed values start over.</p>
-</details>
+</details>{{end}}
 
 <details class="card danger"><summary>Leaked or no longer needed</summary>
 <form method="post" action="/keys/{{.Row.Name}}/leaked"><input type="hidden" name="csrf" value="{{.CSRF}}"><p class="mute">Marking it leaked shows a warning until you replace it.</p>{{template "password" .}}<div class="actions"><button class="ghost">Mark as leaked</button></div></form>
-{{if .Row.Parts}}<hr>
+{{if or .Row.Parts .SealBare}}<hr>
 <form method="post" action="/keys/{{.Row.Name}}/remove-value"><input type="hidden" name="csrf" value="{{.CSRF}}">
 <p>Remove one value. A value a service names (its key or an extra header) is kept; a key pool's values can go (the pool stops using them).</p>
-<label>Value<select name="part">{{range .Row.Parts}}{{if .HasValue}}<option value="{{.Name}}">{{.Name}}{{with .Label}} · {{.}}{{end}}</option>{{end}}{{end}}</select></label>
-{{with .SealService}}<p class="warnbox">These are the seal keys of {{.}}. Every ciphertext under the removed value becomes unreadable for good: rewrap them first (the rewrap op moves a ciphertext to the current value).</p>
+<label>Value<select name="part"{{if .SealHeld}} required{{end}}>{{if .SealHeld}}<option value="" selected disabled>Pick a value</option>{{with .SealBare}}<option value="-">{{.}} (not a seal key)</option>{{end}}{{end}}{{range .Row.Parts}}{{if .HasValue}}<option value="{{.Name}}">{{.Name}}{{with .Label}} · {{.}}{{end}}</option>{{end}}{{end}}</select></label>
+{{if .SealHeld}}<p class="warnbox">{{with .SealService}}These are the seal keys of {{.}}.{{else}}This key holds seal keys.{{end}} Every ciphertext under a removed seal value becomes unreadable for good: rewrap them first (the rewrap op moves a ciphertext to the current value).</p>
 <label class="check"><input type="checkbox" name="confirm_seal" value="yes" required> Every ciphertext under this value is rewrapped</label>{{end}}
 {{template "password" .}}<div class="actions"><button class="ghost">Remove value</button></div></form>{{end}}
 <hr>
 <form method="post" action="/keys/{{.Row.Name}}/delete"><input type="hidden" name="csrf" value="{{.CSRF}}">
 <p>Delete only the stored value to keep the service settings for later, or remove this key completely.</p>
-{{if .Row.Services}}<p>Remove completely also deletes these services and all agents' access to them: {{range $i, $s := .Row.Services}}{{if $i}}, {{end}}<strong>{{$s}}</strong>{{end}}. Other stored keys are kept.</p>{{end}}
+{{if .Row.Services}}<p>Remove completely also deletes these services and all agents' access to them: {{range $i, $s := .Row.Services}}{{if $i}}, {{end}}<strong>{{$s}}</strong>{{end}}{{if .SealHeld}}, and the pending reveals of its seal services{{end}}. Other stored keys are kept.</p>{{end}}
 {{if .Row.UsedBy}}<label class="check"><input type="checkbox" name="confirm_in_use" value="yes"> Delete even though {{range $i, $r := .Row.UsedBy}}{{if $i}}, {{end}}{{$r}}{{end}} {{if eq (len .Row.UsedBy) 1}}uses{{else}}use{{end}} it</label>{{end}}
-{{if .SealHeld}}<p class="warnbox">This key holds seal keys: every ciphertext under them becomes unreadable for good. Its numbers are never used again.</p>
+{{if .SealHeld}}<p class="warnbox">This key holds seal keys: every ciphertext under them becomes unreadable for good.</p>
 <label class="check"><input type="checkbox" name="confirm_seal" value="yes"> Every ciphertext under this key is no longer needed</label>{{end}}
 {{template "password" .}}<div class="actions">{{if .Row.HasValue}}<button class="ghost">Delete value only</button>{{end}}<button class="danger" name="remove_services" value="yes">Remove completely</button></div></form>
 </details>

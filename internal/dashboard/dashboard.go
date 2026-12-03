@@ -1033,7 +1033,7 @@ func checkValue(raw string) (string, error) {
 	if !server.HeaderSafe(v) {
 		return "", errValueControl
 	}
-	if seal.HasPrefix(v) {
+	if strings.Contains(v, seal.Prefix) {
 		return "", errSealPasted
 	}
 	return v, nil
@@ -1234,7 +1234,7 @@ func (b *Backend) addKey(w http.ResponseWriter, r *http.Request, sid string) {
 	// A service may wait for this name already: no service but a Bitcoin
 	// signing service may get a Bitcoin key.
 	maps.Copy(keys, values)
-	if err := b.Proxy.CheckBitcoinChange(b.Proxy.Config().AccessList, keys); err != nil {
+	if err := b.Proxy.CheckStoredKeyChange(b.Proxy.Config().AccessList, keys); err != nil {
 		b.renderNewKey(w, sid, http.StatusBadRequest, name, err.Error())
 		return
 	}
@@ -1781,12 +1781,19 @@ func (b *Backend) renderKey(w http.ResponseWriter, r *http.Request, sid string, 
 	} else if hasSole && info != nil {
 		noticeFP = info.Fingerprint
 	}
+	// A seal key's plain value is never a seal key: the removal form offers
+	// it so a key that fails closed can be repaired.
+	isSeal := b.sealKey(values, name)
+	sealBare := ""
+	if isSeal && row.baseStored && len(row.Parts) > 0 {
+		sealBare = name
+	}
 	b.render(w, status, "key", sid, map[string]any{
 		"Row": row, "Meta": meta[name], "Testable": b.testService(b.Proxy.Config(), name) != "",
 		"Notice": r.URL.Query().Get("done"), "NoticeFingerprint": noticeFP, "Error": r.URL.Query().Get("error"), "EditError": b.keyEditError(r.URL.Query()), "ConnectError": msg,
 		"Connect": f, "Presets": presetOptions(), "Bitcoin": info, "NeverShown": never, "NoticeToken": name == b.Proxy.Config().NotifyTokenKey(),
 		"BitcoinForm": btc, "BitcoinKeyPart": btcPart, "BitcoinReplace": btcReplace, "SealService": b.Proxy.Config().SealKeyOf(name),
-		"SealHeld": b.Proxy.Config().SealKeyOf(name) != "" || sealHeld(values, name),
+		"SealHeld": isSeal, "SealBare": sealBare,
 	})
 }
 
@@ -1985,6 +1992,11 @@ func (b *Backend) replaceKey(w http.ResponseWriter, r *http.Request, sid string)
 		b.fail(w, sid, err)
 		return
 	}
+	// A seal key's values come from the keyring only, whatever names it.
+	if b.sealKey(keys, name) {
+		http.Redirect(w, r, "/keys/"+name+"?error=seal-edit", http.StatusSeeOther)
+		return
+	}
 	existingInfo, isExistingBitcoin := bitcoin.Inspect(keys[target])
 	isTargetBitcoinSvc := false
 	svcNet := ""
@@ -2042,7 +2054,7 @@ func (b *Backend) replaceKey(w http.ResponseWriter, r *http.Request, sid string)
 		value = v
 	}
 	keys[target] = value
-	if refusedBitcoinKey(w, r, name, b.Proxy.CheckBitcoinChange(cfg.AccessList, keys)) {
+	if refusedBitcoinKey(w, r, name, b.Proxy.CheckStoredKeyChange(cfg.AccessList, keys)) {
 		return
 	}
 	for _, svcName := range targetBitcoinSvcs {
@@ -2151,14 +2163,9 @@ func (b *Backend) deleteKey(w http.ResponseWriter, r *http.Request, sid string) 
 		http.Redirect(w, r, "/keys/"+name+"?error=seal-delete-confirm", http.StatusSeeOther)
 		return
 	}
-	sealLast := 0
-	for _, kn := range stored {
-		if base, part := store.SplitPart(kn); isSeal && base == name && part != "" {
-			noteNumber(&sealLast, part)
-		}
-	}
 	ofKey := func(k string) bool { b, _ := store.SplitPart(k); return b == name }
 	var removed []string
+	var removedSeal []string
 	if complete {
 		next, err := policy.LoadAccess(b.rules().AccessFile)
 		if err != nil {
@@ -2168,6 +2175,9 @@ func (b *Backend) deleteKey(w http.ResponseWriter, r *http.Request, sid string) 
 		for service, svc := range next.Services {
 			if slices.ContainsFunc(svc.KeyNames(), ofKey) {
 				removed = append(removed, service)
+				if svc.Auth == policy.AuthAESGCMSeal {
+					removedSeal = append(removedSeal, service)
+				}
 				delete(next.Services, service)
 				for _, role := range next.Roles {
 					delete(role.Access, service)
@@ -2186,6 +2196,10 @@ func (b *Backend) deleteKey(w http.ResponseWriter, r *http.Request, sid string) 
 			return
 		}
 		b.Admin.Audit("services_removed", sid, map[string]any{"key": name, "services": removed})
+		if err := b.dropSealReveals(removedSeal); err != nil {
+			b.fail(w, sid, err)
+			return
+		}
 	}
 	for _, kn := range stored {
 		if err := store.Delete(b.StorePath, kn); err != nil {
@@ -2198,14 +2212,7 @@ func (b *Backend) deleteKey(w http.ResponseWriter, r *http.Request, sid string) 
 	b.Proxy.Swap(b.Proxy.Config(), keys)
 	meta, err := b.loadMeta()
 	if err == nil {
-		// A seal key's numbers are never used again, even by a key made
-		// later under the same name: an old ciphertext's key_id must never
-		// name a new value. The key notes keep the last number.
-		last := max(meta[name].LastNumber, sealLast)
 		delete(meta, name)
-		if isSeal && last > 0 {
-			meta[name] = KeyMeta{LastNumber: last}
-		}
 		for _, kn := range stored {
 			delete(meta, kn)
 		}

@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/gitmoot/keyring/internal/seal"
+	"github.com/gitmoot/keyring/internal/store"
 )
 
 func sealConfig() *Config {
@@ -54,6 +55,12 @@ func TestValidateSealService(t *testing.T) {
 		"cap without op": {func(c *Config) {
 			c.Roles["phobos"].Access["names"] = Access{Paths: []string{"/"}, SealOps: []string{"encrypt"}, SealMaxRevealsPerDay: 1}
 		}, "only when seal_ops lists reveal"},
+		"negative match cap": {func(c *Config) {
+			c.Roles["phobos"].Access["names"] = Access{Paths: []string{"/"}, SealOps: []string{"encrypt"}, SealMaxMatchesPerDay: -1}
+		}, "seal_max_matches_per_day must not be negative"},
+		"negative reveal cap": {func(c *Config) {
+			c.Roles["phobos"].Access["names"] = Access{Paths: []string{"/"}, SealOps: []string{"reveal"}, SealMaxRevealsPerDay: -1}
+		}, "seal_max_reveals_per_day must not be negative"},
 		"seal fields on another service": {func(c *Config) {
 			c.Roles["phobos"].Access["openrouter"] = Access{Paths: []string{"/"}, SealOps: []string{"encrypt"}}
 		}, "apply only to aes-gcm-seal services"},
@@ -110,19 +117,19 @@ func TestSealValuesAndOwner(t *testing.T) {
 func TestSealKeyGuard(t *testing.T) {
 	k1, _ := seal.Generate()
 	keys := map[string]string{"NAMES.1": k1, "OPENROUTER_API_KEY": "sk-or-0123456789"}
-	if err := sealConfig().CheckBitcoinKeys(keys); err != nil {
+	if err := sealConfig().CheckStoredKeys(keys); err != nil {
 		t.Fatalf("the seal service's own key: %v", err)
 	}
 	// A seal key sent by another service.
 	cfg := sealConfig()
-	err := cfg.CheckBitcoinKeys(map[string]string{"NAMES.1": k1, "OPENROUTER_API_KEY": k1})
-	var refused *BitcoinKeyError
+	err := cfg.CheckStoredKeys(map[string]string{"NAMES.1": k1, "OPENROUTER_API_KEY": k1})
+	var refused *StoredKeyError
 	if !errors.As(err, &refused) || refused.Kind != KeyUseSeal || refused.Service != "openrouter" ||
 		err.Error() != "service openrouter: OPENROUTER_API_KEY is a seal key; it can only be used by its seal service" {
 		t.Fatalf("seal key on a bearer service: %v", err)
 	}
 	// A value under a seal service's key that the keyring did not generate.
-	err = cfg.CheckBitcoinKeys(map[string]string{"NAMES.1": k1, "NAMES.2": "pasted-secret", "OPENROUTER_API_KEY": "sk"})
+	err = cfg.CheckStoredKeys(map[string]string{"NAMES.1": k1, "NAMES.2": "pasted-secret", "OPENROUTER_API_KEY": "sk"})
 	if !errors.As(err, &refused) || refused.Kind != KeyUseNotSeal || refused.Service != "names" || refused.Key != "NAMES.2" ||
 		!strings.Contains(err.Error(), "is not a seal key the keyring generated") {
 		t.Fatalf("pasted value on a seal service: %v", err)
@@ -150,10 +157,10 @@ func TestSealKeyNumberedValuesOnly(t *testing.T) {
 		if got := SealValues(svc, keys, nil); len(got) > 1 || len(got) == 1 && got[0] != "NAMES.1" {
 			t.Errorf("%s: SealValues = %v", name, got)
 		}
-		err := sealConfig().CheckBitcoinKeys(keys)
-		var refused *BitcoinKeyError
+		err := sealConfig().CheckStoredKeys(keys)
+		var refused *StoredKeyError
 		if !errors.As(err, &refused) || refused.Kind != KeyUseNotSeal || refused.Key == "NAMES.1" {
-			t.Errorf("%s: CheckBitcoinKeys = %v", name, err)
+			t.Errorf("%s: CheckStoredKeys = %v", name, err)
 		}
 		if got := SealBroken(svc, keys); len(got) != 1 || got[0] == "NAMES.1" {
 			t.Errorf("%s: SealBroken = %v", name, got)
@@ -170,7 +177,8 @@ func TestSealKeyNameMax(t *testing.T) {
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("a %d-byte key name: %v", len(name), err)
 	}
-	if id := name + "." + strings.Repeat("9", 32); len(id) != SealKeyIDMax {
+	k, _ := seal.Generate()
+	if id := seal.KeyID(name+"."+strings.Repeat("9", store.MaxPartLen), k); len(id) != SealKeyIDMax {
 		t.Fatalf("the longest key_id is %d bytes", len(id))
 	}
 	cfg.Services["names"] = Service{Key: name + "A", Auth: AuthAESGCMSeal}

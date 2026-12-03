@@ -59,6 +59,10 @@ func CheckSealGrant(a Access) error {
 	}
 	match, reveal := a.AllowsSeal(SealMatch), a.AllowsSeal(SealReveal)
 	switch {
+	case a.SealMaxMatchesPerDay < 0:
+		return errors.New("seal_max_matches_per_day must not be negative")
+	case a.SealMaxRevealsPerDay < 0:
+		return errors.New("seal_max_reveals_per_day must not be negative")
 	case match && a.SealMaxMatchesPerDay <= 0:
 		return errors.New("seal_ops with match needs seal_max_matches_per_day above 0")
 	case !match && a.SealMaxMatchesPerDay != 0:
@@ -86,9 +90,9 @@ func (a Access) SealCap(op string) int {
 const SealKeyIDMax = 128
 
 // SealKeyNameMax bounds the name of a seal service's key, so that every
-// key_id the keyring issues (KEY.n, n a value name of up to 32 digits) is at
-// most SealKeyIDMax bytes.
-const SealKeyNameMax = SealKeyIDMax - 1 - 32
+// key_id the keyring issues (seal.KeyID of KEY.n, n a value name of up to
+// store.MaxPartLen digits) is at most SealKeyIDMax bytes.
+const SealKeyNameMax = SealKeyIDMax - 1 - store.MaxPartLen - seal.KeyIDSuffixLen
 
 // SealValues are the store names of the seal keys of a seal service: the
 // numbered values of its key (KEY.1, KEY.2, ...), in the key's list order

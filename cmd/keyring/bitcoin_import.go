@@ -72,7 +72,7 @@ func bitcoinImport(configPath, storePath, network, name string, stdin io.Reader,
 
 // checkBitcoinValue refuses to store value as name when it is a Bitcoin key
 // that a service other than a Bitcoin signing service in the settings of
-// configPath would then use (policy.CheckAddedBitcoinKeys): a proxy service
+// configPath would then use (policy.CheckAddedStoredKeys): a proxy service
 // would send it upstream, and the keyring could only refuse those calls.
 // Without the settings that cannot be checked, so a Bitcoin key needs
 // configPath. A raw BIP39 seed phrase is never stored directly, nor a value
@@ -100,5 +100,5 @@ func checkBitcoinValue(configPath, storePath, name, value string) error {
 			keys[k] = v
 		}
 	}
-	return cfg.CheckAddedBitcoinKeys(keys, cfg.AccessList, before)
+	return cfg.CheckAddedStoredKeys(keys, cfg.AccessList, before)
 }

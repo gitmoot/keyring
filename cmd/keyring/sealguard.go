@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/gitmoot/keyring/internal/seal"
 	"github.com/gitmoot/keyring/internal/store"
@@ -27,7 +28,7 @@ func refuseSealName(keys map[string]string, name string) error {
 }
 
 // setKey stores value as name, as store.Set does, unless name's key holds
-// seal values or value is one.
+// seal values or value holds a seal key anywhere in it.
 func setKey(path, name, value string) error {
 	if !store.ValidName(name) {
 		return fmt.Errorf("invalid key name %q: use letters, digits and _", name)
@@ -35,7 +36,7 @@ func setKey(path, name, value string) error {
 	if value == "" {
 		return errors.New("empty value")
 	}
-	if seal.HasPrefix(value) {
+	if strings.Contains(value, seal.Prefix) {
 		return errors.New("a seal key is never typed or pasted; the keyring generates seal keys on the dashboard")
 	}
 	_, err := store.Update(path, func(keys map[string]string) error {

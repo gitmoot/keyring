@@ -70,10 +70,10 @@ type Instance struct {
 	google    *googlelogin.Controller // fixed at construction for container mode
 	listeners map[string]*running
 	wiped     chan struct{}
-	// bitcoinUses are the bitcoinKeyUses of state. A change may keep one
+	// bitcoinUses are the storedKeyUses of state. A change may keep one
 	// that came with the state it unlocked, never add one: it is refused
 	// at request time and shown as failing until the owner fixes it.
-	bitcoinUses []policy.BitcoinKeyError
+	bitcoinUses []policy.StoredKeyError
 }
 
 type running struct {
@@ -119,13 +119,17 @@ func New(opt Options) (*Instance, error) {
 // Wiped is closed when the instance was deleted through the API.
 func (in *Instance) Wiped() <-chan struct{} { return in.wiped }
 
-// Close stops the proxy and consent listeners.
+// Close stops the proxy and consent listeners and the proxy's seal state
+// (its reveal pruner, and any later write).
 func (in *Instance) Close() {
 	in.mu.Lock()
 	defer in.mu.Unlock()
 	in.closeListeners(nil)
 	if in.google != nil {
 		in.google.Close()
+	}
+	if in.proxy != nil {
+		in.proxy.CloseSeal()
 	}
 }
 
@@ -271,10 +275,10 @@ func (in *Instance) commit(next *State, key []byte) error {
 	if err != nil {
 		return badRequest("%v", err)
 	}
-	uses := next.bitcoinKeyUses(cfg)
+	uses := next.storedKeyUses(cfg)
 	loading := in.state == nil
 	if !loading {
-		if err := policy.AddedBitcoinKeyUse(uses, next.Keys, in.bitcoinUses, in.state.Keys); err != nil {
+		if err := policy.AddedStoredKeyUse(uses, next.Keys, in.bitcoinUses, in.state.Keys); err != nil {
 			return badRequest("%v", err)
 		}
 	}
@@ -898,19 +902,26 @@ func (in *Instance) wipe(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, errWipedHTTP)
 		return
 	}
-	if in.opt.StatePath != "" {
-		// The seal counts and reveals (role names, tickets, ciphertexts)
-		// go with the state.
-		for _, path := range []string{in.opt.StatePath, server.SealCountsPath(in.opt.StatePath), server.SealRevealsPath(in.opt.StatePath)} {
-			if err := shred(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-				writeError(w, err)
-				return
-			}
-		}
-	}
+	// Nothing serves or writes state while the files go: the listeners
+	// stop and the seal state is fenced first, so no count or reveal is
+	// written behind the removal.
 	in.closeListeners(nil)
 	if in.google != nil {
 		in.google.Close()
+	}
+	if in.proxy != nil {
+		in.proxy.CloseSeal()
+	}
+	if in.opt.StatePath != "" {
+		// The seal counts and reveals (role names, tickets, ciphertexts)
+		// go with the state, before it: a failure leaves the state, and
+		// the owner can delete again.
+		for _, path := range []string{server.SealCountsPath(in.opt.StatePath), server.SealRevealsPath(in.opt.StatePath), in.opt.StatePath} {
+			if err := shred(path); err != nil {
+				writeError(w, fmt.Errorf("the instance is stopped but not deleted, delete it again: %w", err))
+				return
+			}
+		}
 	}
 	// The proxy may still be reading the keys map; only drop references.
 	clear(in.key)
@@ -922,15 +933,33 @@ func (in *Instance) wipe(w http.ResponseWriter, _ *http.Request) {
 }
 
 // shred overwrites a file with random bytes before removing it, so the
-// sealed state is gone even from a disk that keeps old blocks in place.
+// sealed state is gone even from a disk that keeps old blocks in place. A
+// missing file is no error; a symlink is removed, never followed; anything
+// else that is not a regular file is refused and left in place.
 func shred(path string) error {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return os.Remove(path)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", path)
+	}
 	f, err := os.OpenFile(path, os.O_WRONLY, 0)
 	if err != nil {
 		return err
 	}
-	info, err := f.Stat()
+	opened, err := f.Stat()
+	if err == nil && !os.SameFile(info, opened) {
+		err = fmt.Errorf("%s changed while it was removed", path)
+	}
 	if err == nil {
-		noise := make([]byte, info.Size())
+		noise := make([]byte, opened.Size())
 		_, _ = rand.Read(noise)
 		_, err = f.WriteAt(noise, 0)
 		if err == nil {

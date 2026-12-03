@@ -584,11 +584,11 @@ func (b *Backend) saveAndApply(next policy.AccessList) error {
 
 // saveAndApplyKeys is saveAndApply with keys already loaded, for a caller
 // that checked the very values it puts in force. It saves nothing and
-// returns a *policy.BitcoinKeyError when the change would have a service
-// other than a Bitcoin signing service use a stored Bitcoin key
-// (server.Handler.CheckBitcoinChange). Callers hold b.Mu.
+// returns a *policy.StoredKeyError when the change would have a service
+// use a stored key it may not, such as a Bitcoin key outside a Bitcoin
+// signing service (server.Handler.CheckStoredKeyChange). Callers hold b.Mu.
 func (b *Backend) saveAndApplyKeys(next policy.AccessList, keys map[string]string) error {
-	if err := b.Proxy.CheckBitcoinChange(next, keys); err != nil {
+	if err := b.Proxy.CheckStoredKeyChange(next, keys); err != nil {
 		return err
 	}
 	cfg, err := policy.SaveAccess(b.rules(), next)
@@ -619,7 +619,7 @@ func (b *Backend) saveChecked(next policy.AccessList, name string) (string, erro
 		}
 	}
 	err = b.saveAndApplyKeys(next, keys)
-	if refused := (*policy.BitcoinKeyError)(nil); errors.As(err, &refused) {
+	if refused := (*policy.StoredKeyError)(nil); errors.As(err, &refused) {
 		return refused.Error(), nil
 	}
 	return "", err

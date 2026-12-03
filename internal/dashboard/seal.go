@@ -57,6 +57,23 @@ func sealHeld(keys map[string]string, name string) bool {
 	return false
 }
 
+// sealKey reports whether key name is a seal key: a stored value under it
+// holds a seal key, or a seal service names it. The value content decides
+// even when no service names the key (#222), so it cannot be added to,
+// replaced or renamed like an ordinary key.
+func (b *Backend) sealKey(keys map[string]string, name string) bool {
+	return sealHeld(keys, name) || b.Proxy.Config().SealKeyOf(name) != ""
+}
+
+// dropSealReveals deletes the pending reveals of removed seal services.
+func (b *Backend) dropSealReveals(services []string) error {
+	var errs []error
+	for _, service := range services {
+		errs = append(errs, b.Proxy.DropSealReveals(service))
+	}
+	return errors.Join(errs...)
+}
+
 // sealSettings are the settings an agent may hand the owner to paste.
 type sealSettings struct {
 	Service string `json:"service"`
@@ -144,9 +161,10 @@ func (b *Backend) addSeal(w http.ResponseWriter, r *http.Request, sid string) {
 		b.fail(w, sid, err)
 		return
 	}
-	// Numbers go on from an earlier key of this name, so an old
-	// ciphertext's key_id never names the new key.
-	last := before[f.Key].LastNumber
+	// The key is new: its first value is .1. A ciphertext of an earlier key
+	// of this name never opens under it: its key_id names the key itself
+	// (seal.KeyID).
+	last := 0
 	part := nextNumber(&last, map[string]bool{})
 	full := f.Key + "." + part
 	value, err := seal.Generate()
@@ -155,7 +173,7 @@ func (b *Backend) addSeal(w http.ResponseWriter, r *http.Request, sid string) {
 		return
 	}
 	keys[full] = value
-	if err := b.Proxy.CheckBitcoinChange(next, keys); err != nil {
+	if err := b.Proxy.CheckStoredKeyChange(next, keys); err != nil {
 		again(http.StatusBadRequest, err.Error())
 		return
 	}
@@ -175,7 +193,18 @@ func (b *Backend) addSeal(w http.ResponseWriter, r *http.Request, sid string) {
 		}
 		return err
 	}
-	if err := store.Move(b.StorePath, nil, map[string]string{full: value}); err != nil {
+	// Checked again under the store's lock, so a value written under the
+	// key since it was loaded is never joined by a seal key.
+	published, err := store.Update(b.StorePath, sealKeyClaim(f.Key, full, value))
+	if errors.Is(err, errSealKeyTaken) {
+		if metaErr := writeMeta(b.MetaPath, before); metaErr != nil {
+			b.fail(w, sid, metaErr)
+			return
+		}
+		again(http.StatusConflict, "A key named "+f.Key+" exists already: a seal service gets a new key of its own. Pick another key name.")
+		return
+	}
+	if err != nil {
 		b.fail(w, sid, undoMeta(err))
 		return
 	}
@@ -187,9 +216,28 @@ func (b *Backend) addSeal(w http.ResponseWriter, r *http.Request, sid string) {
 		b.fail(w, sid, undoMeta(err))
 		return
 	}
-	b.Proxy.SwapWithOrder(saved, keys, valueOrder(meta))
+	b.Proxy.SwapWithOrder(saved, published, valueOrder(meta))
 	b.Admin.Audit("seal_service_created", sid, map[string]any{"service": f.Service, "key": full})
 	http.Redirect(w, r, "/services/"+f.Service+"?done=seal-created", http.StatusSeeOther)
+}
+
+// errSealKeyTaken: a value is stored under the key a new seal service
+// would generate its keys under.
+var errSealKeyTaken = errors.New("the seal key's name is taken")
+
+// sealKeyClaim is the store change that creates a seal service's first key
+// full under key: refused with errSealKeyTaken when any value is stored
+// under key, bare or under any part.
+func sealKeyClaim(key, full, value string) func(map[string]string) error {
+	return func(keys map[string]string) error {
+		for stored := range keys {
+			if base, _ := store.SplitPart(stored); base == key {
+				return errSealKeyTaken
+			}
+		}
+		keys[full] = value
+		return nil
+	}
 }
 
 // sealService is the seal service name, or false after a 404.
@@ -257,7 +305,7 @@ func (b *Backend) rotateSeal(w http.ResponseWriter, r *http.Request, sid string)
 	}
 	keys[full] = value
 	cfg := b.Proxy.Config()
-	if err := b.Proxy.CheckBitcoinChange(cfg.AccessList, keys); err != nil {
+	if err := b.Proxy.CheckStoredKeyChange(cfg.AccessList, keys); err != nil {
 		b.renderService(w, sid, http.StatusBadRequest, formOf(name, svc), "", err.Error(), "")
 		return
 	}

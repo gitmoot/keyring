@@ -56,7 +56,7 @@ const newKeyChoice = "+new"
 // private key, and that policy lets one more service share
 // (AccessList.CheckKeySharing: no OAuth refresh token or client secret, no
 // pooled or signing key, no notice token). These are the checks approval's
-// Validate and CheckBitcoinChange run for a plain bearer, header or query
+// Validate and CheckStoredKeyChange run for a plain bearer, header or query
 // service, so the chooser never offers what approval refuses, and approving
 // never yields a service whose every call fails before it is sent. All of
 // them only read. A name a service only waits for, or the bare name of a key
@@ -272,7 +272,7 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 	}
 	// Saved first, so a failed save leaves the request pending as it was.
 	if err := b.saveAndApplyKeys(next, keys); err != nil {
-		if refused := (*policy.BitcoinKeyError)(nil); errors.As(err, &refused) {
+		if refused := (*policy.StoredKeyError)(nil); errors.As(err, &refused) {
 			refuse(refused.Error())
 			return
 		}

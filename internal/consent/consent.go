@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"github.com/gitmoot/keyring/internal/policy"
+	"github.com/gitmoot/keyring/internal/seal"
 	"github.com/gitmoot/keyring/internal/workspace"
 )
 
@@ -717,6 +718,14 @@ func (s *Server) linkSubmit(w http.ResponseWriter, r *http.Request, id string, p
 				retry.Message = "Paste every credential on one line."
 			}
 			values[key] = extra
+		}
+		// A seal key is never pasted, wherever in a value it is: the
+		// keyring generates seal keys (#221).
+		for _, v := range values {
+			if err == nil && strings.Contains(v, seal.Prefix) {
+				err = errors.New("a seal key")
+				retry.Message = "Not saved: a seal key is never pasted; the keyring generates seal keys."
+			}
 		}
 		if err != nil {
 			// The link stays usable: the person can correct the form.

@@ -53,6 +53,7 @@ func sealHandler(t *testing.T, cfg *policy.Config, keys map[string]string) (*Han
 	if err := h.OpenSeal(filepath.Join(dir, "keys.json")); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(h.CloseSeal)
 	h.ServeSealInbox()
 	return h, audit, dir
 }
@@ -99,13 +100,13 @@ func TestSealEncryptMatchRewrap(t *testing.T) {
 	cfg := sealConfig(t, sealAll)
 	h, audit, _ := sealHandler(t, cfg, map[string]string{"NAMES.1": k1, "API_KEY": "sk"})
 	s := sealEncrypt(t, h, "Zoë Ångström", "case-1")
-	if s.KeyID != "NAMES.1" {
+	if s.KeyID != seal.KeyID("NAMES.1", k1) || !strings.HasPrefix(s.KeyID, "NAMES.1~") || len(s.KeyID) != len("NAMES.1~")+16 {
 		t.Fatalf("key_id = %q", s.KeyID)
 	}
 	if !sealMatch(t, h, s, "case-1", "  zoe   ANGSTROM ") || sealMatch(t, h, s, "case-1", "Zoe Angstrem") {
 		t.Fatal("match")
 	}
-	if !strings.Contains(audit.String(), "seal:match purpose=dedupe ticket=- aad=case-1 key_id=NAMES.1 result=true") {
+	if !strings.Contains(audit.String(), "seal:match purpose=dedupe ticket=- aad=case-1 key_id="+s.KeyID+" result=true") {
 		t.Fatalf("audit note: %s", audit)
 	}
 
@@ -116,13 +117,13 @@ func TestSealEncryptMatchRewrap(t *testing.T) {
 	}
 	w := sealPost(h, "rewrap", map[string]string{"ct": s.CT, "nonce": s.Nonce, "key_id": s.KeyID, "aad": "case-1"})
 	var re sealed
-	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &re) != nil || re.KeyID != "NAMES.2" || re.CT == s.CT {
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &re) != nil || re.KeyID != seal.KeyID("NAMES.2", k2) || re.CT == s.CT {
 		t.Fatalf("rewrap = %d %s", w.Code, w.Body)
 	}
 	if !sealMatch(t, h, re, "case-1", "zoe angstrom") {
 		t.Fatal("no match after rewrap")
 	}
-	if s := sealEncrypt(t, h, "x", "case-2"); s.KeyID != "NAMES.2" {
+	if s := sealEncrypt(t, h, "x", "case-2"); s.KeyID != re.KeyID {
 		t.Fatalf("encrypt after rotation used %s", s.KeyID)
 	}
 
@@ -132,7 +133,8 @@ func TestSealEncryptMatchRewrap(t *testing.T) {
 		body map[string]string
 		want string
 	}{
-		"unknown key_id": {map[string]string{"ct": s.CT, "nonce": s.Nonce, "key_id": "NAMES.1", "aad": "case-1", "candidate": "x", "purpose": "dedupe"}, `{"error":"unknown key_id"}`},
+		"unknown key_id": {map[string]string{"ct": s.CT, "nonce": s.Nonce, "key_id": s.KeyID, "aad": "case-1", "candidate": "x", "purpose": "dedupe"}, `{"error":"unknown key_id"}`},
+		"bare name":      {map[string]string{"ct": re.CT, "nonce": re.Nonce, "key_id": "NAMES.2", "aad": "case-1", "candidate": "x", "purpose": "dedupe"}, `{"error":"unknown key_id"}`},
 		"wrong aad":      {map[string]string{"ct": re.CT, "nonce": re.Nonce, "key_id": re.KeyID, "aad": "case-9", "candidate": "x", "purpose": "dedupe"}, `{"error":"cannot open"}`},
 		"other nonce":    {map[string]string{"ct": re.CT, "nonce": s.Nonce, "key_id": re.KeyID, "aad": "case-1", "candidate": "x", "purpose": "dedupe"}, `{"error":"cannot open"}`},
 	} {
