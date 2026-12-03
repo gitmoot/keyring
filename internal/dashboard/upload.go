@@ -49,6 +49,10 @@ func inspectKeyFile(filename string, raw []byte) (keyFile, string) {
 	if !utf8.Valid(raw) || strings.ContainsRune(string(raw), 0) {
 		return keyFile{}, "The file is not a text key file. Upload the .p8 or .pem file itself."
 	}
+	// A seal key is never uploaded, wherever in the file it is (#221).
+	if strings.Contains(string(raw), seal.Prefix) {
+		return keyFile{}, errSealPasted.Error()
+	}
 	lower := strings.ToLower(filename)
 	p8 := strings.HasSuffix(lower, ".p8")
 	if !strings.Contains(string(raw), "-----BEGIN") {
@@ -57,9 +61,6 @@ func inspectKeyFile(filename string, raw []byte) (keyFile, string) {
 		}
 		if strings.HasSuffix(lower, ".pem") || strings.HasSuffix(lower, ".key") {
 			return keyFile{}, "This file has no PEM private key in it. Check you picked the right file."
-		}
-		if seal.HasPrefix(string(raw)) {
-			return keyFile{}, errSealPasted.Error()
 		}
 		// No fingerprint: a hash of a secret confirms a guess at it (#128).
 		return keyFile{Kind: "text value"}, ""

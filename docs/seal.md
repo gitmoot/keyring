@@ -18,7 +18,8 @@ open **Add key** and use **Create a seal service**. Give:
 
 - the service name;
 - optionally the key name (by default the service name in capitals, so
-  `names` gets `NAMES`);
+  `names` gets `NAMES`); at most 95 characters, so every `key_id` under it
+  fits in 128;
 - optionally a project.
 
 Keyring generates the first value, `NAMES.1`, and adds the service:
@@ -30,12 +31,18 @@ Keyring generates the first value, `NAMES.1`, and adds the service:
 You can also paste that service's settings as JSON (`service`, `auth` and
 optionally `key` and `project`). Keyring still generates the key.
 
-A seal key looks like `keyring-seal-v1:` followed by 64 hex digits. Keyring
-refuses such a value wherever a value can be typed or pasted:
+A seal key is `keyring-seal-v1:` followed by the standard base64 (with
+padding) of 32 random bytes. Keyring refuses such a value wherever a value
+can be typed or pasted, and a file that holds the prefix anywhere:
 
 - **Add key** and **Add value** on the dashboard;
 - uploads and consent links;
-- `keyring set`.
+- `keyring set` (and `set --file`).
+
+A seal service's key holds only numbered values (`NAMES.1`, `NAMES.2`, …),
+each a seal key keyring generated. `keyring set` and `keyring delete` refuse
+any name under a key that holds seal values: seal keys change only on the
+dashboard.
 
 You cannot connect an existing key as a seal service, and an existing service
 cannot be switched to `aes-gcm-seal`.
@@ -96,7 +103,8 @@ body is one JSON object of at most 16 KiB, with no unknown fields. `ct` and
 
 Field rules:
 
-- `plaintext` and `candidate` are 1–1024 bytes of UTF-8.
+- `plaintext` and `candidate` are 1–1024 bytes of UTF-8 without control
+  characters (no line breaks or tabs).
 - `aad` (1–256 bytes), `ticket` (1–128) and `key_id` (1–128) are printable
   ASCII without spaces. They are written to the audit log as they are, so
   never put a name in them. Use a record id instead.
@@ -108,16 +116,18 @@ another `aad`, or under another service, fails.
 
 **Match** compares the two texts after normalising both:
 
-1. Unicode canonical decomposition (NFD), with combining marks removed
-   (`Zoë` matches `Zoe`).
+1. Unicode canonical decomposition (NFD), with nonspacing marks (Mn) and
+   enclosing marks (Me) removed (`Zoë` matches `Zoe`); spacing marks (Mc),
+   such as Indic vowel signs, are kept.
 2. Full case folding (`STRASSE` matches `straße`).
 3. White space runs collapsed to one space, and leading and trailing space
    trimmed.
 
 ### Errors
 
-Errors are JSON `{"error": "..."}`, except a refusal before the seal op is
-known (a token or path problem), which stays plain text. No error repeats
+Errors are JSON `{"error": "..."}` once the path names a seal op (an expired
+grant, a path the role may not use, a refusal of the op itself). A refusal
+before that (a token or source problem) stays plain text. No error repeats
 any input.
 
 | Status | When |
@@ -127,10 +137,11 @@ any input.
 | 422 `{"error":"unknown key_id"}` | `key_id` is not a value the service has now (for example, it was removed). |
 | 422 `{"error":"cannot open"}` | The ciphertext does not open with that key, `aad` and service. |
 | 429 | `daily_requests`, `seal_max_matches_per_day` or `seal_max_reveals_per_day` reached. |
-| 503 | The service has no seal key, a value under its key is not a seal key keyring generated, or the daily counts or reveals cannot be saved. |
+| 503 | The service has no seal key; any value under its key is not a numbered seal key keyring generated (every op is refused until it is removed); the daily counts or reveals cannot be saved; the reveal inbox is full (`reveal inbox full`, 1000 waiting); or, for reveal, no dashboard shows the reveals (instance mode, or `keyring serve` without the dashboard). |
 
 A capped call counts when it is accepted, before decryption. A call answered
-with 422 or 503 still counts.
+with 422 or 503 still counts against its seal cap. A call refused by a seal
+cap (429) or with 503 does not spend `daily_requests`.
 
 The audit line of a seal call holds the op, purpose, ticket, aad, key_id and
 result (for example `result=true`, `result=revealed` or `result=cannot-open`),
@@ -146,22 +157,33 @@ with whichever value the `key_id` names.
 To rotate, open the service's page and use **Rotate** (it asks for your
 password). Keyring generates the next value, which becomes current, and
 keeps the older ones. Rewrap each stored ciphertext, then remove the old
-value on the key's page. Removing a seal value needs a ticked confirmation,
-because every ciphertext still under it stops opening (`unknown key_id`).
+value on the key's page. Removing a seal value, or deleting a key that holds
+seal values (**Delete value only** or **Remove completely**), needs a ticked
+confirmation, because every ciphertext still under it stops opening
+(`unknown key_id`).
 
 Seal keys and their values cannot be renamed or moved, because that would
-change their `key_id`. Numbers are never reused, so an old ciphertext's
-`key_id` never names a newer key.
+change their `key_id`. Numbers are never reused, even after the whole key is
+deleted and made again under the same name, so an old ciphertext's `key_id`
+never names a newer key.
 
 ## 5. Reveals
 
 A reveal call stores the request (role, ticket, aad, key_id and the
 ciphertext, never the plaintext). It is shown on the service's dashboard page
 under **Reveals**. The page opens each one with the service's current keys,
-shows the plaintext with a Copy button, and records `seal_reveals_shown` in
-the audit log. When you have dealt with the request, press **Done** (it asks
-for your password) to remove it. Reveals not marked done are dropped after 30
-days.
+shows the plaintext in a read-only box with an exact Copy button, and records
+`seal_reveals_shown` in the audit log with the count and ids of the reveals
+whose plaintext it showed. When you have dealt with the request, press
+**Done** (it asks for your password) to remove it. Reveals not marked done
+are dropped after 30 days, when the file is loaded and when the page is read.
+At most 1000 reveals wait; past that a reveal is refused with 503 `reveal
+inbox full` until you mark some done. If the reveals file cannot be read, the
+page says `reveal inbox unavailable` and why.
+
+Reveal needs the dashboard: without one (instance mode, or `keyring serve`
+without the dashboard) every reveal is refused with 503, since no one would
+see the plaintext.
 
 ## State files
 
@@ -171,4 +193,5 @@ Next to the key store (or the instance state), keyring keeps two files:
 - `<store>.seal-reveals.json` holds the waiting reveals.
 
 Neither holds a plaintext. If either file is unreadable, keyring leaves it as
-it is and refuses capped ops (or reveals) with 503 until you fix it.
+it is and refuses capped ops (or reveals) with 503 until you fix it. Deleting
+an instance removes both with its state.

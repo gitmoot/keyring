@@ -60,7 +60,7 @@ func bitcoinImport(configPath, storePath, network, name string, stdin io.Reader,
 	if err := checkBitcoinValue(configPath, storePath, name, value); err != nil {
 		return err
 	}
-	if err := store.Set(storePath, name, value); err != nil {
+	if err := setKey(storePath, name, value); err != nil {
 		return err
 	}
 	fmt.Fprintf(stdout, "stored %s\nfingerprint: %s\nnetwork:     %s\nkind:        %s\nfirst receive addresses (check them in your wallet):\n", name, d.Fingerprint, d.Network, d.Kind)

@@ -1,6 +1,7 @@
 package dashboard
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,6 +35,26 @@ func registerSeal(b *Backend) {
 	b.Admin.Handle("POST /new/seal", b.addSeal)
 	b.Admin.Handle("POST /services/{name}/seal-rotate", b.rotateSeal)
 	b.Admin.Handle("POST /services/{name}/seal-reveals/{id}/done", b.sealRevealDone)
+	// The reveals are shown here, so agents may ask for them now.
+	b.Proxy.ServeSealInbox()
+}
+
+// sealRevealShown is a reveal as the page shows it: Exact is its plaintext
+// in base64, which Copy uses, as on the reveal page.
+type sealRevealShown struct {
+	server.SealRevealView
+	Exact string
+}
+
+// sealHeld reports whether a stored value under key name (name or
+// name.<part>) is a seal key, or looks like one.
+func sealHeld(keys map[string]string, name string) bool {
+	for stored, value := range keys {
+		if base, _ := store.SplitPart(stored); base == name && seal.HasPrefix(value) {
+			return true
+		}
+	}
+	return false
 }
 
 // sealSettings are the settings an agent may hand the owner to paste.
@@ -113,7 +134,7 @@ func (b *Backend) addSeal(w http.ResponseWriter, r *http.Request, sid string) {
 		}
 	}
 	next.Services[f.Service] = policy.Service{Key: f.Key, Auth: policy.AuthAESGCMSeal, Project: f.Project}
-	cfg := &policy.Config{Rules: b.rules(), AccessList: next}
+	cfg := &policy.Config{Rules: b.ownRules(), AccessList: next}
 	if err := cfg.Validate(); err != nil {
 		again(http.StatusBadRequest, err.Error())
 		return
@@ -158,7 +179,7 @@ func (b *Backend) addSeal(w http.ResponseWriter, r *http.Request, sid string) {
 		b.fail(w, sid, undoMeta(err))
 		return
 	}
-	saved, err := policy.SaveAccess(b.rules(), next)
+	saved, err := policy.SaveAccess(b.ownRules(), next)
 	if err != nil {
 		if delErr := store.Delete(b.StorePath, full); delErr != nil {
 			err = errors.Join(err, fmt.Errorf("removing the new seal key failed too: %w", delErr))
@@ -306,23 +327,25 @@ func (b *Backend) sealPage(sid, name string, svc policy.Service) map[string]any 
 		} else {
 			data["SealCurrent"], data["SealOlder"] = ids[0], ids[1:]
 		}
-		var broken []string
-		for _, id := range ids {
-			if !seal.IsKey(keys[id]) {
-				broken = append(broken, id)
-			}
-		}
-		data["SealBroken"] = broken
+		data["SealBroken"] = policy.SealBroken(svc, keys)
 	}
-	reveals := b.Proxy.SealReveals(name)
-	data["SealReveals"] = reveals
-	if len(reveals) > 0 {
-		ids := make([]string, 0, len(reveals))
-		for _, rv := range reveals {
-			ids = append(ids, rv.ID)
+	views, err := b.Proxy.SealReveals(name)
+	if err != nil {
+		data["SealInboxError"] = err.Error()
+		return data
+	}
+	reveals := make([]sealRevealShown, 0, len(views))
+	var shown []string
+	for _, rv := range views {
+		reveals = append(reveals, sealRevealShown{SealRevealView: rv, Exact: base64.StdEncoding.EncodeToString([]byte(rv.Plaintext))})
+		if rv.Problem == "" {
+			shown = append(shown, rv.ID)
 		}
-		slices.Sort(ids)
-		b.Admin.Audit("seal_reveals_shown", sid, map[string]any{"service": name, "reveals": ids})
+	}
+	data["SealReveals"] = reveals
+	if len(shown) > 0 {
+		slices.Sort(shown)
+		b.Admin.Audit("seal_reveals_shown", sid, map[string]any{"service": name, "count": len(shown), "reveals": shown})
 	}
 	return data
 }

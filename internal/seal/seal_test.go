@@ -94,13 +94,19 @@ func TestNormalize(t *testing.T) {
 	if !Match("José Núñez", "JOSE   NUNEZ") || Match("José Núñez", "Jose Nunes") {
 		t.Fatal("Match")
 	}
+	// Enclosing marks (Me) go; spacing marks (Mc) carry meaning and stay:
+	// Devanagari का (ka + aa sign) is not क (ka).
+	if !Match("A\u20dd\u0488b", "ab") || Match("\u0915\u093e", "\u0915") {
+		t.Fatal("Match with Me or Mc marks")
+	}
 }
 
 // accented are letters with a precomposed accent, each normalising to its
 // ASCII base.
 var accented = []rune("éèêëáàâäåãíìîïóòôöõúùûüñçýÉÈÁÀÅÖÜÑÇ")
 
-var marks = []rune{'\u0301', '\u0300', '\u0308', '\u0303', '\u0327', '\u030a'}
+// marks are nonspacing (Mn) and enclosing (Me) marks, which Normalize drops.
+var marks = []rune{'\u0301', '\u0300', '\u0308', '\u0303', '\u0327', '\u030a', '\u20dd', '\u20de', '\u0488', '\u0489'}
 
 var spaces = []string{" ", "  ", "\t", "\u00a0", "\u2003", "\n", " \u3000 "}
 

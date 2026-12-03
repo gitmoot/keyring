@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -365,7 +366,7 @@ func TestBitcoinKeyIsNeverSentUpstream(t *testing.T) {
 	if pw.Code != http.StatusServiceUnavailable || !strings.Contains(poolAudit.String(), note) {
 		t.Fatalf("pool with a Bitcoin value: %d %s", pw.Code, poolAudit.String())
 	}
-	if _, err := h.TestKey(context.Background(), h.Config().Services["api"], bitcointest.WIF); err == nil || err.Error() != bitcoinKeyRefused {
+	if _, err := h.TestKey(context.Background(), h.Config().Services["api"], bitcointest.WIF); err == nil || !errors.Is(err, policy.ErrBitcoinKeyRefused) {
 		t.Fatalf("test with a Bitcoin key: %v", err)
 	}
 	if n := calls.Load(); n != 0 {

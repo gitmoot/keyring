@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/gitmoot/keyring/internal/bitcoin/bitcointest"
+	"github.com/gitmoot/keyring/internal/server"
 )
 
 const adminToken = "supervisor-admin-token"
@@ -208,8 +209,20 @@ func TestCreateUseRotateDelete(t *testing.T) {
 		t.Fatalf("new data key: %v", err)
 	}
 
-	// Delete: the state file is gone, the proxy stops, nothing is unlocked.
+	// Delete: the state file and its seal sidecars are gone, the proxy
+	// stops, nothing is unlocked.
+	sidecars := []string{server.SealCountsPath(statePath), server.SealRevealsPath(statePath)}
+	for _, path := range sidecars {
+		if err := os.WriteFile(path, []byte(`{"version":1}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	x.must("DELETE", "/instance", nil)
+	for _, path := range sidecars {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s after delete: %v", filepath.Base(path), err)
+		}
+	}
 	select {
 	case <-x.in.Wiped():
 	default:

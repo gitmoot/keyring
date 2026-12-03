@@ -899,9 +899,13 @@ func (in *Instance) wipe(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	if in.opt.StatePath != "" {
-		if err := shred(in.opt.StatePath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			writeError(w, err)
-			return
+		// The seal counts and reveals (role names, tickets, ciphertexts)
+		// go with the state.
+		for _, path := range []string{in.opt.StatePath, server.SealCountsPath(in.opt.StatePath), server.SealRevealsPath(in.opt.StatePath)} {
+			if err := shred(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				writeError(w, err)
+				return
+			}
 		}
 	}
 	in.closeListeners(nil)

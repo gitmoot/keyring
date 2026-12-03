@@ -115,8 +115,10 @@ func Open(value, service, aad string, ct, nonce []byte) ([]byte, error) {
 }
 
 // Normalize is what match compares: canonical decomposition with the
-// combining marks dropped (accents), case folded, every run of white space
-// one space, no space at either end. Invalid UTF-8 counts as U+FFFD.
+// nonspacing (Mn) and enclosing (Me) marks dropped (accents; spacing marks,
+// Mc, carry meaning in some scripts and stay), case folded, every run of
+// white space one space, no space at either end. Invalid UTF-8 counts as
+// U+FFFD.
 func Normalize(s string) string {
 	s = stripMarks(s)
 	s = cases.Fold().String(s)
@@ -142,7 +144,7 @@ func Normalize(s string) string {
 func stripMarks(s string) string {
 	s = norm.NFD.String(strings.ToValidUTF8(s, string(utf8.RuneError)))
 	return strings.Map(func(r rune) rune {
-		if unicode.Is(unicode.Mn, r) {
+		if unicode.In(r, unicode.Mn, unicode.Me) {
 			return -1
 		}
 		return r

@@ -130,7 +130,51 @@ func TestSealKeyGuard(t *testing.T) {
 	if strings.Contains(err.Error(), "pasted-secret") {
 		t.Fatal("the guard's message holds the value")
 	}
-	if err := RefuseBitcoinKeys("sk", k1); !errors.Is(err, ErrSealKeyRefused) {
-		t.Fatalf("RefuseBitcoinKeys: %v", err)
+	if err := RefuseStoredKeys("sk", k1); !errors.Is(err, ErrSealKeyRefused) {
+		t.Fatalf("RefuseStoredKeys: %v", err)
+	}
+}
+
+// TestSealKeyNumberedValuesOnly: a seal service's key holds only generated
+// keys under numbers. A plain value under the key's own name, or a named
+// value, is never a seal key and is refused like a pasted one (#222).
+func TestSealKeyNumberedValuesOnly(t *testing.T) {
+	k1, _ := seal.Generate()
+	k2, _ := seal.Generate()
+	svc := sealConfig().Services["names"]
+	for name, keys := range map[string]map[string]string{
+		"bare seal value": {"NAMES": k2, "NAMES.1": k1},
+		"bare alone":      {"NAMES": k2},
+		"named value":     {"NAMES.1": k1, "NAMES.old": k2},
+	} {
+		if got := SealValues(svc, keys, nil); len(got) > 1 || len(got) == 1 && got[0] != "NAMES.1" {
+			t.Errorf("%s: SealValues = %v", name, got)
+		}
+		err := sealConfig().CheckBitcoinKeys(keys)
+		var refused *BitcoinKeyError
+		if !errors.As(err, &refused) || refused.Kind != KeyUseNotSeal || refused.Key == "NAMES.1" {
+			t.Errorf("%s: CheckBitcoinKeys = %v", name, err)
+		}
+		if got := SealBroken(svc, keys); len(got) != 1 || got[0] == "NAMES.1" {
+			t.Errorf("%s: SealBroken = %v", name, got)
+		}
+	}
+}
+
+// TestSealKeyNameMax: every key_id a seal service can be issued fits the
+// key_id a call may send.
+func TestSealKeyNameMax(t *testing.T) {
+	cfg := sealConfig()
+	name := "N" + strings.Repeat("A", SealKeyNameMax-1)
+	cfg.Services["names"] = Service{Key: name, Auth: AuthAESGCMSeal}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("a %d-byte key name: %v", len(name), err)
+	}
+	if id := name + "." + strings.Repeat("9", 32); len(id) != SealKeyIDMax {
+		t.Fatalf("the longest key_id is %d bytes", len(id))
+	}
+	cfg.Services["names"] = Service{Key: name + "A", Auth: AuthAESGCMSeal}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "at most") {
+		t.Fatalf("a key name one byte too long: %v", err)
 	}
 }

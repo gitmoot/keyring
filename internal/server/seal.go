@@ -29,7 +29,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/gitmoot/keyring/internal/fileutil"
@@ -45,7 +47,9 @@ const (
 	sealTextMax   = 1024
 	sealAADMax    = 256
 	sealTicketMax = 128
-	sealKeyIDMax  = 128
+	// sealRevealsMax bounds the reveals waiting for the owner: past it the
+	// inbox is full, and the reveals file stays within sealStateBytes.
+	sealRevealsMax = 1000
 	// sealRevealDays is how long a reveal waits on the owner's dashboard.
 	sealRevealDays = 30
 	// sealStateBytes bounds each seal state file.
@@ -204,7 +208,7 @@ func decodeSeal(op string, body io.Reader) (sealCall, error) {
 	if op == policy.SealEncrypt {
 		return c, nil
 	}
-	if !sealToken(c.keyID, sealKeyIDMax) {
+	if !sealToken(c.keyID, policy.SealKeyIDMax) {
 		return sealCall{}, errors.New("key_id must be the key_id encrypt or rewrap answered")
 	}
 	c.ct, err = base64.StdEncoding.Strict().DecodeString(ct)
@@ -219,10 +223,11 @@ func decodeSeal(op string, body io.Reader) (sealCall, error) {
 }
 
 // sealText checks a plaintext or candidate: 1-1024 bytes (UTF-8 was checked
-// on the whole body).
+// on the whole body) without control characters. A name never needs one,
+// and a line break or tab would not show as sent on the owner's dashboard.
 func sealText(field, s string) error {
-	if s == "" || len(s) > sealTextMax {
-		return fmt.Errorf("%s must be 1-%d bytes of UTF-8", field, sealTextMax)
+	if s == "" || len(s) > sealTextMax || strings.ContainsFunc(s, unicode.IsControl) {
+		return fmt.Errorf("%s must be 1-%d bytes of UTF-8 without control characters (line breaks, tabs)", field, sealTextMax)
 	}
 	return nil
 }
@@ -284,24 +289,36 @@ func (h *Handler) serveSeal(w http.ResponseWriter, r *http.Request, snap *snapsh
 		fail(http.StatusBadRequest, err.Error(), "")
 		return
 	}
+	if op == policy.SealReveal && !h.seal.inbox.Load() {
+		fail(http.StatusServiceUnavailable, "reveal shows the plaintext on the owner's dashboard, and this keyring serves none", sealNote(op, c, c.keyID, "no-inbox"))
+		return
+	}
 	if !h.take(role, service, access.DailyRequests, start) {
 		fail(http.StatusTooManyRequests, "daily limit reached", "")
 		return
 	}
 	if limit := access.SealCap(op); limit > 0 {
 		if status, why := h.seal.count(role, service, op, limit, h.now); status != http.StatusOK {
+			// A refused call spends no daily request, as for a 503.
+			h.refund(role, service, access.DailyRequests, start)
 			fail(status, why, sealNote(op, c, c.keyID, "refused"))
 			return
 		}
 	}
-	values := policy.SealValues(svc, snap.keys, snap.order[svc.Key])
+	values := snap.sealValues[service]
 	unavailable := func(name string) {
 		h.refund(role, service, access.DailyRequests, start)
-		fail(http.StatusServiceUnavailable, "seal key unavailable: "+name+" is not a seal key the keyring generated", sealNote(op, c, name, "unavailable"))
+		fail(http.StatusServiceUnavailable, "seal key unavailable: "+name+" is not a seal key the keyring generated under a number", sealNote(op, c, name, "unavailable"))
 	}
 	if len(values) == 0 {
 		h.refund(role, service, access.DailyRequests, start)
 		fail(http.StatusServiceUnavailable, "seal key unavailable: "+svc.Key+" has no value; the owner generates one on the service's page", sealNote(op, c, "", "unavailable"))
+		return
+	}
+	// A damaged key set fails closed: no op runs while any value of the
+	// key is not a seal key it may use.
+	if broken := snap.sealBroken[service]; broken != "" {
+		unavailable(broken)
 		return
 	}
 	current := values[0]
@@ -312,12 +329,7 @@ func (h *Handler) serveSeal(w http.ResponseWriter, r *http.Request, snap *snapsh
 			fail(http.StatusUnprocessableEntity, "unknown key_id", sealNote(op, c, c.keyID, "unknown-key-id"))
 			return
 		}
-		value := snap.keys[c.keyID]
-		if !seal.IsKey(value) {
-			unavailable(c.keyID)
-			return
-		}
-		if plain, err = seal.Open(value, service, c.aad, c.ct, c.nonce); err != nil {
+		if plain, err = seal.Open(snap.keys[c.keyID], service, c.aad, c.ct, c.nonce); err != nil {
 			fail(http.StatusUnprocessableEntity, "cannot open", sealNote(op, c, c.keyID, "cannot-open"))
 			return
 		}
@@ -331,6 +343,7 @@ func (h *Handler) serveSeal(w http.ResponseWriter, r *http.Request, snap *snapsh
 	case policy.SealReveal:
 		if err := h.seal.addReveal(SealReveal{Role: role, Service: service, Ticket: c.ticket, AAD: c.aad, KeyID: c.keyID,
 			CT: base64.StdEncoding.EncodeToString(c.ct), Nonce: base64.StdEncoding.EncodeToString(c.nonce)}, h.now()); err != nil {
+			h.refund(role, service, access.DailyRequests, start)
 			fail(http.StatusServiceUnavailable, err.Error(), sealNote(op, c, c.keyID, "unsaved"))
 			return
 		}
@@ -338,10 +351,6 @@ func (h *Handler) serveSeal(w http.ResponseWriter, r *http.Request, snap *snapsh
 		reply(http.StatusOK, map[string]bool{"revealed_to_owner": true})
 	default: // encrypt, rewrap
 		value := snap.keys[current]
-		if !seal.IsKey(value) {
-			unavailable(current)
-			return
-		}
 		text := plain
 		if op == policy.SealEncrypt {
 			text = []byte(c.plaintext)
@@ -380,13 +389,21 @@ type sealBook struct {
 	mu sync.Mutex
 	// countsPath and revealsPath are "" until OpenSeal; a file that could
 	// not be read leaves its part unavailable: no capped operation, or no
-	// reveal, until it is fixed.
+	// reveal, until it is fixed. revealsWhy says why the reveals are.
 	countsPath, revealsPath               string
 	countsUnavailable, revealsUnavailable bool
+	revealsWhy                            error
 	day                                   string
 	counts                                map[[3]string]int
 	reveals                               []SealReveal
+	// inbox is set once the owner's dashboard shows the reveals
+	// (ServeSealInbox); without it reveal is refused.
+	inbox atomic.Bool
 }
+
+// ServeSealInbox says the owner's dashboard shows this keyring's reveals.
+// Until it is called, reveal is refused: no one would see the plaintext.
+func (h *Handler) ServeSealInbox() { h.seal.inbox.Store(true) }
 
 type sealCountsFile struct {
 	Version int         `json:"version"`
@@ -417,6 +434,7 @@ func (h *Handler) OpenSeal(base string) error {
 	defer b.mu.Unlock()
 	b.countsPath, b.revealsPath = SealCountsPath(base), SealRevealsPath(base)
 	b.countsUnavailable, b.revealsUnavailable = true, true
+	b.revealsWhy = errors.New("seal reveals file not opened")
 	var errs []error
 	var counts sealCountsFile
 	if found, err := readSealState(b.countsPath, "seal counts", &counts); err != nil {
@@ -438,10 +456,18 @@ func (h *Handler) OpenSeal(base string) error {
 	var reveals sealRevealsFile
 	if found, err := readSealState(b.revealsPath, "seal reveals", &reveals); err != nil {
 		errs = append(errs, err)
+		b.revealsWhy = err
 	} else if found && reveals.Version != 1 {
-		errs = append(errs, errors.New("seal reveals file is not valid"))
+		b.revealsWhy = errors.New("seal reveals file is not valid")
+		errs = append(errs, b.revealsWhy)
 	} else {
-		b.revealsUnavailable, b.reveals = false, reveals.Reveals
+		b.revealsUnavailable, b.revealsWhy, b.reveals = false, nil, reveals.Reveals
+		// Nothing older than sealRevealDays stays on disk.
+		if b.prune(h.now()) {
+			if err := b.saveReveals(); err != nil {
+				errs = append(errs, errors.New("seal reveals file: expired reveals could not be removed"))
+			}
+		}
 	}
 	return errors.Join(errs...)
 }
@@ -473,10 +499,18 @@ func readSealState(path, what string, v any) (bool, error) {
 	return true, nil
 }
 
+// errSealStateFull: a seal state file would be larger than the loader takes
+// (sealStateBytes). It is never written: the writer never commits a file
+// that OpenSeal would refuse.
+var errSealStateFull = errors.New("seal state file would be too large")
+
 func writeSealState(path string, v any) error {
 	raw, err := json.Marshal(v)
 	if err != nil {
 		return err
+	}
+	if len(raw)+1 > sealStateBytes {
+		return errSealStateFull
 	}
 	return fileutil.WriteAtomic(path, append(raw, '\n'), 0o600)
 }
@@ -519,12 +553,16 @@ func sealCapName(op string) string {
 	return "seal_max_" + op + "s_per_day"
 }
 
-// prune drops reveals older than sealRevealDays; callers hold b.mu.
+// prune drops reveals older than sealRevealDays, into a new slice so a
+// caller's earlier b.reveals stays as it was; callers hold b.mu.
 func (b *sealBook) prune(now time.Time) bool {
 	cutoff := now.Add(-sealRevealDays * 24 * time.Hour)
-	n := len(b.reveals)
-	b.reveals = slices.DeleteFunc(b.reveals, func(r SealReveal) bool { return r.Time.Before(cutoff) })
-	return len(b.reveals) != n
+	expired := func(r SealReveal) bool { return r.Time.Before(cutoff) }
+	if !slices.ContainsFunc(b.reveals, expired) {
+		return false
+	}
+	b.reveals = slices.DeleteFunc(slices.Clone(b.reveals), expired)
+	return true
 }
 
 func (b *sealBook) saveReveals() error {
@@ -534,6 +572,10 @@ func (b *sealBook) saveReveals() error {
 	}
 	return writeSealState(b.revealsPath, sealRevealsFile{Version: 1, Reveals: reveals})
 }
+
+// errRevealInboxFull: sealRevealsMax reveals wait already, or one more
+// would not fit the reveals file.
+var errRevealInboxFull = errors.New("reveal inbox full: the owner marks reveals done on the service's page")
 
 // addReveal keeps reveal for the owner, saved before the caller hears it
 // was.
@@ -550,9 +592,16 @@ func (b *sealBook) addReveal(reveal SealReveal, now time.Time) error {
 	}
 	before := b.reveals
 	b.prune(now)
+	if len(b.reveals) >= sealRevealsMax {
+		b.reveals = before
+		return errRevealInboxFull
+	}
 	b.reveals = append(slices.Clip(b.reveals), reveal)
 	if err := b.saveReveals(); err != nil {
 		b.reveals = before
+		if errors.Is(err, errSealStateFull) {
+			return errRevealInboxFull
+		}
 		return errors.New("the reveal could not be saved")
 	}
 	return nil
@@ -568,19 +617,35 @@ type SealRevealView struct {
 
 // SealReveals lists the reveals waiting for the owner on service, oldest
 // first, each opened with the service's keys as they are now. Only the
-// owner's dashboard calls it: it is the one place a plaintext goes.
-func (h *Handler) SealReveals(service string) []SealRevealView {
+// owner's dashboard calls it: it is the one place a plaintext goes. It
+// drops expired reveals from the file too; when the reveals file was
+// refused, it says why instead.
+func (h *Handler) SealReveals(service string) ([]SealRevealView, error) {
 	snap := h.snap.Load()
 	svc, ok := snap.config.Services[service]
-	h.seal.mu.Lock()
+	b := &h.seal
+	b.mu.Lock()
+	if b.revealsPath == "" || b.revealsUnavailable {
+		why := b.revealsWhy
+		b.mu.Unlock()
+		if why == nil {
+			why = errors.New("this keyring keeps no reveals file")
+		}
+		return nil, why
+	}
+	if b.prune(h.now()) {
+		// Kept pruned in memory even if the file is not saved now; the
+		// next save drops them on disk.
+		_ = b.saveReveals()
+	}
 	var list []SealReveal
-	for _, r := range h.seal.reveals {
-		if r.Service == service && !r.Time.Before(h.now().Add(-sealRevealDays*24*time.Hour)) {
+	for _, r := range b.reveals {
+		if r.Service == service {
 			list = append(list, r)
 		}
 	}
-	h.seal.mu.Unlock()
-	values := policy.SealValues(svc, snap.keys, snap.order[svc.Key])
+	b.mu.Unlock()
+	values := snap.sealValues[service]
 	views := make([]SealRevealView, 0, len(list))
 	for _, r := range list {
 		v := SealRevealView{SealReveal: r}
@@ -604,7 +669,7 @@ func (h *Handler) SealReveals(service string) []SealRevealView {
 		}
 		views = append(views, v)
 	}
-	return views
+	return views, nil
 }
 
 // ErrNoSealReveal is SealRevealDone's answer for an id it does not keep.

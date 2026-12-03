@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/gitmoot/keyring/internal/seal"
 	"github.com/gitmoot/keyring/internal/store"
 )
 
@@ -81,20 +82,74 @@ func (a Access) SealCap(op string) int {
 	return 0
 }
 
-// SealValues are the store names of the values of a seal service's key, in
-// the key's list order (order holds value names, kept by the dashboard; see
-// store.OrderParts): the first is the current key. Only names with a value
-// in keys are listed; a plain value under the key's own name counts only
-// while it has no named ones, as for a key pool.
+// SealKeyIDMax is the longest key_id a seal call takes.
+const SealKeyIDMax = 128
+
+// SealKeyNameMax bounds the name of a seal service's key, so that every
+// key_id the keyring issues (KEY.n, n a value name of up to 32 digits) is at
+// most SealKeyIDMax bytes.
+const SealKeyNameMax = SealKeyIDMax - 1 - 32
+
+// SealValues are the store names of the seal keys of a seal service: the
+// numbered values of its key (KEY.1, KEY.2, ...), in the key's list order
+// (order holds value names, kept by the dashboard; see store.OrderParts):
+// the first is the current key. Only names with a value in keys are listed.
+// A seal key holds only numbered values: a plain value under the key's own
+// name, or a named one, is never a seal key (SealBroken).
 func SealValues(svc Service, keys map[string]string, order []string) []string {
 	if svc.Auth != AuthAESGCMSeal {
 		return nil
 	}
-	return keyValues(svc.Key, keys, order)
+	var parts []string
+	for name, value := range keys {
+		if base, part := store.SplitPart(name); base == svc.Key && sealPart(part) && value != "" {
+			parts = append(parts, part)
+		}
+	}
+	if len(parts) == 0 {
+		return nil
+	}
+	store.OrderParts(parts, order)
+	out := make([]string, len(parts))
+	for i, part := range parts {
+		out[i] = svc.Key + "." + part
+	}
+	return out
 }
 
-// keyValues are the values of key base as a key pool and a seal service see
-// them: its named values in list order, or the plain one.
+// SealBroken lists, sorted, the stored values of a seal service's key that
+// are not seal keys it may use: a plain value under the key's own name, a
+// value whose name is not a number, or a value seal.IsKey refuses. While
+// one is there, every call to the service is refused.
+func SealBroken(svc Service, keys map[string]string) []string {
+	if svc.Auth != AuthAESGCMSeal {
+		return nil
+	}
+	var broken []string
+	for name, value := range keys {
+		if base, part := store.SplitPart(name); base == svc.Key && value != "" && (!sealPart(part) || !seal.IsKey(value)) {
+			broken = append(broken, name)
+		}
+	}
+	slices.Sort(broken)
+	return broken
+}
+
+// sealPart reports whether part names a seal key: a number.
+func sealPart(part string) bool {
+	if part == "" {
+		return false
+	}
+	for i := range len(part) {
+		if part[i] < '0' || part[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// keyValues are the values of key base as a key pool sees them: its named
+// values in list order, or the plain one.
 func keyValues(base string, keys map[string]string, order []string) []string {
 	var parts []string
 	for name, value := range keys {

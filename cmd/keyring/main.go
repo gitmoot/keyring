@@ -198,7 +198,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			err = checkBitcoinValue(*configPath, *storePath, fs.Arg(0), value)
 		}
 		if err == nil {
-			err = store.Set(*storePath, fs.Arg(0), value)
+			err = setKey(*storePath, fs.Arg(0), value)
 		}
 		if err == nil {
 			fmt.Fprintf(stdout, "stored %s\n", fs.Arg(0))
@@ -207,7 +207,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		if !need("store") || fs.NArg() != 1 {
 			return 2
 		}
-		if err = store.Delete(*storePath, fs.Arg(0)); err == nil {
+		if err = deleteKey(*storePath, fs.Arg(0)); err == nil {
 			fmt.Fprintf(stdout, "deleted %s\n", fs.Arg(0))
 		}
 	case "list":

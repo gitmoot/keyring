@@ -555,14 +555,14 @@ func (a AccessList) BitcoinKeyOnOtherNetwork(name string, keys map[string]string
 }
 
 // ErrBitcoinKeyRefused refuses to send a stored Bitcoin private key anywhere
-// (RefuseBitcoinKeys).
+// (RefuseStoredKeys).
 var ErrBitcoinKeyRefused = errors.New("bitcoin key refused")
 
 // ErrSealKeyRefused refuses to send a stored seal key anywhere
-// (RefuseBitcoinKeys).
+// (RefuseStoredKeys).
 var ErrSealKeyRefused = errors.New("seal key refused")
 
-// RefuseBitcoinKeys is the one check every outbound use of stored
+// RefuseStoredKeys is the one check every outbound use of stored
 // credentials passes, other than a Bitcoin signing service's: the values
 // about to be sent (a service's key, pool value or extra header to its
 // upstream or in its test request; a refresh token or client secret to an
@@ -572,7 +572,7 @@ var ErrSealKeyRefused = errors.New("seal key refused")
 // which nothing ever sends. Changes may not add such a use
 // (CheckBitcoinKeys), but settings and keys loaded as they are can hold
 // one; this stops it.
-func RefuseBitcoinKeys(values ...string) error {
+func RefuseStoredKeys(values ...string) error {
 	for _, v := range values {
 		if bitcoin.IsKey(v) {
 			return ErrBitcoinKeyRefused
@@ -589,8 +589,8 @@ const (
 	// KeyUseSeal: a service other than the key's seal service would use a
 	// seal key.
 	KeyUseSeal = "seal"
-	// KeyUseNotSeal: a seal service names a value that is not a seal key
-	// the keyring generated.
+	// KeyUseNotSeal: a seal service's key holds a value that is not a seal
+	// key the keyring generated, or not under a number (KEY.1, KEY.2, ...).
 	KeyUseNotSeal = "not-seal"
 )
 
@@ -616,7 +616,7 @@ func (e *BitcoinKeyError) Error() string {
 	case KeyUseSeal:
 		return fmt.Sprintf("%s: %s is a seal key; it can only be used by its seal service", who, e.Key)
 	case KeyUseNotSeal:
-		return fmt.Sprintf("%s: %s is not a seal key the keyring generated; a seal service uses only generated keys (rotate on its page for a new one)", who, e.Key)
+		return fmt.Sprintf("%s: %s is not a seal key the keyring generated under a number (KEY.1, KEY.2, ...); a seal service's key holds only those (rotate on its page for a new one)", who, e.Key)
 	}
 	return fmt.Sprintf("%s: %s is a Bitcoin key; it can only be used by a Bitcoin signing service", who, e.Key)
 }
@@ -649,7 +649,7 @@ func (a AccessList) CheckAddedBitcoinKeys(keys map[string]string, before AccessL
 // there is none. A use is kept when the same service or Workspace account
 // uses the same key name, holding the same value. A use already in force
 // (settings and a store loaded as they are) is refused at request time
-// instead (RefuseBitcoinKeys); it never blocks another change, nor the
+// instead (RefuseStoredKeys); it never blocks another change, nor the
 // change that fixes it.
 func AddedBitcoinKeyUse(uses []BitcoinKeyError, keys map[string]string, kept []BitcoinKeyError, beforeKeys map[string]string) error {
 	for _, u := range uses {
@@ -681,10 +681,8 @@ func (a AccessList) BitcoinKeyUses(keys map[string]string) []BitcoinKeyError {
 	for _, name := range slices.Sorted(maps.Keys(a.Services)) {
 		svc := a.Services[name]
 		if svc.Auth == AuthAESGCMSeal {
-			for _, key := range slices.Sorted(maps.Keys(keys)) {
-				if base, _ := store.SplitPart(key); base == svc.Key && keys[key] != "" && !seal.IsKey(keys[key]) {
-					uses = append(uses, BitcoinKeyError{Service: name, Key: key, Kind: KeyUseNotSeal})
-				}
+			for _, key := range SealBroken(svc, keys) {
+				uses = append(uses, BitcoinKeyError{Service: name, Key: key, Kind: KeyUseNotSeal})
 			}
 			continue
 		}
@@ -1547,6 +1545,9 @@ func (s *Service) validate() error {
 			if _, part := store.SplitPart(s.Key); part != "" {
 				return errors.New("aes-gcm-seal names a key, not one of its values: its values are the seal keys")
 			}
+			if len(s.Key) > SealKeyNameMax {
+				return fmt.Errorf("aes-gcm-seal key name must be at most %d characters, so its key_ids fit in %d", SealKeyNameMax, SealKeyIDMax)
+			}
 		case AuthBitcoinPSBTSign:
 			if s.AppleAds != nil || s.AppStoreConnect != nil || s.SignInWithApple != nil || s.Bitcoin == nil {
 				return errors.New("bitcoin-psbt-sign requires only bitcoin settings")
@@ -1882,28 +1883,23 @@ func checkKeySharing(services map[string]Service, notifyToken string) error {
 			}
 		}
 	}
-	for sealName, sealSvc := range services {
-		if sealSvc.Auth != AuthAESGCMSeal {
-			continue
-		}
-		for name, svc := range services {
-			if name == sealName {
-				continue
-			}
-			for _, key := range svc.KeyNames() {
-				if base, _ := store.SplitPart(key); base == sealSvc.Key {
-					return errors.New("a seal key cannot be shared with another service")
-				}
-			}
-		}
-	}
 	for signerName, signer := range services {
 		if !signer.SignOnly() {
 			continue
 		}
+		isSeal := signer.Auth == AuthAESGCMSeal
 		for name, svc := range services {
-			if name != signerName && slices.Contains(svc.KeyNames(), signer.Key) {
-				return errors.New("a signing key cannot be shared with another service")
+			if name == signerName {
+				continue
+			}
+			for _, key := range svc.KeyNames() {
+				// A seal service's key is all its values.
+				if base, _ := store.SplitPart(key); key == signer.Key || isSeal && base == signer.Key {
+					if isSeal {
+						return errors.New("a seal key cannot be shared with another service")
+					}
+					return errors.New("a signing key cannot be shared with another service")
+				}
 			}
 		}
 	}

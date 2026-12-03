@@ -43,7 +43,8 @@ func sealConfig(t *testing.T, grant policy.Access) *policy.Config {
 
 var sealAll = policy.Access{SealOps: []string{"encrypt", "match", "reveal", "rewrap"}, SealMaxMatchesPerDay: 100, SealMaxRevealsPerDay: 5}
 
-// sealHandler serves cfg with keys and its seal state in a new directory.
+// sealHandler serves cfg with keys and its seal state in a new directory,
+// with a dashboard showing the reveals.
 func sealHandler(t *testing.T, cfg *policy.Config, keys map[string]string) (*Handler, *bytes.Buffer, string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -52,6 +53,7 @@ func sealHandler(t *testing.T, cfg *policy.Config, keys map[string]string) (*Han
 	if err := h.OpenSeal(filepath.Join(dir, "keys.json")); err != nil {
 		t.Fatal(err)
 	}
+	h.ServeSealInbox()
 	return h, audit, dir
 }
 
@@ -175,14 +177,14 @@ func TestSealGrantsAndCaps(t *testing.T) {
 	if w := sealPost(h2, "match", match); w.Code != 429 {
 		t.Fatalf("match after restart = %d %s", w.Code, w.Body)
 	}
-	reveals := h2.SealReveals("names")
+	reveals := sealReveals(t, h2, "names")
 	if len(reveals) != 1 || reveals[0].Plaintext != "Ada Lovelace" || reveals[0].Ticket != "RR-12" || reveals[0].Role != "phobos" {
 		t.Fatalf("reveals = %+v", reveals)
 	}
 	if err := h2.SealRevealDone("names", reveals[0].ID); err != nil {
 		t.Fatal(err)
 	}
-	if len(h2.SealReveals("names")) != 0 || !errors.Is(h2.SealRevealDone("names", reveals[0].ID), ErrNoSealReveal) {
+	if len(sealReveals(t, h2, "names")) != 0 || !errors.Is(h2.SealRevealDone("names", reveals[0].ID), ErrNoSealReveal) {
 		t.Fatal("a reveal marked done is still waiting")
 	}
 

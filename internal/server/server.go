@@ -117,14 +117,19 @@ type snapshot struct {
 	// apns holds a token minter per apns service; one whose key and identity
 	// are unchanged is carried over by Swap, cached token included.
 	apns map[string]*apnsSigner
-	// refusedValues are the values of keys that policy.RefuseBitcoinKeys
-	// refuses (refusedValues), with the note of a call refused for one: a
-	// service never sends one (sendsBitcoinKey).
-	refusedValues map[string]string
+	// refusedValues are the values of keys that policy.RefuseStoredKeys
+	// refuses (refusedValues), with the error a call is refused with for
+	// one: a service never sends one (sendsRefusedKey).
+	refusedValues map[string]error
 	// bitcoinKeyClash names, per Bitcoin signing service whose key also
 	// signs on the other side of mainnet, that other service
 	// (policy.AccessList.BitcoinKeyOnOtherNetwork): it signs nothing.
 	bitcoinKeyClash map[string]string
+	// sealValues and sealBroken are, per seal service, its seal keys in
+	// list order (policy.SealValues) and the first value of its key that is
+	// not one (policy.SealBroken), found once per snapshot.
+	sealValues map[string][]string
+	sealBroken map[string]string
 }
 
 // New builds a handler. keys maps key names to values; audit receives one JSON
@@ -238,12 +243,19 @@ func (h *Handler) SwapWithOrder(config *policy.Config, keys map[string]string, o
 	}
 	snap.signInWithAppleKeys = map[string]*ecdsa.PrivateKey{}
 	snap.bitcoinKeyClash = map[string]string{}
+	snap.sealValues, snap.sealBroken = map[string][]string{}, map[string]string{}
 	for name, svc := range config.Services {
 		if svc.Auth == policy.AuthSignInWithAppleSign {
 			snap.signInWithAppleKeys[name] = parseAppleSigningKey(keys[svc.Key])
 		}
 		if other := config.BitcoinKeyOnOtherNetwork(name, keys); other != "" {
 			snap.bitcoinKeyClash[name] = other
+		}
+		if svc.Auth == policy.AuthAESGCMSeal {
+			snap.sealValues[name] = policy.SealValues(svc, keys, order[svc.Key])
+			if broken := policy.SealBroken(svc, keys); len(broken) > 0 {
+				snap.sealBroken[name] = broken[0]
+			}
 		}
 	}
 	var previous map[string]*apnsSigner
@@ -363,8 +375,18 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.usage.record(rec.Role, rec.Service, rec.Key, rec.Status, start)
 		}
 	}()
+	// sealOp is set once the path is a seal call: every refusal from then
+	// on is JSON {"error": ...}, as serveSeal's are.
+	var sealOp string
 	fail := func(status int, note string) {
 		rec.Status, rec.Note = status, note
+		if sealOp != "" {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(status)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": note})
+			return
+		}
 		http.Error(w, http.StatusText(status)+": "+note, status)
 	}
 
@@ -405,7 +427,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var bitcoinAction string
 	var bitcoinSign bitcoinSignRequest
 	var bitcoinQuery bitcoinAddressQuery
-	var signingAuth, sealOp string
+	var signingAuth string
 	switch r.URL.Path {
 	case appleAdsSignPath:
 		service, rest, ok = "apple-ads", "/", true
@@ -651,8 +673,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// a Bitcoin key (policy.CheckBitcoinKeys), but settings and a store
 	// loaded as they are (serve, a reload, an unlocked instance) may: such
 	// a call is refused here, before anything is sent or charged.
-	if note := snap.sendsBitcoinKey(svc, key, members); note != "" {
-		fail(http.StatusServiceUnavailable, note)
+	if err := snap.sendsRefusedKey(svc, key, members); err != nil {
+		fail(http.StatusServiceUnavailable, err.Error())
 		return
 	}
 	// A key that goes in a header must be a legal header value. Go refuses to
@@ -1097,7 +1119,7 @@ func (h *Handler) TestKey(ctx context.Context, svc policy.Service, key string) (
 	snap := h.snap.Load()
 	// key may come from the store on disk rather than snap: checked itself.
 	if svc.Auth != policy.AuthBitcoinPSBTSign {
-		if err := policy.RefuseBitcoinKeys(key); err != nil {
+		if err := policy.RefuseStoredKeys(key); err != nil {
 			return 0, err
 		}
 	}
@@ -1114,11 +1136,8 @@ func (h *Handler) testRequest(ctx context.Context, snap *snapshot, svc policy.Se
 	if svc.SignOnly() {
 		return nil, errors.New("sign-only service has no upstream test")
 	}
-	if note := snap.sendsBitcoinKey(svc, key, nil); note != "" {
-		if note == bitcoinKeyRefused {
-			return nil, policy.ErrBitcoinKeyRefused
-		}
-		return nil, policy.ErrSealKeyRefused
+	if err := snap.sendsRefusedKey(svc, key, nil); err != nil {
+		return nil, err
 	}
 	if svc.TestPath == "" {
 		return nil, errors.New("the service has no test request")

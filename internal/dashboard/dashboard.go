@@ -213,20 +213,26 @@ func valueOrder(meta map[string]KeyMeta) map[string][]string {
 // the start, and a dashboard change must not roll that back.
 func (b *Backend) rules() policy.Rules { return b.Proxy.Config().Rules }
 
-// diskConfig is the settings a reload would load: the running rules and the
-// access file on disk, validated. Validate stores parsed forms in the
-// consent settings, so they get their own copy: the running ones are read
-// by consent requests without b.Mu.
-func (b *Backend) diskConfig() (*policy.Config, error) {
-	access, err := policy.LoadAccess(b.rules().AccessFile)
-	if err != nil {
-		return nil, err
-	}
+// ownRules is a copy of the running rules a change may validate: Validate
+// stores parsed forms in the consent settings, so the copy has its own;
+// the running ones are read by consent requests without b.Mu.
+func (b *Backend) ownRules() policy.Rules {
 	rules := b.rules()
 	if rules.Consent != nil {
 		consent := *rules.Consent
 		rules.Consent = &consent
 	}
+	return rules
+}
+
+// diskConfig is the settings a reload would load: the running rules (their
+// own copy, ownRules) and the access file on disk, validated.
+func (b *Backend) diskConfig() (*policy.Config, error) {
+	access, err := policy.LoadAccess(b.rules().AccessFile)
+	if err != nil {
+		return nil, err
+	}
+	rules := b.ownRules()
 	cfg := &policy.Config{Rules: rules, AccessList: access}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -1780,6 +1786,7 @@ func (b *Backend) renderKey(w http.ResponseWriter, r *http.Request, sid string, 
 		"Notice": r.URL.Query().Get("done"), "NoticeFingerprint": noticeFP, "Error": r.URL.Query().Get("error"), "EditError": b.keyEditError(r.URL.Query()), "ConnectError": msg,
 		"Connect": f, "Presets": presetOptions(), "Bitcoin": info, "NeverShown": never, "NoticeToken": name == b.Proxy.Config().NotifyTokenKey(),
 		"BitcoinForm": btc, "BitcoinKeyPart": btcPart, "BitcoinReplace": btcReplace, "SealService": b.Proxy.Config().SealKeyOf(name),
+		"SealHeld": b.Proxy.Config().SealKeyOf(name) != "" || sealHeld(values, name),
 	})
 }
 
@@ -2137,6 +2144,19 @@ func (b *Backend) deleteKey(w http.ResponseWriter, r *http.Request, sid string) 
 		http.Redirect(w, r, "/keys/"+name+"?error=no-value", http.StatusSeeOther)
 		return
 	}
+	// Deleting a key that holds seal values makes every ciphertext under
+	// them unreadable for good, as removing one value does.
+	isSeal := b.Proxy.Config().SealKeyOf(name) != "" || sealHeld(keys, name)
+	if isSeal && r.PostFormValue("confirm_seal") != "yes" {
+		http.Redirect(w, r, "/keys/"+name+"?error=seal-delete-confirm", http.StatusSeeOther)
+		return
+	}
+	sealLast := 0
+	for _, kn := range stored {
+		if base, part := store.SplitPart(kn); isSeal && base == name && part != "" {
+			noteNumber(&sealLast, part)
+		}
+	}
 	ofKey := func(k string) bool { b, _ := store.SplitPart(k); return b == name }
 	var removed []string
 	if complete {
@@ -2178,7 +2198,14 @@ func (b *Backend) deleteKey(w http.ResponseWriter, r *http.Request, sid string) 
 	b.Proxy.Swap(b.Proxy.Config(), keys)
 	meta, err := b.loadMeta()
 	if err == nil {
+		// A seal key's numbers are never used again, even by a key made
+		// later under the same name: an old ciphertext's key_id must never
+		// name a new value. The key notes keep the last number.
+		last := max(meta[name].LastNumber, sealLast)
 		delete(meta, name)
+		if isSeal && last > 0 {
+			meta[name] = KeyMeta{LastNumber: last}
+		}
 		for _, kn := range stored {
 			delete(meta, kn)
 		}

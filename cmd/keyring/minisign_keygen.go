@@ -30,7 +30,7 @@ func minisignKeygen(storePath, name string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if err := store.Set(storePath, name, base64.StdEncoding.EncodeToString(priv)); err != nil {
+	if err := setKey(storePath, name, base64.StdEncoding.EncodeToString(priv)); err != nil {
 		return err
 	}
 	_, err = io.WriteString(stdout, minisign.PublicKeyFile(pub))

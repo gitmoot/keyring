@@ -251,6 +251,8 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 <p>Delete only the stored value to keep the service settings for later, or remove this key completely.</p>
 {{if .Row.Services}}<p>Remove completely also deletes these services and all agents' access to them: {{range $i, $s := .Row.Services}}{{if $i}}, {{end}}<strong>{{$s}}</strong>{{end}}. Other stored keys are kept.</p>{{end}}
 {{if .Row.UsedBy}}<label class="check"><input type="checkbox" name="confirm_in_use" value="yes"> Delete even though {{range $i, $r := .Row.UsedBy}}{{if $i}}, {{end}}{{$r}}{{end}} {{if eq (len .Row.UsedBy) 1}}uses{{else}}use{{end}} it</label>{{end}}
+{{if .SealHeld}}<p class="warnbox">This key holds seal keys: every ciphertext under them becomes unreadable for good. Its numbers are never used again.</p>
+<label class="check"><input type="checkbox" name="confirm_seal" value="yes"> Every ciphertext under this key is no longer needed</label>{{end}}
 {{template "password" .}}<div class="actions">{{if .Row.HasValue}}<button class="ghost">Delete value only</button>{{end}}<button class="danger" name="remove_services" value="yes">Remove completely</button></div></form>
 </details>
 {{template "bottom"}}{{end}}
@@ -443,12 +445,13 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 <p class="hint">Rotate generates a new seal key and puts it first: encrypt and rewrap use it, while match, reveal and rewrap still open ciphertexts under the older ones. A ciphertext names its key (key_id), so seal keys keep their names.</p></div>
 <h2 class="section" id="reveals">Reveals</h2>
 {{if eq .Notice "seal-done"}}<p class="notice">Done: the reveal is gone.</p>{{end}}
-{{range .SealReveals}}<form method="post" action="/services/{{$.Name}}/seal-reveals/{{.ID}}/done" class="card request"><input type="hidden" name="csrf" value="{{$.CSRF}}">
+{{with .SealInboxError}}<div class="card"><p class="warnbox">reveal inbox unavailable: {{.}}</p></div>{{else}}{{range .SealReveals}}<form method="post" action="/services/{{$.Name}}/seal-reveals/{{.ID}}/done" class="card request"><input type="hidden" name="csrf" value="{{$.CSRF}}">
 <p class="reqtitle"><b>{{.Role}}</b> asks you to read ticket <span class="mono">{{.Ticket}}</span></p>
-{{if .Problem}}<p><span class="pill warn">cannot show</span> {{.Problem}}</p>{{else}}<label>Plaintext<input id="seal-{{.ID}}" readonly autocomplete="off" spellcheck="false" value="{{.Plaintext}}"></label><div class="actions"><button type="button" class="ghost" data-copy="seal-{{.ID}}">Copy</button></div>{{end}}
+{{if .Problem}}<p><span class="pill warn">cannot show</span> {{.Problem}}</p>{{else}}<label>Plaintext<textarea id="seal-{{.ID}}" data-exact="{{.Exact}}" readonly autocomplete="off" spellcheck="false" rows="4">
+{{.Plaintext}}</textarea></label><div class="actions"><button type="button" class="ghost" data-copy="seal-{{.ID}}">Copy</button></div>{{end}}
 <p class="mute">Context <span class="mono">{{.AAD}}</span> · key <span class="mono">{{.KeyID}}</span> · {{.Time.Format "2006-01-02 15:04"}} UTC</p>
 {{template "password" $}}<div class="actions"><button class="ghost">Done</button></div></form>
-{{else}}<div class="card"><p class="mute">No reveals waiting.</p></div>{{end}}
+{{else}}<div class="card"><p class="mute">No reveals waiting.</p></div>{{end}}{{end}}
 <p class="hint">An agent's reveal waits here for you; the plaintext is shown only on this page, and only to you. Mark it done once handled: it is gone then. Reveals not marked done are dropped after 30 days.</p>{{end}}
 {{if .Editable}}
 <div class="card"><h2>Edit</h2>

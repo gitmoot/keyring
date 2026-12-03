@@ -112,7 +112,7 @@ func SetChecked(path string, values map[string]string, check func(map[string]str
 			return nil, errors.New("empty value")
 		}
 	}
-	return update(path, func(keys map[string]string) error {
+	return Update(path, func(keys map[string]string) error {
 		maps.Copy(keys, values)
 		if check == nil {
 			return nil
@@ -124,7 +124,7 @@ func SetChecked(path string, values map[string]string, check func(map[string]str
 // Delete removes one key. Deleting a missing key is an error, so a typo is
 // not mistaken for a removal.
 func Delete(path, name string) error {
-	_, err := update(path, func(keys map[string]string) error {
+	_, err := Update(path, func(keys map[string]string) error {
 		if _, ok := keys[name]; !ok {
 			return fmt.Errorf("no key named %q", name)
 		}
@@ -147,7 +147,7 @@ func SetAll(path string, values map[string]string) error {
 
 // DeleteAll removes the named credentials together, including partial bundles.
 func DeleteAll(path string, names []string) error {
-	_, err := update(path, func(keys map[string]string) error {
+	_, err := Update(path, func(keys map[string]string) error {
 		for _, name := range names {
 			delete(keys, name)
 		}
@@ -161,7 +161,7 @@ func DeleteAll(path string, names []string) error {
 // added name may be (unless it is moved away in the same update): a move
 // never overwrites a value.
 func Move(path string, moves, add map[string]string) error {
-	_, err := update(path, func(keys map[string]string) error {
+	_, err := Update(path, func(keys map[string]string) error {
 		values := make(map[string]string, len(moves))
 		for from := range moves {
 			v, ok := keys[from]
@@ -199,10 +199,10 @@ func Move(path string, moves, add map[string]string) error {
 	return err
 }
 
-// update is every store write: under the store's lock it reads the store,
+// Update is every store write: under the store's lock it reads the store,
 // lets change edit the map (or refuse, writing nothing), writes that map and
 // returns it.
-func update(path string, change func(keys map[string]string) error) (map[string]string, error) {
+func Update(path string, change func(keys map[string]string) error) (map[string]string, error) {
 	unlock, err := lock(path)
 	if err != nil {
 		return nil, err

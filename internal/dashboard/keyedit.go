@@ -47,6 +47,7 @@ var keyEditErrors = map[string]string{
 	"seal-pasted":          "A seal key is never typed or pasted: the keyring generates seal keys (create a seal service, or use Rotate on its page). Nothing was saved.",
 	"seal-rename":          "Seal keys and their values keep their names: every ciphertext names its value (key_id). Nothing was saved.",
 	"seal-remove-confirm":  "Removing a seal value makes every ciphertext under it unreadable: rewrap them first, then tick the box to confirm. Nothing was removed.",
+	"seal-delete-confirm":  "This key holds seal keys: deleting it makes every ciphertext under them unreadable. Tick the box to confirm. Nothing was deleted.",
 }
 
 // bitcoinErrorCodes maps each sentinel error from internal/bitcoin to its

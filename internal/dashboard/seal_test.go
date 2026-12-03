@@ -129,12 +129,12 @@ func TestSealServiceFromCreateToRevealDone(t *testing.T) {
 	}
 
 	// Done removes the reveal.
-	reveals := e.proxy.SealReveals("names")
+	reveals := sealReveals(t, e.proxy, "names")
 	if len(reveals) != 1 {
 		t.Fatalf("reveals = %d", len(reveals))
 	}
 	done := "/services/names/seal-reveals/" + reveals[0].ID + "/done"
-	if w := e.request("POST", done, url.Values{"password": {"wrong"}}); w.Code != http.StatusForbidden || len(e.proxy.SealReveals("names")) != 1 {
+	if w := e.request("POST", done, url.Values{"password": {"wrong"}}); w.Code != http.StatusForbidden || len(sealReveals(t, e.proxy, "names")) != 1 {
 		t.Fatalf("done without the password: %d", w.Code)
 	}
 	if w := e.request("POST", done, url.Values{"password": {password}}); w.Header().Get("Location") != "/services/names?done=seal-done" {
