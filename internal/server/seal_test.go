@@ -167,7 +167,8 @@ func TestSealGrantsAndCaps(t *testing.T) {
 	if w := sealPost(h, "reveal", reveal); w.Code != 200 || strings.TrimSpace(w.Body.String()) != `{"revealed_to_owner":true}` {
 		t.Fatalf("reveal = %d %s", w.Code, w.Body)
 	}
-	if w := sealPost(h, "reveal", reveal); w.Code != 429 {
+	reveal2 := map[string]string{"ct": s.CT, "nonce": s.Nonce, "key_id": s.KeyID, "aad": "person-7", "purpose": "rights_request", "ticket": "RR-13"}
+	if w := sealPost(h, "reveal", reveal2); w.Code != 429 {
 		t.Fatalf("second reveal = %d %s", w.Code, w.Body)
 	}
 

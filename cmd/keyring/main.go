@@ -370,9 +370,9 @@ func serve(configPath, storePath string, stderr io.Writer) error {
 		fmt.Fprintf(stderr, "bitcoin daily totals unavailable: %v\n", err)
 	}
 	if err := handler.OpenSeal(storePath); err != nil {
-		// Kept closed likewise: capped seal operations and reveals are
-		// refused until the files are fixed.
-		fmt.Fprintf(stderr, "seal counts or reveals unavailable: %v\n", err)
+		// Kept closed likewise: capped seal operations, reveals and
+		// ticketed calls are refused until the files are fixed.
+		fmt.Fprintf(stderr, "seal counts, reveals or tickets unavailable: %v\n", err)
 	}
 	if err := handler.OpenBitfinexNonces(storePath); err != nil {
 		// Kept closed likewise: every Bitfinex call is refused until the

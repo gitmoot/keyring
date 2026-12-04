@@ -285,7 +285,7 @@ func TestSealClosedWritesNothing(t *testing.T) {
 		t.Fatalf("match after close = %d %s", w.Code, w.Body)
 	}
 	base := filepath.Join(dir, "keys.json")
-	for _, path := range []string{SealCountsPath(base), SealRevealsPath(base)} {
+	for _, path := range []string{SealCountsPath(base), SealRevealsPath(base), SealTicketsPath(base)} {
 		if _, err := os.Stat(path); !os.IsNotExist(err) {
 			t.Fatalf("%s written after close: %v", path, err)
 		}
@@ -469,7 +469,8 @@ func TestSealRevealRefusedOnceServiceRemoved(t *testing.T) {
 	gone := *cfg
 	gone.Services = map[string]policy.Service{"api": cfg.Services["api"]}
 	h.Swap(&gone, keys)
-	err := h.addReveal(SealReveal{Role: "phobos", Service: "names", Ticket: "t"}, time.Now())
+	now := time.Now()
+	err := h.addReveal(SealReveal{Role: "phobos", Service: "names", Ticket: "t"}, sealTicketDigest("names", "t"), now.UTC().Format(time.DateOnly), now)
 	if !errors.Is(err, errSealServiceRemoved) || len(h.seal.reveals) != 0 {
 		t.Fatalf("reveal for a removed service = %v, kept %d", err, len(h.seal.reveals))
 	}

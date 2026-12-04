@@ -321,10 +321,11 @@ type cellForm struct {
 	Expires       string // YYYY-MM-DD, UTC
 	// MaxSatsTx and MaxSatsDay are a bitcoin-psbt-sign grant's limits.
 	MaxSatsTx, MaxSatsDay string
-	// SealOps, MaxMatches and MaxReveals are an aes-gcm-seal grant's ops
-	// and daily caps (#221).
-	SealOps                []string
-	MaxMatches, MaxReveals string
+	// SealOps, MaxEncrypts, MaxMatches, MaxReveals and RequireTicket are an
+	// aes-gcm-seal grant's ops, daily caps and ticket requirement (#221, #241).
+	SealOps                             []string
+	MaxEncrypts, MaxMatches, MaxReveals string
+	RequireTicket                       bool
 }
 
 func (f cellForm) Has(method string) bool { return slices.Contains(f.Methods, method) }
@@ -347,6 +348,15 @@ func (f cellForm) sealAccess(acc *policy.Access) string {
 	case len(acc.SealOps) == 0:
 		return "Tick at least one seal op (encrypt, match, reveal or rewrap): a grant on a seal service allows only the ops ticked here."
 	}
+	if acc.AllowsSeal(policy.SealEncrypt) {
+		if s := strings.TrimSpace(f.MaxEncrypts); s != "" {
+			n, err := strconv.Atoi(s)
+			if err != nil || n < 1 {
+				return "Give the encrypts per day, a whole number of 1 or more, or leave it blank for no limit."
+			}
+			acc.SealMaxEncryptsPerDay = n
+		}
+	}
 	if acc.AllowsSeal(policy.SealMatch) {
 		n, err := strconv.Atoi(strings.TrimSpace(f.MaxMatches))
 		if err != nil || n < 1 {
@@ -360,6 +370,12 @@ func (f cellForm) sealAccess(acc *policy.Access) string {
 			return fmt.Sprintf("Give the reveals per day, from 1 to %d: each shows you a plaintext here.", policy.SealMaxRevealsCeiling)
 		}
 		acc.SealMaxRevealsPerDay = n
+	}
+	if f.RequireTicket {
+		if !acc.AllowsSeal(policy.SealEncrypt) && !acc.AllowsSeal(policy.SealMatch) && !acc.AllowsSeal(policy.SealReveal) {
+			return "Requiring a single-use ticket applies only when encrypt, match or reveal is ticked."
+		}
+		acc.SealRequireTicket = true
 	}
 	return ""
 }
@@ -382,12 +398,16 @@ func formFromAccess(role, service string, acc policy.Access, on bool) cellForm {
 		f.MaxSatsDay = strconv.FormatInt(acc.BitcoinMaxSatsPerDay, 10)
 	}
 	f.SealOps = slices.Clone(acc.SealOps)
+	if acc.SealMaxEncryptsPerDay > 0 {
+		f.MaxEncrypts = strconv.Itoa(acc.SealMaxEncryptsPerDay)
+	}
 	if acc.SealMaxMatchesPerDay > 0 {
 		f.MaxMatches = strconv.Itoa(acc.SealMaxMatchesPerDay)
 	}
 	if acc.SealMaxRevealsPerDay > 0 {
 		f.MaxReveals = strconv.Itoa(acc.SealMaxRevealsPerDay)
 	}
+	f.RequireTicket = acc.SealRequireTicket
 	if acc.Expires != nil {
 		f.Expires = acc.Expires.UTC().Format(time.DateOnly)
 	}
@@ -502,7 +522,8 @@ func (b *Backend) saveCell(w http.ResponseWriter, r *http.Request, sid string) {
 		Mode: r.PostFormValue("mode"), Methods: r.PostForm["method"], Paths: r.PostFormValue("paths"),
 		Daily: r.PostFormValue("daily"), Expires: r.PostFormValue("expires"),
 		MaxSatsTx: r.PostFormValue("max_sats_tx"), MaxSatsDay: r.PostFormValue("max_sats_day"),
-		SealOps: r.PostForm["seal_op"], MaxMatches: r.PostFormValue("max_matches"), MaxReveals: r.PostFormValue("max_reveals"),
+		SealOps: r.PostForm["seal_op"], MaxEncrypts: r.PostFormValue("max_encrypts"), MaxMatches: r.PostFormValue("max_matches"), MaxReveals: r.PostFormValue("max_reveals"),
+		RequireTicket: r.PostFormValue("seal_require_ticket") == "yes",
 	}
 	if !b.Admin.Confirm(sid, r.PostFormValue("password")) {
 		b.renderCell(w, sid, http.StatusForbidden, f, "Enter your dashboard password to change access.")
@@ -568,7 +589,8 @@ func (b *Backend) saveCell(w http.ResponseWriter, r *http.Request, sid string) {
 			fields["bitcoin_max_sats_per_tx"], fields["bitcoin_max_sats_per_day"] = acc.BitcoinMaxSatsPerTx, acc.BitcoinMaxSatsPerDay
 		}
 		if len(acc.SealOps) > 0 {
-			fields["seal_ops"], fields["seal_max_matches_per_day"], fields["seal_max_reveals_per_day"] = acc.SealOps, acc.SealMaxMatchesPerDay, acc.SealMaxRevealsPerDay
+			fields["seal_ops"], fields["seal_max_encrypts_per_day"], fields["seal_max_matches_per_day"], fields["seal_max_reveals_per_day"], fields["seal_require_ticket"] =
+				acc.SealOps, acc.SealMaxEncryptsPerDay, acc.SealMaxMatchesPerDay, acc.SealMaxRevealsPerDay, acc.SealRequireTicket
 		}
 		if acc.Expires != nil {
 			fields["expires"] = acc.Expires.Format(time.DateOnly)

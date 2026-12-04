@@ -15,8 +15,10 @@ package server
 //   rewrap  {"ct", "nonce", "key_id", "aad"}                       -> {"ct", "nonce", "key_id"}
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -52,8 +54,17 @@ const (
 	sealRevealsMax = 1000
 	// sealRevealDays is how long a reveal waits on the owner's dashboard.
 	sealRevealDays = 30
-	// sealStateBytes bounds each seal state file.
+	// sealTicketDays is how long a seen ticket is remembered on disk before
+	// pruning at start.
+	sealTicketDays = 400
+	// sealStateBytes bounds each JSON seal state file (counts, reveals).
 	sealStateBytes = 4 << 20
+	// sealTicketsMaxBytes bounds the append-only seen-tickets log at start
+	// (256 MiB holds >3.5M tickets at 76 bytes/line).
+	sealTicketsMaxBytes = 256 << 20
+	// sealTicketLineLen is the exact length of one ticket log line without
+	// its trailing newline: "YYYY-MM-DD <64-hex-sha256>".
+	sealTicketLineLen = len(time.DateOnly) + 1 + 2*sha256.Size
 )
 
 // Purposes a match and a reveal name.
@@ -81,11 +92,19 @@ func sealRoute(path string) (service, op string) {
 	return service, op
 }
 
-// SealCountsPath and SealRevealsPath are where the daily seal counts and
-// the reveals waiting for the owner are kept for the keyring whose store
-// (or instance state) is base, like BitcoinSpendPath.
+// SealCountsPath, SealRevealsPath and SealTicketsPath are where the daily
+// seal counts, the reveals waiting for the owner, and the seen single-use
+// tickets are kept for the keyring whose store (or instance state) is base,
+// like BitcoinSpendPath.
 func SealCountsPath(base string) string  { return base + ".seal-counts.json" }
 func SealRevealsPath(base string) string { return base + ".seal-reveals.json" }
+func SealTicketsPath(base string) string { return base + ".seal-tickets.log" }
+
+// sealTicketDigest is the keyed-by-service SHA-256 of a ticket stored on
+// disk: never the ticket text itself.
+func sealTicketDigest(service, ticket string) [32]byte {
+	return sha256.Sum256([]byte(service + "\x00" + ticket))
+}
 
 // sealIndex is a seal service's keys, found once per snapshot: ids are
 // their key_ids (seal.KeyID) in the key's list order (policy.SealValues),
@@ -135,6 +154,7 @@ type sealCall struct {
 type sealEncryptBody struct {
 	Plaintext string `json:"plaintext"`
 	AAD       string `json:"aad"`
+	Ticket    string `json:"ticket"`
 }
 
 type sealMatchBody struct {
@@ -144,6 +164,7 @@ type sealMatchBody struct {
 	AAD       string `json:"aad"`
 	Candidate string `json:"candidate"`
 	Purpose   string `json:"purpose"`
+	Ticket    string `json:"ticket"`
 }
 
 type sealRevealBody struct {
@@ -164,8 +185,8 @@ type sealRewrapBody struct {
 
 // sealShapes is each operation's body, for the error of one that is not.
 var sealShapes = map[string]string{
-	policy.SealEncrypt: `{"plaintext", "aad"}`,
-	policy.SealMatch:   `{"ct", "nonce", "key_id", "aad", "candidate", "purpose"}`,
+	policy.SealEncrypt: `{"plaintext", "aad", "ticket"?}`,
+	policy.SealMatch:   `{"ct", "nonce", "key_id", "aad", "candidate", "purpose", "ticket"?}`,
 	policy.SealReveal:  `{"ct", "nonce", "key_id", "aad", "purpose", "ticket"}`,
 	policy.SealRewrap:  `{"ct", "nonce", "key_id", "aad"}`,
 }
@@ -204,21 +225,27 @@ func decodeSeal(op string, body io.Reader) (sealCall, error) {
 		if err := strict(&b); err != nil {
 			return sealCall{}, err
 		}
-		c.plaintext, c.aad = b.Plaintext, b.AAD
+		c.plaintext, c.aad, c.ticket = b.Plaintext, b.AAD, b.Ticket
 		if err := sealText("plaintext", c.plaintext); err != nil {
 			return sealCall{}, err
+		}
+		if c.ticket != "" && !sealToken(c.ticket, sealTicketMax) {
+			return sealCall{}, fmt.Errorf("ticket must be 1-%d bytes of printable ASCII without spaces", sealTicketMax)
 		}
 	case policy.SealMatch:
 		var b sealMatchBody
 		if err := strict(&b); err != nil {
 			return sealCall{}, err
 		}
-		ct, nonce, c.keyID, c.aad, c.candidate, c.purpose = b.CT, b.Nonce, b.KeyID, b.AAD, b.Candidate, b.Purpose
+		ct, nonce, c.keyID, c.aad, c.candidate, c.purpose, c.ticket = b.CT, b.Nonce, b.KeyID, b.AAD, b.Candidate, b.Purpose, b.Ticket
 		if err := sealText("candidate", c.candidate); err != nil {
 			return sealCall{}, err
 		}
 		if !slices.Contains(sealMatchPurposes, c.purpose) {
 			return sealCall{}, errors.New("purpose must be one of " + strings.Join(sealMatchPurposes, ", "))
+		}
+		if c.ticket != "" && !sealToken(c.ticket, sealTicketMax) {
+			return sealCall{}, fmt.Errorf("ticket must be 1-%d bytes of printable ASCII without spaces", sealTicketMax)
 		}
 	case policy.SealReveal:
 		var b sealRevealBody
@@ -346,9 +373,23 @@ func (h *Handler) serveSeal(w http.ResponseWriter, r *http.Request, service stri
 		fail(status, note, "")
 		return
 	}
+	if access.SealRequireTicket && op != policy.SealRewrap && c.ticket == "" {
+		fail(http.StatusBadRequest, "this grant requires a ticket", sealNote(op, c, c.keyID, "missing-ticket"))
+		return
+	}
 	if op == policy.SealReveal && !h.seal.inbox.Load() {
 		fail(http.StatusServiceUnavailable, "reveal shows the plaintext on the owner's dashboard, and this keyring serves none", sealNote(op, c, c.keyID, "no-inbox"))
 		return
+	}
+	var ticketDigest [32]byte
+	if c.ticket != "" {
+		ticketDigest = sealTicketDigest(service, c.ticket)
+		release, status, msg, result := h.reserveSealTicket(ticketDigest)
+		if status != 0 {
+			fail(status, msg, sealNote(op, c, c.keyID, result))
+			return
+		}
+		defer release()
 	}
 	day, status, why := h.chargeSeal(role, service, op, access.DailyRequests, access.SealCap(op))
 	if status != 0 {
@@ -392,11 +433,18 @@ func (h *Handler) serveSeal(w http.ResponseWriter, r *http.Request, service stri
 	switch op {
 	case policy.SealMatch:
 		matched := seal.Match(string(plain), c.candidate)
+		if c.ticket != "" {
+			if err := h.commitSealTicket(ticketDigest, day); err != nil {
+				refund()
+				fail(http.StatusServiceUnavailable, err.Error(), sealNote(op, c, c.keyID, "tickets-unavailable"))
+				return
+			}
+		}
 		rec.Note = sealNote(op, c, c.keyID, fmt.Sprint(matched))
 		reply(http.StatusOK, map[string]bool{"match": matched})
 	case policy.SealReveal:
 		if err := h.addReveal(SealReveal{Role: role, Service: service, Ticket: c.ticket, AAD: c.aad, KeyID: c.keyID,
-			CT: base64.StdEncoding.EncodeToString(c.ct), Nonce: base64.StdEncoding.EncodeToString(c.nonce)}, h.now()); err != nil {
+			CT: base64.StdEncoding.EncodeToString(c.ct), Nonce: base64.StdEncoding.EncodeToString(c.nonce)}, ticketDigest, day, h.now()); err != nil {
 			refund()
 			fail(http.StatusServiceUnavailable, err.Error(), sealNote(op, c, c.keyID, "unsaved"))
 			return
@@ -415,6 +463,13 @@ func (h *Handler) serveSeal(w http.ResponseWriter, r *http.Request, service stri
 			refund()
 			fail(http.StatusServiceUnavailable, "seal unavailable", sealNote(op, c, currentID, "failed"))
 			return
+		}
+		if c.ticket != "" {
+			if err := h.commitSealTicket(ticketDigest, day); err != nil {
+				refund()
+				fail(http.StatusServiceUnavailable, err.Error(), sealNote(op, c, currentID, "tickets-unavailable"))
+				return
+			}
 		}
 		rec.Key = current
 		rec.Note = sealNote(op, c, currentID, "ok")
@@ -449,15 +504,18 @@ type sealBook struct {
 	waiting atomic.Int32
 	// mu guards the rest; with Handler.mu, it is taken first.
 	mu sync.Mutex
-	// countsPath and revealsPath are "" until OpenSeal; a file that could
-	// not be read leaves its part unavailable: no capped operation, or no
-	// reveal, until it is fixed. revealsWhy says why the reveals are.
-	countsPath, revealsPath               string
-	countsUnavailable, revealsUnavailable bool
-	revealsWhy                            error
-	day                                   string
-	counts                                map[[3]string]int
-	reveals                               []SealReveal
+	// countsPath, revealsPath and ticketsPath are "" until OpenSeal; a file
+	// that could not be read leaves its part unavailable: no capped
+	// operation, no reveal, or no ticketed call, until it is fixed.
+	// revealsWhy says why the reveals are.
+	countsPath, revealsPath, ticketsPath                      string
+	countsUnavailable, revealsUnavailable, ticketsUnavailable bool
+	revealsWhy                                                error
+	day                                                       string
+	counts                                                    map[[3]string]int
+	reveals                                                   []SealReveal
+	seenTickets                                               map[[32]byte]string
+	pendingTickets                                            map[[32]byte]chan struct{}
 	// closed is set by CloseSeal: no seal state file is written after it.
 	// stop ends the pruner OpenSeal starts.
 	closed bool
@@ -631,8 +689,8 @@ func (h *Handler) OpenSeal(base string) error {
 	b := &h.seal
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.countsPath, b.revealsPath = SealCountsPath(base), SealRevealsPath(base)
-	b.countsUnavailable, b.revealsUnavailable = true, true
+	b.countsPath, b.revealsPath, b.ticketsPath = SealCountsPath(base), SealRevealsPath(base), SealTicketsPath(base)
+	b.countsUnavailable, b.revealsUnavailable, b.ticketsUnavailable = true, true, true
 	b.revealsWhy = errors.New("seal reveals file not opened")
 	var errs []error
 	var counts sealCountsFile
@@ -663,6 +721,24 @@ func (h *Handler) OpenSeal(base string) error {
 			if err := b.setReveals(kept); err != nil {
 				errs = append(errs, errors.New("seal reveals file: expired reveals could not be removed"))
 			}
+		}
+	}
+	if all, kept, pruned, err := loadSealTickets(b.ticketsPath, h.now()); err != nil {
+		errs = append(errs, err)
+	} else {
+		b.ticketsUnavailable = false
+		if pruned {
+			if b.closed {
+				b.seenTickets = all
+				errs = append(errs, errors.New("seal tickets file: expired tickets could not be removed"))
+			} else if err := writeSealTickets(b.ticketsPath, kept); err != nil {
+				b.seenTickets = all
+				errs = append(errs, errors.New("seal tickets file: expired tickets could not be removed"))
+			} else {
+				b.seenTickets = kept
+			}
+		} else {
+			b.seenTickets = all
 		}
 	}
 	if b.stop == nil && !b.closed {
@@ -878,11 +954,11 @@ var errRevealInboxFull = errors.New("reveal inbox full: the owner marks reveals 
 // reveal was asked for; its reveals were dropped (DropSealReveals).
 var errSealServiceRemoved = errors.New("service removed")
 
-// addReveal keeps reveal for the owner, saved before the caller hears it
-// was. The service is checked under the reveals' lock against the running
-// access, so a reveal is never kept for a service that DropSealReveals
-// already cleared.
-func (h *Handler) addReveal(reveal SealReveal, now time.Time) error {
+// addReveal keeps reveal for the owner and records its ticket, both saved
+// before the caller hears it was. The service is checked under the reveals'
+// lock against the running access, so a reveal is never kept for a service
+// that DropSealReveals already cleared.
+func (h *Handler) addReveal(reveal SealReveal, digest [32]byte, day string, now time.Time) error {
 	var id [16]byte
 	if _, err := rand.Read(id[:]); err != nil {
 		return errors.New("the reveal could not be saved")
@@ -894,6 +970,9 @@ func (h *Handler) addReveal(reveal SealReveal, now time.Time) error {
 	if b.revealsPath == "" || b.revealsUnavailable {
 		return errors.New("reveals need the reveals file on disk, which is unavailable")
 	}
+	if b.ticketsPath == "" || b.ticketsUnavailable || b.closed {
+		return errSealTicketsUnavailable
+	}
 	if svc, ok := h.snap.Load().config.Services[reveal.Service]; !ok || svc.Auth != policy.AuthAESGCMSeal {
 		return errSealServiceRemoved
 	}
@@ -901,11 +980,239 @@ func (h *Handler) addReveal(reveal SealReveal, now time.Time) error {
 	if len(kept) >= sealRevealsMax {
 		return errRevealInboxFull
 	}
+	prev := b.reveals
 	if err := b.setReveals(append(slices.Clip(kept), reveal)); err != nil {
 		if errors.Is(err, errSealStateFull) {
 			return errRevealInboxFull
 		}
 		return errors.New("the reveal could not be saved")
+	}
+	if err := b.commitTicketLocked(digest, day); err != nil {
+		_ = b.setReveals(prev)
+		return err
+	}
+	return nil
+}
+
+// errSealTicketsUnavailable is returned when the seal tickets log cannot be
+// trusted or written.
+var errSealTicketsUnavailable = errors.New("seal tickets unavailable")
+
+// reserveSealTicket checks that digest has not been seen and reserves it
+// against concurrent calls with the same ticket. If another call holds the
+// reservation, it waits for that call to finish and re-checks.
+func (h *Handler) reserveSealTicket(digest [32]byte) (release func(), status int, msg, result string) {
+	b := &h.seal
+	for {
+		b.mu.Lock()
+		if b.ticketsPath == "" || b.ticketsUnavailable || b.closed {
+			b.mu.Unlock()
+			return nil, http.StatusServiceUnavailable, errSealTicketsUnavailable.Error(), "tickets-unavailable"
+		}
+		if _, used := b.seenTickets[digest]; used {
+			b.mu.Unlock()
+			return nil, http.StatusConflict, "ticket already used", "ticket-reused"
+		}
+		if wait, busy := b.pendingTickets[digest]; busy {
+			b.mu.Unlock()
+			<-wait
+			continue
+		}
+		if b.pendingTickets == nil {
+			b.pendingTickets = map[[32]byte]chan struct{}{}
+		}
+		ch := make(chan struct{})
+		b.pendingTickets[digest] = ch
+		b.mu.Unlock()
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				b.mu.Lock()
+				if b.pendingTickets[digest] == ch {
+					delete(b.pendingTickets, digest)
+					close(ch)
+				}
+				b.mu.Unlock()
+			})
+		}, 0, "", ""
+	}
+}
+
+// commitSealTicket durably appends digest to the tickets log, marks it seen
+// in memory, and releases its pending reservation.
+func (h *Handler) commitSealTicket(digest [32]byte, day string) error {
+	b := &h.seal
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.commitTicketLocked(digest, day)
+}
+
+// commitTicketLocked appends digest to the tickets log and marks it seen.
+// Callers hold b.mu.
+func (b *sealBook) commitTicketLocked(digest [32]byte, day string) error {
+	if b.closed || b.ticketsPath == "" || b.ticketsUnavailable {
+		return errSealTicketsUnavailable
+	}
+	if err := appendSealTicket(b.ticketsPath, day, digest); err != nil {
+		return errSealTicketsUnavailable
+	}
+	if b.seenTickets == nil {
+		b.seenTickets = map[[32]byte]string{}
+	}
+	b.seenTickets[digest] = day
+	if ch, ok := b.pendingTickets[digest]; ok {
+		delete(b.pendingTickets, digest)
+		close(ch)
+	}
+	return nil
+}
+
+// loadSealTickets reads the append-only seen-tickets log at path and checks
+// its format and permissions. Entries older than sealTicketDays before now
+// are omitted from kept (with pruned true). A missing file is empty and no
+// error.
+func loadSealTickets(path string, now time.Time) (all, kept map[[32]byte]string, pruned bool, err error) {
+	parent, err := os.Stat(filepath.Dir(path))
+	if err != nil || !parent.IsDir() || parent.Mode().Perm()&0o022 != 0 {
+		return nil, nil, false, errors.New("seal tickets directory is unavailable or writable by other users")
+	}
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		empty := map[[32]byte]string{}
+		return empty, empty, false, nil
+	}
+	oversized := errors.New("seal tickets file is unavailable, unsafe or oversized")
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 || info.Size() > sealTicketsMaxBytes {
+		return nil, nil, false, oversized
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, false, errors.New("seal tickets file cannot be read")
+	}
+	defer f.Close()
+	all = map[[32]byte]string{}
+	r := bufio.NewReaderSize(io.LimitReader(f, sealTicketsMaxBytes+1), 32<<10)
+	var total int64
+	errInvalid := errors.New("seal tickets file is not valid")
+	for {
+		line, readErr := r.ReadSlice('\n')
+		if readErr == bufio.ErrBufferFull {
+			return nil, nil, false, errInvalid
+		}
+		total += int64(len(line))
+		if total > sealTicketsMaxBytes {
+			return nil, nil, false, oversized
+		}
+		if len(line) == 0 && readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			if readErr == io.EOF {
+				return nil, nil, false, errInvalid
+			}
+			return nil, nil, false, errors.New("seal tickets file cannot be read")
+		}
+		line = line[:len(line)-1]
+		if len(line) != sealTicketLineLen || line[10] != ' ' {
+			return nil, nil, false, errInvalid
+		}
+		day := string(line[:10])
+		if _, err := time.Parse(time.DateOnly, day); err != nil {
+			return nil, nil, false, errInvalid
+		}
+		hexPart := line[11:]
+		for _, c := range hexPart {
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+				return nil, nil, false, errInvalid
+			}
+		}
+		var digest [32]byte
+		if _, err := hex.Decode(digest[:], hexPart); err != nil {
+			return nil, nil, false, errInvalid
+		}
+		if prev, ok := all[digest]; !ok || day > prev {
+			all[digest] = day
+		}
+	}
+	cutoff := now.UTC().AddDate(0, 0, -sealTicketDays).Format(time.DateOnly)
+	for _, day := range all {
+		if day < cutoff {
+			pruned = true
+			break
+		}
+	}
+	if !pruned {
+		return all, all, false, nil
+	}
+	kept = make(map[[32]byte]string, len(all))
+	for digest, day := range all {
+		if day >= cutoff {
+			kept[digest] = day
+		}
+	}
+	return all, kept, true, nil
+}
+
+// writeSealTickets atomically writes seen as a compacted tickets log.
+func writeSealTickets(path string, seen map[[32]byte]string) error {
+	lines := make([]string, 0, len(seen))
+	for digest, day := range seen {
+		lines = append(lines, day+" "+hex.EncodeToString(digest[:])+"\n")
+	}
+	slices.Sort(lines)
+	var buf bytes.Buffer
+	buf.Grow(len(lines) * (sealTicketLineLen + 1))
+	for _, l := range lines {
+		buf.WriteString(l)
+	}
+	return fileutil.WriteAtomic(path, buf.Bytes(), 0o600)
+}
+
+// appendSealTicket appends one fsync'd line ("YYYY-MM-DD <64-hex>\n") to path.
+func appendSealTicket(path, day string, digest [32]byte) error {
+	parent, err := os.Stat(filepath.Dir(path))
+	if err != nil || !parent.IsDir() || parent.Mode().Perm()&0o022 != 0 {
+		return errors.New("seal tickets directory is unavailable or writable by other users")
+	}
+	existed := true
+	if info, err := os.Lstat(path); os.IsNotExist(err) {
+		existed = false
+	} else if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
+		return errors.New("seal tickets file is unavailable or unsafe")
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		f.Close()
+		return errors.New("seal tickets file is unavailable or unsafe")
+	}
+	origSize := info.Size()
+	var line [sealTicketLineLen + 1]byte
+	copy(line[:10], day)
+	line[10] = ' '
+	hex.Encode(line[11:11+64], digest[:])
+	line[sealTicketLineLen] = '\n'
+	if _, err := f.Write(line[:]); err != nil {
+		_ = f.Truncate(origSize)
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Truncate(origSize)
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if !existed {
+		if d, err := os.Open(filepath.Dir(path)); err == nil {
+			_ = d.Sync()
+			d.Close()
+		}
 	}
 	return nil
 }

@@ -76,20 +76,25 @@ without at least one op. In `access.json` the grant looks like this:
 "names": {
   "methods": ["POST"], "paths": ["/"],
   "seal_ops": ["encrypt", "match", "reveal", "rewrap"],
+  "seal_max_encrypts_per_day": 500,
   "seal_max_matches_per_day": 500,
-  "seal_max_reveals_per_day": 2
+  "seal_max_reveals_per_day": 2,
+  "seal_require_ticket": true
 }
 ```
 
 | Field | Meaning |
 |---|---|
 | `seal_ops` | The ops the role may call: `encrypt`, `match`, `reveal`, `rewrap`. Required. |
+| `seal_max_encrypts_per_day` | Optional with `encrypt`: encrypts per role and service per UTC day, 1 or more. Absent means no extra cap beyond `daily_requests`. |
 | `seal_max_matches_per_day` | Required with `match`: matches per role and service per UTC day, 1 or more. |
 | `seal_max_reveals_per_day` | Required with `reveal`: reveals per role and service per UTC day, 1 to 5. |
+| `seal_require_ticket` | Optional (`true`/`false`, default `false`). Allowed only when `seal_ops` lists at least one of `encrypt`, `match` or `reveal`. When `true`, `encrypt`, `match` and `reveal` without a `ticket` are refused with 400 (`this grant requires a ticket`). `rewrap` takes no ticket. |
 
 Rules for seal grants:
 
 - A cap is allowed only with its op.
+- `seal_require_ticket` is allowed only with `encrypt`, `match` or `reveal`.
 - Seal fields are refused on grants to other services and on project grants.
 - A project grant never reaches a seal service.
 - Approving an access request never grants a seal service. The dashboard
@@ -105,8 +110,8 @@ body is one JSON object of at most 16 KiB, with no unknown fields. `ct` and
 
 | Op | Body | Answer |
 |---|---|---|
-| `encrypt` | `{"plaintext", "aad"}` | `{"ct", "nonce", "key_id"}` |
-| `match` | `{"ct", "nonce", "key_id", "aad", "candidate", "purpose"}` | `{"match": true}` or `{"match": false}` |
+| `encrypt` | `{"plaintext", "aad", "ticket"?}` | `{"ct", "nonce", "key_id"}` |
+| `match` | `{"ct", "nonce", "key_id", "aad", "candidate", "purpose", "ticket"?}` | `{"match": true}` or `{"match": false}` |
 | `reveal` | `{"ct", "nonce", "key_id", "aad", "purpose", "ticket"}` | `{"revealed_to_owner": true}` |
 | `rewrap` | `{"ct", "nonce", "key_id", "aad"}` | `{"ct", "nonce", "key_id"}` (under the current key) |
 
@@ -117,6 +122,14 @@ Field rules:
 - `aad` (1–256 bytes), `ticket` (1–128) and `key_id` (1–128) are printable
   ASCII without spaces. They are written to the audit log as they are, so
   never put a name in them. Use a record id instead.
+- `ticket` is required on `reveal`, optional on `encrypt` and `match` unless
+  the grant sets `seal_require_ticket: true`, and not accepted on `rewrap`.
+  Any ticket given to `encrypt`, `match` or `reveal` is **single-use** per
+  seal service across all roles and ops: once a call succeeds, reusing that
+  ticket on the same service is refused with 409 (`ticket already used`),
+  audited with `result=ticket-reused`, and not charged. A refused call (bad
+  body, cap, 403, decrypt failure, 503) does not consume the ticket.
+  Concurrent calls with the same ticket let at most one succeed.
 - `purpose` is `dedupe` or `public_act_match` for match, and
   `rights_request` for reveal.
 
@@ -141,12 +154,13 @@ any input.
 
 | Status | When |
 |---|---|
-| 400 | The body is not valid for the op. |
+| 400 | The body is not valid for the op, or the grant sets `seal_require_ticket: true` and `ticket` is missing (`this grant requires a ticket`). |
 | 403 | The op is not in the grant's `seal_ops`; or, once the body is read, the call is no longer let through: its grant was removed or the op dropped from it, or the service was removed, replaced by one the role has no grant on, or is no longer a seal service. |
+| 409 `{"error":"ticket already used"}` | The `ticket` was already consumed by an earlier successful `encrypt`, `match` or `reveal` on this service (by any role). Nothing is done and no cap is charged. |
 | 422 `{"error":"unknown key_id"}` | `key_id` is not a value the service has now (for example, it was removed). |
 | 422 `{"error":"cannot open"}` | The ciphertext does not open with that key, `aad` and service. |
-| 429 | `daily_requests`, `seal_max_matches_per_day` or `seal_max_reveals_per_day` reached. |
-| 503 | The service has no seal key; any value under its key is not a numbered seal key keyring generated (the value is damaged: every op is refused until it is removed on the key's page, even when no good value is left); the daily counts or reveals cannot be saved; the reveal inbox is full (`reveal inbox full`, 1000 waiting); or, for reveal, no dashboard shows the reveals (`keyring serve` without the dashboard) or the service was removed while the call ran (`service removed`). |
+| 429 | `daily_requests`, `seal_max_encrypts_per_day`, `seal_max_matches_per_day` or `seal_max_reveals_per_day` reached. |
+| 503 | The service has no seal key; any value under its key is not a numbered seal key keyring generated (the value is damaged: every op is refused until it is removed on the key's page, even when no good value is left); the daily counts, reveals or seen tickets (`seal tickets unavailable`) cannot be read or saved; the reveal inbox is full (`reveal inbox full`, 1000 waiting); or, for reveal, no dashboard shows the reveals (`keyring serve` without the dashboard) or the service was removed while the call ran (`service removed`). |
 
 A capped call counts when it is accepted, before decryption. A call answered
 with 422 or 503 still counts against its seal cap. A call refused by a seal
@@ -214,16 +228,23 @@ plaintext.
 
 ## State files
 
-Next to the key store, keyring keeps two files:
+Next to the key store, keyring keeps three files:
 
 - `<store>.seal-counts.json` holds the day's capped counts.
 - `<store>.seal-reveals.json` holds the waiting reveals.
+- `<store>.seal-tickets.log` is an append-only, fsync'd log of consumed
+  single-use tickets. Each line holds only the UTC day and the hex SHA-256 of
+  `service + "\x00" + ticket` (never the ticket text or plaintext). Entries
+  older than 400 days are pruned and the file compacted on start (a ticket
+  older than 400 days could be reused after pruning).
 
-Neither holds a plaintext. If either file is unreadable, or is not one
-keyring would write (for example a negative count, or the same role, service
-and op counted twice), keyring leaves it as it is and refuses capped ops (or
-reveals) with 503 until you fix it. A call's `daily_requests` and its seal
-cap are charged together, on one UTC day, and a call that gives its
-`daily_requests` back gives it back on that day. A call that read the clock
-just before midnight, charged after one of the next day, counts on that next
-day: the counts never go back a day.
+None holds a plaintext. If any file is unreadable or is not one keyring would
+write (for example a negative count, the same role, service and op counted
+twice, bad permissions, or a malformed ticket line), keyring leaves it as it
+is and refuses the affected calls — capped ops, reveals, or ticketed calls
+(`seal tickets unavailable`) — with 503 until you fix it. Unticketed calls on
+grants without `seal_require_ticket` keep working if only the tickets log is
+unavailable. A call's `daily_requests` and its seal cap are charged together,
+on one UTC day, and a call that gives its `daily_requests` back gives it back
+on that day. A call that read the clock just before midnight, charged after
+one of the next day, counts on that next day: the counts never go back a day.

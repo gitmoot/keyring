@@ -1103,11 +1103,14 @@ type Access struct {
 	BitcoinMaxSatsPerDay int64 `json:"bitcoin_max_sats_per_day,omitempty"`
 	// SealOps are the operations a grant on an aes-gcm-seal service allows
 	// (encrypt, match, reveal, rewrap; CheckSealGrant), with daily caps on
-	// match and reveal per UTC day. Only a role's own grant reaches a seal
-	// service, never a project grant.
-	SealOps              []string `json:"seal_ops,omitempty"`
-	SealMaxMatchesPerDay int      `json:"seal_max_matches_per_day,omitempty"`
-	SealMaxRevealsPerDay int      `json:"seal_max_reveals_per_day,omitempty"`
+	// encrypt (optional), match and reveal per UTC day, and optional
+	// single-use ticket enforcement (SealRequireTicket). Only a role's own
+	// grant reaches a seal service, never a project grant.
+	SealOps               []string `json:"seal_ops,omitempty"`
+	SealMaxEncryptsPerDay int      `json:"seal_max_encrypts_per_day,omitempty"`
+	SealMaxMatchesPerDay  int      `json:"seal_max_matches_per_day,omitempty"`
+	SealMaxRevealsPerDay  int      `json:"seal_max_reveals_per_day,omitempty"`
+	SealRequireTicket     bool     `json:"seal_require_ticket,omitempty"`
 	// Expires ends this access (the role keeps its others); nil means never.
 	Expires *time.Time `json:"expires,omitempty"`
 }
