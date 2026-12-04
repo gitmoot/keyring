@@ -318,7 +318,7 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 <form method="post" action="/access/{{.Form.Role}}/{{.Form.Service}}"><input type="hidden" name="csrf" value="{{.CSRF}}">
 <label class="switch"><input type="checkbox" name="on" value="yes"{{if .Form.On}} checked{{end}}> <span>{{.Form.Role}} may use {{.Form.Service}}</span></label>
 {{if .Seal}}<p class="lbl">Seal ops</p>
-<div class="methods">{{$f := .Form}}{{range .SealOps}}<label class="check"><input type="checkbox" name="seal_op" value="{{.}}"{{if $f.HasSeal .}} checked{{end}}> {{.}}</label>{{end}}</div>
+<div class="sealops">{{$f := .Form}}{{range .SealOps}}<label class="check"><input type="checkbox" name="seal_op" value="{{.}}"{{if $f.HasSeal .}} checked{{end}}> {{.}}</label>{{end}}</div>
 <div class="two"><label>Matches per day (UTC)<input name="max_matches" inputmode="numeric" value="{{.Form.MaxMatches}}" placeholder="needed with match"></label>
 <label>Reveals per day (UTC)<input name="max_reveals" inputmode="numeric" value="{{.Form.MaxReveals}}" placeholder="1 to {{.SealMaxReveals}}, needed with reveal"></label></div>
 <p class="hint">The agent gets only the ops ticked: encrypt and rewrap make ciphertexts, match checks a candidate against one, and reveal shows you its plaintext on the service's page (never to the agent). A limit applies only with its op. The methods and paths below still apply: each op is a POST to /{op}.</p>{{end}}
