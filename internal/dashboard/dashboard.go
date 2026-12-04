@@ -1672,7 +1672,8 @@ func (b *Backend) connectKey(w http.ResponseWriter, r *http.Request, sid string)
 				a.KeyPart = part
 			}
 		}
-		if msg := testMethodKept(a.TestMethod, ""); msg != "" {
+		// A new service tests with GET, or POST when it is bitfinex-hmac.
+		if msg := testMethodKept(a.TestMethod, policy.Service{Auth: a.Auth}.TestRequestMethod()); msg != "" {
 			again(http.StatusBadRequest, msg)
 			return
 		}

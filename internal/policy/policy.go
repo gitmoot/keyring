@@ -67,7 +67,15 @@ const (
 	// "authorization: bearer <JWT>", an ES256 provider token minted from the
 	// .p8 key stored under Key; the .p8 never goes upstream.
 	AuthAPNs = "apns"
+	// AuthBitfinex signs each call to Bitfinex's REST v2 API with the
+	// "APIKEY:SECRET" value stored under Key (bfx-apikey, bfx-nonce,
+	// bfx-signature: HMAC-SHA384); the secret never goes upstream, and
+	// withdrawals are refused whatever the grant says.
+	AuthBitfinex = "bitfinex-hmac"
 )
+
+// BitfinexBase is the only base a bitfinex-hmac service may have.
+const BitfinexBase = "https://api.bitfinex.com"
 
 // Rules is the root-owned rules file: the network boundary. The service can
 // read it but not change it.
@@ -1648,8 +1656,21 @@ func (s *Service) validate() error {
 		if s.Header != "" || s.Param != "" || s.TLSPinSHA256 != "" || s.TestPath != "" || s.TestMethod != "" {
 			return errors.New("auth apns takes no header, param, TLS pin or test request")
 		}
+	case AuthBitfinex:
+		// The signed headers only go to Bitfinex's authenticated API; the
+		// service takes no other credential settings. Its test request is
+		// always POST (TestRequestMethod).
+		if s.Base != BitfinexBase {
+			return errors.New("auth bitfinex-hmac requires base " + BitfinexBase + " (no path)")
+		}
+		if s.Header != "" || s.Param != "" || s.TLSPinSHA256 != "" {
+			return errors.New("auth bitfinex-hmac takes no header, param or TLS pin")
+		}
+		if s.TestMethod != "" && s.TestMethod != "POST" {
+			return errors.New("auth bitfinex-hmac tests with POST: leave test_method out or set POST")
+		}
 	default:
-		return fmt.Errorf("auth %q: want bearer, header, query, oauth2, gcloud or apns", s.Auth)
+		return fmt.Errorf("auth %q: want bearer, header, query, oauth2, gcloud, apns or bitfinex-hmac", s.Auth)
 	}
 	if s.OAuth2 != nil && s.Auth != AuthOAuth2 {
 		return errors.New("oauth2 settings require auth oauth2")
@@ -1664,6 +1685,19 @@ func (s Service) AuthorizationScheme() string {
 		return "Bearer"
 	}
 	return s.Scheme
+}
+
+// TestRequestMethod is the method of the service's test request:
+// test_method, GET when it is left out, and always POST for bitfinex-hmac,
+// whose authenticated endpoints take only POST.
+func (s Service) TestRequestMethod() string {
+	if s.Auth == AuthBitfinex {
+		return "POST"
+	}
+	if s.TestMethod == "" {
+		return "GET"
+	}
+	return s.TestMethod
 }
 
 // Authorization can only be the explicit primary auth=header credential.

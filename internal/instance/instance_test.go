@@ -827,3 +827,19 @@ func assertNoBitcoinKeyIn(t *testing.T, s string) {
 		}
 	}
 }
+
+// Bitfinex services are host mode only (#234): one process numbers every
+// signed call, so the nonce of a key only ever grows.
+func TestBitfinexIsHostModeOnly(t *testing.T) {
+	up := upstreamEcho(t)
+	x := newInst(t, filepath.Join(t.TempDir(), "state.sealed"))
+	x.setUp("erin", newKey(t), up.URL, "erin-value")
+	before := stateBlob(t, x)
+	code, out := x.call("PUT", "/services/bitfinex", map[string]any{"key": "BITFINEX_KEY", "auth": "bitfinex-hmac", "base": "https://api.bitfinex.com"})
+	if msg, _ := out["error"].(string); code != http.StatusBadRequest || !strings.Contains(msg, "bitfinex-hmac services are not available in instance mode") {
+		t.Fatalf("bitfinex service in an instance: %d %v", code, out)
+	}
+	if !bytes.Equal(stateBlob(t, x), before) {
+		t.Fatal("state changed by a refused bitfinex service")
+	}
+}

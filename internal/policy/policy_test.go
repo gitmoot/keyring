@@ -659,3 +659,69 @@ func TestValidateAPNs(t *testing.T) {
 		}
 	}
 }
+
+// A bitfinex-hmac service signs only for Bitfinex's API at its exact base and
+// takes no other credential or kind settings (#234).
+func TestValidateBitfinex(t *testing.T) {
+	good := func() Service {
+		return Service{Base: "https://api.bitfinex.com", Key: "BITFINEX_KEY", Auth: AuthBitfinex}
+	}
+	for name, mutate := range map[string]func(*Service){
+		"plain":            func(*Service) {},
+		"test request":     func(s *Service) { s.TestPath = "/v2/auth/r/info/user" },
+		"test method POST": func(s *Service) { s.TestPath, s.TestMethod = "/v2/auth/r/info/user", "POST" },
+	} {
+		s := good()
+		mutate(&s)
+		c := validConfig()
+		c.Services["bitfinex"] = s
+		if err := c.Validate(); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	for name, mutate := range map[string]func(*Service){
+		"another host":      func(s *Service) { s.Base = "https://api.bitfinex.com.evil.example" },
+		"public api host":   func(s *Service) { s.Base = "https://api-pub.bitfinex.com" },
+		"plain http":        func(s *Service) { s.Base = "http://api.bitfinex.com" },
+		"a port":            func(s *Service) { s.Base = "https://api.bitfinex.com:8443" },
+		"a base path":       func(s *Service) { s.Base = "https://api.bitfinex.com/v2" },
+		"trailing /":        func(s *Service) { s.Base = "https://api.bitfinex.com/" },
+		"upper-case host":   func(s *Service) { s.Base = "https://API.bitfinex.com" },
+		"a header":          func(s *Service) { s.Header = "X-Key" },
+		"a param":           func(s *Service) { s.Param = "key" },
+		"a scheme":          func(s *Service) { s.Scheme = "Token" },
+		"a TLS pin":         func(s *Service) { s.TLSPinSHA256 = strings.Repeat("ab", 32) },
+		"fixed header":      func(s *Service) { s.FixedHeaders = map[string]string{"X-Region": "eu"} },
+		"extra header":      func(s *Service) { s.ExtraHeaders = map[string]string{"X-Other": "OTHER"} },
+		"key pool":          func(s *Service) { s.KeyPool = true },
+		"oauth2 settings":   func(s *Service) { s.OAuth2 = &OAuth2{} },
+		"apns settings":     func(s *Service) { s.APNs = &APNs{KeyID: "ABC123DEFG", TeamID: "TEAM456789"} },
+		"test method GET":   func(s *Service) { s.TestPath, s.TestMethod = "/v2/auth/r/info/user", "GET" },
+		"misspelt kind":     func(s *Service) { s.Auth = "bitfinex" },
+		"bitfinex on query": func(s *Service) { s.Auth = AuthQuery },
+	} {
+		s := good()
+		mutate(&s)
+		c := validConfig()
+		c.Services["bitfinex"] = s
+		if err := c.Validate(); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+func TestTestRequestMethod(t *testing.T) {
+	for _, tc := range []struct {
+		svc  Service
+		want string
+	}{
+		{Service{Auth: AuthBearer}, "GET"},
+		{Service{Auth: AuthBearer, TestMethod: "HEAD"}, "HEAD"},
+		{Service{Auth: AuthBitfinex}, "POST"},
+		{Service{Auth: AuthBitfinex, TestMethod: "POST"}, "POST"},
+	} {
+		if got := tc.svc.TestRequestMethod(); got != tc.want {
+			t.Errorf("%+v: %s, want %s", tc.svc, got, tc.want)
+		}
+	}
+}
