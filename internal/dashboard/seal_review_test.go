@@ -6,12 +6,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/gitmoot/keyring/internal/policy"
@@ -83,9 +85,12 @@ func (e *env) sealEncrypt(plaintext string) sealCT {
 	return s
 }
 
-// sealReveal asks for a reveal of s.
+var sealRevealSeq atomic.Int64
+
+// sealReveal asks for a reveal of s with a fresh single-use ticket.
 func (e *env) sealReveal(s sealCT) *httptest.ResponseRecorder {
-	return e.sealCall("reveal", map[string]string{"ct": s.CT, "nonce": s.Nonce, "key_id": s.KeyID, "aad": "case-1", "purpose": "rights_request", "ticket": "RR-1"})
+	ticket := fmt.Sprintf("RR-%d", sealRevealSeq.Add(1))
+	return e.sealCall("reveal", map[string]string{"ct": s.CT, "nonce": s.Nonce, "key_id": s.KeyID, "aad": "case-1", "purpose": "rights_request", "ticket": ticket})
 }
 
 // Deleting a key that holds seal values needs its own confirmation and

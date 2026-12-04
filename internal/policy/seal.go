@@ -38,13 +38,15 @@ func (a Access) AllowsSeal(op string) bool { return slices.Contains(a.SealOps, o
 
 // hasSealFields reports whether the grant sets any seal field.
 func (a Access) hasSealFields() bool {
-	return len(a.SealOps) != 0 || a.SealMaxMatchesPerDay != 0 || a.SealMaxRevealsPerDay != 0
+	return len(a.SealOps) != 0 || a.SealMaxEncryptsPerDay != 0 || a.SealMaxMatchesPerDay != 0 || a.SealMaxRevealsPerDay != 0 || a.SealRequireTicket
 }
 
 // CheckSealGrant checks a grant on a seal service: seal_ops lists one or
 // more distinct operations; match needs seal_max_matches_per_day above 0,
-// reveal seal_max_reveals_per_day from 1 to SealMaxRevealsCeiling; a cap is
-// set only with its operation.
+// reveal seal_max_reveals_per_day from 1 to SealMaxRevealsCeiling, encrypt
+// takes an optional seal_max_encrypts_per_day above 0; a cap is set only
+// with its operation, and seal_require_ticket only with encrypt, match or
+// reveal.
 func CheckSealGrant(a Access) error {
 	if len(a.SealOps) == 0 {
 		return fmt.Errorf("a grant on a seal service needs seal_ops, some of %s", strings.Join(SealOps, ", "))
@@ -57,12 +59,16 @@ func CheckSealGrant(a Access) error {
 			return fmt.Errorf("seal_ops lists %s twice", op)
 		}
 	}
-	match, reveal := a.AllowsSeal(SealMatch), a.AllowsSeal(SealReveal)
+	encrypt, match, reveal := a.AllowsSeal(SealEncrypt), a.AllowsSeal(SealMatch), a.AllowsSeal(SealReveal)
 	switch {
+	case a.SealMaxEncryptsPerDay < 0:
+		return errors.New("seal_max_encrypts_per_day must not be negative")
 	case a.SealMaxMatchesPerDay < 0:
 		return errors.New("seal_max_matches_per_day must not be negative")
 	case a.SealMaxRevealsPerDay < 0:
 		return errors.New("seal_max_reveals_per_day must not be negative")
+	case !encrypt && a.SealMaxEncryptsPerDay != 0:
+		return errors.New("seal_max_encrypts_per_day applies only when seal_ops lists encrypt")
 	case match && a.SealMaxMatchesPerDay <= 0:
 		return errors.New("seal_ops with match needs seal_max_matches_per_day above 0")
 	case !match && a.SealMaxMatchesPerDay != 0:
@@ -71,6 +77,8 @@ func CheckSealGrant(a Access) error {
 		return fmt.Errorf("seal_ops with reveal needs seal_max_reveals_per_day from 1 to %d", SealMaxRevealsCeiling)
 	case !reveal && a.SealMaxRevealsPerDay != 0:
 		return errors.New("seal_max_reveals_per_day applies only when seal_ops lists reveal")
+	case a.SealRequireTicket && !encrypt && !match && !reveal:
+		return errors.New("seal_require_ticket applies only when seal_ops lists encrypt, match or reveal")
 	}
 	return nil
 }
@@ -78,6 +86,8 @@ func CheckSealGrant(a Access) error {
 // SealCap is the grant's daily cap on op: 0 for an operation without one.
 func (a Access) SealCap(op string) int {
 	switch op {
+	case SealEncrypt:
+		return a.SealMaxEncryptsPerDay
 	case SealMatch:
 		return a.SealMaxMatchesPerDay
 	case SealReveal:

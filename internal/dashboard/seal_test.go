@@ -215,3 +215,55 @@ func TestApprovingARequestNeverGrantsSealOps(t *testing.T) {
 		t.Fatal("the owner is not told to set the seal ops, and only that")
 	}
 }
+
+func TestSealGrantEditorRequireTicketAndEncryptCap(t *testing.T) {
+	e := newEnv(t)
+	e.newSeal()
+
+	// Bad encrypt cap and require_ticket with rewrap-only are rejected cleanly.
+	w := e.saveCell("phobos", "names", url.Values{"on": {"yes"}, "mode": {"full"}, "paths": {"/"}, "seal_op": {"encrypt"}, "max_encrypts": {"0"}})
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "encrypts per day") {
+		t.Fatalf("max_encrypts=0: %d %s", w.Code, w.Body)
+	}
+	w = e.saveCell("phobos", "names", url.Values{"on": {"yes"}, "mode": {"full"}, "paths": {"/"}, "seal_op": {"rewrap"}, "seal_require_ticket": {"yes"}})
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "single-use ticket") {
+		t.Fatalf("require_ticket with rewrap only: %d %s", w.Code, w.Body)
+	}
+
+	// Save with encrypt cap + require_ticket and verify round-trip in form and config.
+	w = e.saveCell("phobos", "names", url.Values{
+		"on": {"yes"}, "mode": {"full"}, "paths": {"/"},
+		"seal_op": {"encrypt", "match"}, "max_encrypts": {"15"}, "max_matches": {"50"},
+		"seal_require_ticket": {"yes"},
+	})
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("save grant: %d %s", w.Code, w.Body)
+	}
+	grant := e.proxy.Config().Roles["phobos"].Access["names"]
+	if !grant.SealRequireTicket || grant.SealMaxEncryptsPerDay != 15 || grant.SealMaxMatchesPerDay != 50 {
+		t.Fatalf("grant = %+v", grant)
+	}
+	page := e.request("GET", "/access/phobos/names", nil).Body.String()
+	for _, want := range []string{
+		`name="seal_require_ticket" value="yes" checked`,
+		`Require a single-use ticket on every call`,
+		`name="max_encrypts" inputmode="numeric" value="15"`,
+	} {
+		if !strings.Contains(page, want) {
+			t.Errorf("grant editor page missing %q", want)
+		}
+	}
+
+	// Unticking require_ticket and clearing max_encrypts clears both on save.
+	w = e.saveCell("phobos", "names", url.Values{
+		"on": {"yes"}, "mode": {"full"}, "paths": {"/"},
+		"seal_op": {"encrypt", "match"}, "max_encrypts": {""}, "max_matches": {"50"},
+	})
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("clear fields: %d %s", w.Code, w.Body)
+	}
+	grant = e.proxy.Config().Roles["phobos"].Access["names"]
+	if grant.SealRequireTicket || grant.SealMaxEncryptsPerDay != 0 {
+		t.Fatalf("grant after clear = %+v", grant)
+	}
+}

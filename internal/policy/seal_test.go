@@ -61,6 +61,26 @@ func TestValidateSealService(t *testing.T) {
 		"negative reveal cap": {func(c *Config) {
 			c.Roles["phobos"].Access["names"] = Access{Paths: []string{"/"}, SealOps: []string{"reveal"}, SealMaxRevealsPerDay: -1}
 		}, "seal_max_reveals_per_day must not be negative"},
+		"negative encrypt cap": {func(c *Config) {
+			c.Roles["phobos"].Access["names"] = Access{Paths: []string{"/"}, SealOps: []string{"encrypt"}, SealMaxEncryptsPerDay: -1}
+		}, "seal_max_encrypts_per_day must not be negative"},
+		"encrypt cap without encrypt": {func(c *Config) {
+			c.Roles["phobos"].Access["names"] = Access{Paths: []string{"/"}, SealOps: []string{"rewrap"}, SealMaxEncryptsPerDay: 10}
+		}, "only when seal_ops lists encrypt"},
+		"require ticket with rewrap only": {func(c *Config) {
+			c.Roles["phobos"].Access["names"] = Access{Paths: []string{"/"}, SealOps: []string{"rewrap"}, SealRequireTicket: true}
+		}, "only when seal_ops lists encrypt, match or reveal"},
+		"require ticket on another service": {func(c *Config) {
+			c.Roles["phobos"].Access["openrouter"] = Access{Paths: []string{"/"}, SealRequireTicket: true}
+		}, "apply only to aes-gcm-seal services"},
+		"encrypt cap on another service": {func(c *Config) {
+			c.Roles["phobos"].Access["openrouter"] = Access{Paths: []string{"/"}, SealMaxEncryptsPerDay: 5}
+		}, "apply only to aes-gcm-seal services"},
+		"require ticket on a project grant": {func(c *Config) {
+			r := c.Roles["phobos"]
+			r.Projects = map[string]Access{"crm": {Paths: []string{"/"}, SealRequireTicket: true}}
+			c.Roles["phobos"] = r
+		}, "seal"},
 		"seal fields on another service": {func(c *Config) {
 			c.Roles["phobos"].Access["openrouter"] = Access{Paths: []string{"/"}, SealOps: []string{"encrypt"}}
 		}, "apply only to aes-gcm-seal services"},
@@ -78,6 +98,22 @@ func TestValidateSealService(t *testing.T) {
 		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: %v, want %q", name, err, c.want)
 		}
+	}
+	// Valid seal_max_encrypts_per_day and seal_require_ticket combinations.
+	for name, acc := range map[string]Access{
+		"encrypt with cap and ticket": {Methods: []string{"POST"}, Paths: []string{"/"}, SealOps: []string{SealEncrypt}, SealMaxEncryptsPerDay: 25, SealRequireTicket: true},
+		"match with ticket":           {Methods: []string{"POST"}, Paths: []string{"/"}, SealOps: []string{SealMatch}, SealMaxMatchesPerDay: 10, SealRequireTicket: true},
+		"reveal with ticket":          {Methods: []string{"POST"}, Paths: []string{"/"}, SealOps: []string{SealReveal}, SealMaxRevealsPerDay: 2, SealRequireTicket: true},
+		"encrypt+rewrap with ticket":  {Methods: []string{"POST"}, Paths: []string{"/"}, SealOps: []string{SealEncrypt, SealRewrap}, SealRequireTicket: true},
+	} {
+		cfg := sealConfig()
+		cfg.Roles["phobos"].Access["names"] = acc
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if got := (Access{SealMaxEncryptsPerDay: 7}).SealCap(SealEncrypt); got != 7 {
+		t.Fatalf("SealCap(encrypt) = %d, want 7", got)
 	}
 }
 
