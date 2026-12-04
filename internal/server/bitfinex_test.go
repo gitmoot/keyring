@@ -177,10 +177,9 @@ func TestBitfinexNonceStrictlyIncreasing(t *testing.T) {
 		})
 	}
 	// The dashboard's key test waits its turn on the same key.
-	svc := h.snap.Load().config.Services["api"]
 	var testCode int
 	var testErr error
-	wg.Go(func() { testCode, testErr = testKeyValue(context.Background(), h, svc, bfxValue) })
+	wg.Go(func() { testCode, testErr = testKeyValue(context.Background(), h, "api", bfxValue) })
 	wg.Wait()
 	for i, code := range codes {
 		if code != 200 {
@@ -427,9 +426,12 @@ func TestBitfinexSignerRefusesWithdraw(t *testing.T) {
 		if err != errBitfinexWithdraw || call.target != nil {
 			t.Errorf("%s: %v", rest, err)
 		}
-		test := svc
-		test.TestPath = rest
-		if _, err := testKeyValue(context.Background(), h, test, bfxValue); err != errBitfinexWithdraw {
+		test := *h.snap.Load().config
+		test.Services = maps.Clone(test.Services)
+		withdraw := svc
+		withdraw.TestPath = rest
+		test.Services["api"] = withdraw
+		if _, err := h.TestKey(context.Background(), &test, h.snap.Load().keys, "api", nil); err != errBitfinexWithdraw {
 			t.Errorf("key test %s: %v", rest, err)
 		}
 	}
@@ -532,8 +534,7 @@ func TestBitfinexMalformedValue(t *testing.T) {
 		if rec.count() != 0 {
 			t.Errorf("%q: sent", value)
 		}
-		svc := h.snap.Load().config.Services["api"]
-		if _, err := testKeyValue(context.Background(), h, svc, value); err == nil || strings.Contains(err.Error(), "7f3a") {
+		if _, err := testKeyValue(context.Background(), h, "api", value); err == nil || strings.Contains(err.Error(), "7f3a") {
 			t.Errorf("%q: test %v", value, err)
 		}
 	}
@@ -545,8 +546,7 @@ func TestBitfinexMalformedValue(t *testing.T) {
 // The dashboard's key test posts {} as JSON to the test path, signed.
 func TestBitfinexKeyTest(t *testing.T) {
 	h, rec, _ := bfxHandler(t, bfxValue)
-	svc := h.snap.Load().config.Services["api"]
-	code, err := testKeyValue(context.Background(), h, svc, bfxValue)
+	code, err := testKeyValue(context.Background(), h, "api", bfxValue)
 	if err != nil || code != 200 || rec.count() != 1 {
 		t.Fatalf("test: %d %v", code, err)
 	}
@@ -676,8 +676,7 @@ func TestBitfinexWaitingCallGivesUp(t *testing.T) {
 			t.Fatalf("gave up: %d %s", w.Code, w.Body)
 		}
 		// The key test gives up the same way.
-		svc := h.snap.Load().config.Services["api"]
-		if _, err := testKeyValue(ctx, h, svc, bfxValue); err != errBitfinexGaveUp {
+		if _, err := testKeyValue(ctx, h, "api", bfxValue); err != errBitfinexGaveUp {
 			t.Fatalf("key test: %v", err)
 		}
 		close(gate.release)
@@ -759,8 +758,7 @@ func TestBitfinexNonceUnsavedSendsNothing(t *testing.T) {
 	if got := lastAudit(t, audit); got.Status != http.StatusServiceUnavailable {
 		t.Fatalf("audit %+v", got)
 	}
-	svc := h.snap.Load().config.Services["api"]
-	if _, err := testKeyValue(context.Background(), h, svc, bfxValue); err != errBitfinexNonceUnsaved {
+	if _, err := testKeyValue(context.Background(), h, "api", bfxValue); err != errBitfinexNonceUnsaved {
 		t.Fatalf("key test: %v", err)
 	}
 	if rec.count() != 0 {
@@ -790,8 +788,7 @@ func TestBitfinexNoncesFileFull(t *testing.T) {
 	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "is full") {
 		t.Fatalf("full: %d %s", w.Code, w.Body)
 	}
-	svc := h.snap.Load().config.Services["api"]
-	if _, err := testKeyValue(context.Background(), h, svc, bfxValue); err != errBitfinexNoncesFull {
+	if _, err := testKeyValue(context.Background(), h, "api", bfxValue); err != errBitfinexNoncesFull {
 		t.Fatalf("key test: %v", err)
 	}
 	if _, ok := h.bitfinexNonces.last[bitfinexKeyID(bfxAPIKey)]; ok || rec.count() != 0 {
@@ -869,7 +866,7 @@ func TestBitfinexNonceLimit(t *testing.T) {
 		if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "above Bitfinex's limit") || rec.count() != sent {
 			t.Fatalf("%s: %d %s, %d sent", name, w.Code, w.Body, rec.count())
 		}
-		if _, err := testKeyValue(context.Background(), h, h.snap.Load().config.Services["api"], bfxValue); err != errBitfinexNonceLimit || rec.count() != sent {
+		if _, err := testKeyValue(context.Background(), h, "api", bfxValue); err != errBitfinexNonceLimit || rec.count() != sent {
 			t.Fatalf("%s: key test %v, %d sent", name, err, rec.count())
 		}
 	}
@@ -923,7 +920,7 @@ func TestBitfinexKeyNotSentByOtherServices(t *testing.T) {
 	for name, key := range map[string]string{"plain": bfxValue, "extra": "own-token", "oauth": "refresh-token", "pool": bfxValue} {
 		k := maps.Clone(keys)
 		k[cfg.Services[name].Key] = key
-		if _, err := h.TestKey(context.Background(), cfg, cfg.Services[name], k); !errors.Is(err, policy.ErrBitfinexKeyRefused) {
+		if _, err := h.TestKey(context.Background(), cfg, k, name, nil); !errors.Is(err, policy.ErrBitfinexKeyRefused) {
 			t.Errorf("key test %s: %v", name, err)
 		}
 	}
@@ -933,9 +930,22 @@ func TestBitfinexKeyNotSentByOtherServices(t *testing.T) {
 	rotated := maps.Clone(keys)
 	rotated["BFX"], rotated["COPY"], rotated["COPY2"] = "bfx-new-key:bfx-new-secret", "bfx-new-key:bfx-new-secret", "bfx-new-key:bfx-new-secret"
 	for _, name := range []string{"plain", "extra"} {
-		if _, err := h.TestKey(context.Background(), cfg, cfg.Services[name], rotated); !errors.Is(err, policy.ErrBitfinexKeyRefused) {
+		if _, err := h.TestKey(context.Background(), cfg, rotated, name, nil); !errors.Is(err, policy.ErrBitfinexKeyRefused) {
 			t.Errorf("key test %s on the rotated store: %v", name, err)
 		}
+	}
+	// The other way round: the Bitfinex key alone replaced on disk, before
+	// a reload, leaves the value the proxy still signs with under COPY, which
+	// no bitfinex-hmac service names on disk. The values the proxy signs
+	// with now (ConfigInForce) are refused too.
+	_, live := h.ConfigInForce()
+	if !live[bfxValue] || len(live) != 1 {
+		t.Fatalf("live Bitfinex values: %d, want the one in force", len(live))
+	}
+	stale := maps.Clone(keys)
+	stale["BFX"] = "bfx-new-key:bfx-new-secret"
+	if _, err := h.TestKey(context.Background(), cfg, stale, "plain", live); !errors.Is(err, policy.ErrBitfinexKeyRefused) {
+		t.Errorf("key test of an alias of the live value after a rotation on disk: %v", err)
 	}
 	// It is judged on the settings read with that store, never the ones in
 	// force: with the Bitfinex key renamed BFX2 since (settings and store
@@ -953,11 +963,14 @@ func TestBitfinexKeyNotSentByOtherServices(t *testing.T) {
 	renamedKeys["BFX2"] = renamedKeys["BFX"]
 	delete(renamedKeys, "BFX")
 	h.Swap(&renamed, renamedKeys)
-	if _, err := h.TestKey(context.Background(), cfg, cfg.Services["plain"], keys); !errors.Is(err, policy.ErrBitfinexKeyRefused) {
+	if _, err := h.TestKey(context.Background(), cfg, keys, "plain", nil); !errors.Is(err, policy.ErrBitfinexKeyRefused) {
 		t.Errorf("key test on the pair read before the rename: %v", err)
 	}
-	if _, err := h.TestKey(context.Background(), &renamed, renamed.Services["plain"], renamedKeys); !errors.Is(err, policy.ErrBitfinexKeyRefused) {
+	if _, err := h.TestKey(context.Background(), &renamed, renamedKeys, "plain", nil); !errors.Is(err, policy.ErrBitfinexKeyRefused) {
 		t.Errorf("key test on the pair after the rename: %v", err)
+	}
+	if _, err := h.TestKey(context.Background(), cfg, keys, "gone", nil); err == nil {
+		t.Error("key test of a service the settings do not have")
 	}
 	if rec.count() != 0 {
 		t.Fatalf("%d calls sent the Bitfinex value", rec.count())
@@ -991,8 +1004,17 @@ func TestBitfinexKeyNotNoticeToken(t *testing.T) {
 		t.Fatalf("sign: %d %s", w.Code, w.Body)
 	}
 	var refused *policy.StoredKeyError
-	if err := SendNotice(context.Background(), cfg, keys, "keyring: test"); !errors.As(err, &refused) || !refused.Notice {
+	if err := SendNotice(context.Background(), cfg, keys, nil, "keyring: test"); !errors.As(err, &refused) || !refused.Notice {
 		t.Fatalf("SendNotice = %v", err)
+	}
+	// The Bitfinex key alone replaced on disk before a reload: no
+	// bitfinex-hmac service names the token's value there any more, but the
+	// proxy still signs with it (live), so the notice is refused all the same.
+	_, live := h.ConfigInForce()
+	stale := maps.Clone(keys)
+	stale["BFX"] = "bfx-new-key:bfx-new-secret"
+	if err := SendNotice(context.Background(), cfg, stale, live, "keyring: test"); !errors.As(err, &refused) || !refused.Notice {
+		t.Fatalf("SendNotice with the live value as token after a rotation on disk = %v", err)
 	}
 	h.notifyBitcoin(cfg, keys, "phobos", "btc-main", "keyring: mainnet signature")
 	for deadline := time.Now().Add(5 * time.Second); !strings.Contains(audit.String(), `"note":"signature notice not sent: `+why); {

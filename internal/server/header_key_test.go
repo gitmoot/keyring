@@ -95,14 +95,13 @@ func TestKeyTestNamesAnUnsendableKey(t *testing.T) {
 	up, seen := upstream(t)
 	svc := policy.Service{Auth: policy.AuthBearer, TestPath: "/v1/check"}
 	h, _ := newHandler(t, up.URL, svc, allowAll)
-	got := h.Config().Services["api"]
-	if _, err := testKeyValue(context.Background(), h, got, testKey+"\n"); err == nil || !strings.Contains(err.Error(), "stored key API_KEY contains a line break or control character") || strings.Contains(err.Error(), "unreachable") {
+	if _, err := testKeyValue(context.Background(), h, "api", testKey+"\n"); err == nil || !strings.Contains(err.Error(), "stored key API_KEY contains a line break or control character") || strings.Contains(err.Error(), "unreachable") {
 		t.Fatalf("TestKey error = %v, want the key problem named", err)
 	}
 	if seen.count() != 0 {
 		t.Fatal("the test request was sent with an unsendable key")
 	}
-	if status, err := testKeyValue(context.Background(), h, got, testKey); err != nil || status != http.StatusOK {
+	if status, err := testKeyValue(context.Background(), h, "api", testKey); err != nil || status != http.StatusOK {
 		t.Fatalf("a good key: %d %v", status, err)
 	}
 }

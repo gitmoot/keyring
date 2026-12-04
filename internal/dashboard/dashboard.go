@@ -1932,26 +1932,31 @@ func (b *Backend) testService(cfg *policy.Config, name string) string {
 // together, under b.Mu: every dashboard key change (a rename included),
 // consent link and reload holds it from its store write to its
 // publication, so a key renamed meanwhile is renamed in both or in
-// neither. The lock is let go before it returns, so the slow call that
-// sends with the pair holds up no change; that call uses this pair alone,
-// never a later read of either.
-func (b *Backend) settingsAndStore() (*policy.Config, map[string]string, error) {
+// neither. It also returns live, the APIKEY:SECRET values the proxy signs
+// Bitfinex calls with now (server.Handler.ConfigInForce): the store can
+// change without the dashboard (keyring set) before the proxy reloads it,
+// so a value the proxy still signs with can sit on disk under another name
+// after its own key was rotated there; the caller refuses to send those as
+// well as the store's own. The lock is let go before it returns, so the
+// slow call that sends with the pair holds up no change; that call uses
+// this read alone, never a later read of either.
+func (b *Backend) settingsAndStore() (cfg *policy.Config, keys map[string]string, live map[string]bool, err error) {
 	b.Mu.Lock()
 	defer b.Mu.Unlock()
-	keys, err := store.Load(b.StorePath)
-	if err != nil {
-		return nil, nil, err
+	if keys, err = store.Load(b.StorePath); err != nil {
+		return nil, nil, nil, err
 	}
-	return b.Proxy.Config(), keys, nil
+	cfg, live = b.Proxy.ConfigInForce()
+	return cfg, keys, live, nil
 }
 
 // testKey tests a key with the first service that uses it. The service, the
 // settings and the store come from one settingsAndStore read: the value
 // guard of the test is judged on the store the value came from, with the
-// services that named it then.
+// services that named it then, and on the values the proxy signs with now.
 func (b *Backend) testKey(w http.ResponseWriter, r *http.Request, sid string) {
 	name := r.PathValue("name")
-	cfg, keys, err := b.settingsAndStore()
+	cfg, keys, live, err := b.settingsAndStore()
 	if err != nil {
 		b.fail(w, sid, err)
 		return
@@ -1998,7 +2003,7 @@ func (b *Backend) testKey(w http.ResponseWriter, r *http.Request, sid string) {
 			}
 			sent[kn] = v
 		}
-		status, testErr = b.Proxy.TestKey(ctx, cfg, svc, keys)
+		status, testErr = b.Proxy.TestKey(ctx, cfg, keys, sname, live)
 	}
 	m := KeyMeta{CheckedAt: b.Now().UTC()}
 	switch {

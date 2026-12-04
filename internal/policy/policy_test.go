@@ -824,11 +824,16 @@ func TestBitfinexKeyNotNoticeToken(t *testing.T) {
 	if err := cfg.CheckAddedStoredKeys(same, cfg.AccessList, fine, token); !errors.As(err, &refused) || !refused.Notice {
 		t.Fatalf("the Bitfinex key replaced with the notice token's value: %v", err)
 	}
-	if err := cfg.RefuseNoticeToken(bad, token); !errors.As(err, &refused) || !refused.Notice {
+	if err := cfg.RefuseNoticeToken(bad, token, nil); !errors.As(err, &refused) || !refused.Notice {
 		t.Fatalf("RefuseNoticeToken = %v", err)
 	}
-	if err := cfg.RefuseNoticeToken(fine, token); err != nil {
+	if err := cfg.RefuseNoticeToken(fine, token, nil); err != nil {
 		t.Fatalf("RefuseNoticeToken of its own token: %v", err)
+	}
+	// A value only bitfinex-hmac services may use besides cfg's own in keys
+	// (the one the proxy signs with, after a rotation on disk) is refused.
+	if err := cfg.RefuseNoticeToken(fine, token, map[string]bool{fine[token]: true}); !errors.As(err, &refused) || !refused.Notice {
+		t.Fatalf("RefuseNoticeToken of a value in also = %v", err)
 	}
 }
 

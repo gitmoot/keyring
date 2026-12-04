@@ -42,9 +42,14 @@ The body goes upstream byte for byte, exactly as signed, with a matching
 are masked if Bitfinex ever echoes them. The secret never leaves the keyring. The key,
 secret, signature and body are never logged.
 
-A signed call goes out at most once. The keyring never retries it, and the HTTP
-transport cannot send it again on a dropped connection either: the body cannot be
-read a second time and no idempotency header marks the call as safe to repeat.
+The keyring never retries a signed call whose outcome is unknown: once a call may have
+reached Bitfinex, its answer or its failure is the caller's, and a new call takes a
+new nonce. The HTTP transport may send the same signed request again only when it
+never reached Bitfinex or Bitfinex reported it unprocessed (over HTTP/2, a refused
+stream or a `GOAWAY` that leaves it out). A call that may have been processed, such
+as one whose connection dropped mid-call, is never sent again: it is a `POST` without
+an idempotency header, whose body cannot be read a second time. So Bitfinex processes
+a signed call, and its nonce, at most once.
 
 Only `POST` is signed: a signed call without a body could be sent again by anyone who
 saw it. Any other method (`GET`, `HEAD`, …) gets 405 `Bitfinex calls are POST only (a
@@ -121,12 +126,14 @@ name:
   that names the key elsewhere is invalid.
 - When the keyring starts or reloads with such a value already stored, it warns, and
   the other service's calls get 503 `bitfinex key refused`. Nothing is sent.
-- **Test** on a key page is judged on the store it reads, not on the one the keyring
-  loaded: a key replaced on disk (`keyring set`) before a reload, with the same value
-  stored for another service, is refused the same way, and nothing is sent. The
-  dashboard reads the settings and the store together, under the lock every dashboard
-  change and reload takes, before the test goes out: a Bitfinex key renamed meanwhile
-  is seen under its new name in both, and still refused.
+- **Test** on a key page is judged on the store it reads, not only on the one the
+  keyring loaded: a key replaced on disk (`keyring set`) before a reload, with the same
+  value stored for another service, is refused the same way, and nothing is sent. So
+  is the value the keyring still signs with: with only the Bitfinex key replaced on
+  disk, another key still holding its old value is refused too. The dashboard reads
+  the settings and the store together, under the lock every dashboard change and
+  reload takes, before the test goes out: a Bitfinex key renamed meanwhile is seen
+  under its new name in both, and still refused.
 - The consent server never sends it to an OAuth provider: a disconnect deletes the
   key without revoking it, and a sign-in whose client secret is the value is refused
   before the code exchange.
@@ -137,7 +144,7 @@ name:
   already stored. Then every notice, the dashboard's test notice included, is refused
   before the relay is called, and mainnet signing gets 503 `bitcoin unavailable: …`,
   as it does without a notice channel. The test notice reads the settings and the
-  store together, as **Test** does.
+  store together, and refuses the value the keyring still signs with, as **Test** does.
 
 The value is never shown in any of these messages.
 

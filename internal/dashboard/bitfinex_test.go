@@ -5,9 +5,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/gitmoot/keyring/internal/policy"
 	"github.com/gitmoot/keyring/internal/store"
@@ -117,6 +117,50 @@ func TestBitfinexKeyTestJudgedOnTheStoreRead(t *testing.T) {
 	}
 }
 
+// After the Bitfinex key alone is rotated on disk, before a reload, the
+// proxy still signs with the old value, which another key on disk still
+// holds. No Bitfinex service names it on disk any more, but both the key
+// test and the test notice refuse it as the value the proxy signs with,
+// and nothing is sent (#235).
+func TestBitfinexLiveValueProtectedAfterDiskRotation(t *testing.T) {
+	e := newEnv(t)
+	addMainnet(e)
+	const live, rotated = "bfx-dash-key:bfx-dash-secret", "bfx-dash-new:bfx-dash-rotated"
+	for name, v := range map[string]string{"BFX_KEY": live, "API_KEY": live, noticeTokenKey: "notice-token-0123456789abcdef"} {
+		if err := store.Set(e.backend.StorePath, name, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.withService("bitfinex", policy.Service{Base: policy.BitfinexBase, Key: "BFX_KEY", Auth: policy.AuthBitfinex})
+	e.reload(t)
+	for name, v := range map[string]string{"BFX_KEY": rotated, noticeTokenKey: live} {
+		if err := store.Set(e.backend.StorePath, name, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.seenAuth.Store("")
+	if w := e.request("POST", "/keys/API_KEY/test", url.Values{}); w.Code != http.StatusSeeOther {
+		t.Fatalf("test: %d %s", w.Code, w.Body)
+	}
+	meta, err := e.backend.loadMeta()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := meta["API_KEY"]; m.Status != "failing" || !strings.Contains(m.Reason, policy.ErrBitfinexKeyRefused.Error()) {
+		t.Fatalf("Test recorded %q (%s)", m.Status, m.Reason)
+	}
+	w := e.request("POST", "/services/btc-main/test-notice", url.Values{"password": {password}})
+	if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), "notify: the notice token "+noticeTokenKey+" holds the APIKEY:SECRET") {
+		t.Fatalf("test notice: %d %s", w.Code, w.Body)
+	}
+	if e.seenAuth.Load() != "" {
+		t.Fatal("the live Bitfinex value was sent")
+	}
+	if strings.Contains(w.Body.String()+e.audit.String(), "bfx-dash-") {
+		t.Fatal("key value on a page or in the audit log")
+	}
+}
+
 // midRename takes the change lock as a rename of from to does, renames the
 // key in the store on disk, and returns the call that puts the renamed
 // settings in force and lets the lock go: between the two, a reader that
@@ -149,20 +193,65 @@ func midRename(e *env, from, to string) func() {
 }
 
 // duringRename runs send while midRename holds the change lock: send must
-// wait for the lock, as it reads settings and store together under it.
+// wait for the lock, as it reads settings and store together under it. The
+// rename is put in force only once send's goroutine is seen parked on the
+// lock in settingsAndStore (changeLockWaiter), so it has read nothing yet,
+// however the goroutines are scheduled. A send that finishes, or waits for
+// the lock elsewhere, read without it.
 func duringRename(e *env, from, to string, send func() *httptest.ResponseRecorder) *httptest.ResponseRecorder {
 	e.t.Helper()
 	finish := midRename(e, from, to)
 	done := make(chan *httptest.ResponseRecorder, 1)
 	go func() { done <- send() }()
-	select {
-	case w := <-done:
-		finish()
-		e.t.Fatalf("finished during the rename: %d %s %s", w.Code, w.Header().Get("Location"), w.Body)
-	case <-time.After(100 * time.Millisecond):
+	for {
+		if waiter := changeLockWaiter(); waiter == "(*Backend).settingsAndStore" {
+			break
+		} else if waiter != "" {
+			finish()
+			e.t.Fatalf("waited for the change lock in %s, after reading without it", waiter)
+		}
+		select {
+		case w := <-done:
+			finish()
+			e.t.Fatalf("finished during the rename: %d %s %s", w.Code, w.Header().Get("Location"), w.Body)
+		default:
+			runtime.Gosched()
+		}
 	}
 	finish()
 	return <-done
+}
+
+// changeLockWaiter is the dashboard function (such as
+// "(*Backend).settingsAndStore") in which a goroutine is parked in
+// sync.Mutex.Lock, from the stacks of runtime.Stack; "" when none is. Only
+// the goroutine duringRename starts runs dashboard code meanwhile, and the
+// lock it can wait for is the change lock midRename holds.
+func changeLockWaiter() string {
+	buf := make([]byte, 64<<10)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	const pkg = "github.com/gitmoot/keyring/internal/dashboard."
+	for _, g := range strings.Split(string(buf), "\n\n") {
+		if !strings.Contains(g, " [sync.Mutex.Lock") {
+			continue
+		}
+		for _, line := range strings.Split(g, "\n") {
+			if fn, ok := strings.CutPrefix(line, pkg); ok {
+				if i := strings.LastIndex(fn, "("); i > 0 {
+					fn = fn[:i]
+				}
+				return fn
+			}
+		}
+	}
+	return ""
 }
 
 // A key test is judged on the settings and the store read together: with

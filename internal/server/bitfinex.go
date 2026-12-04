@@ -324,10 +324,14 @@ func bitfinexCheck(svc policy.Service, method, rest, rawQuery string) (bitfinexC
 // call to be answered (a ctx that ends first sends nothing and takes no
 // nonce), takes and saves the nonce, signs the escaped path (without its
 // query) and body, and sends. The key's next call may go once the answer
-// headers are in. It never retries, and the transport cannot either: the
-// body cannot be read again (no GetBody) and no Idempotency-Key marks the
-// call as safe to repeat, so a signed call, and its nonce, goes out at most
-// once. A *bitfinexRefusal means nothing was sent.
+// headers are in. It never retries a call whose outcome is unknown. The
+// transport may send the same request again only when the server never got
+// it or reported it unprocessed (HTTP/2 REFUSED_STREAM, or a GOAWAY that
+// leaves the stream out); a call that may have been processed is a POST
+// without an Idempotency-Key whose body cannot be read again (no GetBody),
+// so the transport does not resend it either, and Bitfinex processes a
+// signed call, and its nonce, at most once. A *bitfinexRefusal means
+// nothing was sent.
 func (h *Handler) sendBitfinex(ctx context.Context, svc policy.Service, key bitfinexKey, call bitfinexCall, header http.Header, body []byte) (*http.Response, error) {
 	out, err := http.NewRequestWithContext(ctx, http.MethodPost, call.target.String(), nil)
 	if err != nil {

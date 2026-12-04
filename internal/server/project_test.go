@@ -131,7 +131,7 @@ func TestPauseIsPerProject(t *testing.T) {
 func TestKeyTestRefusesAStoppedProject(t *testing.T) {
 	up, seen := upstream(t)
 	h, _ := projectHandler(t, up.URL, policy.Project{Paused: true}, 0)
-	_, err := testKeyValue(context.Background(), h, h.Config().Services["api"], testKey)
+	_, err := testKeyValue(context.Background(), h, "api", testKey)
 	if err == nil || !strings.Contains(err.Error(), "project_paused: project client is paused") || seen.count() != 0 {
 		t.Fatalf("TestKey on a paused project: err %v, calls %d", err, seen.count())
 	}

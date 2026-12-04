@@ -72,14 +72,14 @@ func BitcoinSpendPath(base string) string {
 }
 
 // refusedValues are the values of keys that policy.RefuseStoredKeys refuses
-// to send, and the values of access's bitfinex-hmac services' keys
-// (policy.AccessList.BitfinexValues), with the error a call is refused with
-// for one (policy.ErrBitcoinKeyRefused, policy.ErrSealKeyRefused,
-// policy.ErrBitfinexKeyRefused), nil when there are none; Swap finds them
-// once per snapshot, so a call only looks its values up.
-func refusedValues(access policy.AccessList, keys map[string]string) map[string]error {
+// to send, and those that are in bitfinex, the APIKEY:SECRET values only
+// bitfinex-hmac services may use (policy.AccessList.BitfinexValues), with
+// the error a call is refused with for one (policy.ErrBitcoinKeyRefused,
+// policy.ErrSealKeyRefused, policy.ErrBitfinexKeyRefused), nil when there
+// are none; Swap finds them once per snapshot, so a call only looks its
+// values up.
+func refusedValues(keys map[string]string, bitfinex map[string]bool) map[string]error {
 	var refused map[string]error
-	bitfinex := access.BitfinexValues(keys)
 	for _, value := range keys {
 		err := policy.RefuseStoredKeys(value)
 		if err == nil && bitfinex[value] {
@@ -391,7 +391,7 @@ func (h *Handler) serveBitcoin(w http.ResponseWriter, snap *snapshot, svc policy
 			}
 			// Nor would a token holding a Bitfinex APIKEY:SECRET, which no
 			// notice ever sends (SendNotice).
-			if err := snap.config.RefuseNoticeToken(snap.keys, snap.config.Notify.TokenKey); err != nil {
+			if err := snap.config.RefuseNoticeToken(snap.keys, snap.config.Notify.TokenKey, nil); err != nil {
 				h.refund(role, service, access.DailyRequests, day)
 				fail(http.StatusServiceUnavailable, "bitcoin unavailable: "+err.Error())
 				return

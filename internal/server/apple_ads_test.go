@@ -286,7 +286,7 @@ func TestAppleAdsSigningBadKeysAndNoProxyEscape(t *testing.T) {
 	if w := signCall(h, "POST", "/apple-ads/", "", testToken); w.Code != 403 {
 		t.Fatal("sign-only proxy accepted")
 	}
-	if _, err := testKeyValue(context.Background(), h, svc, good); err == nil {
+	if _, err := testKeyValue(context.Background(), h, "apple-ads", good); err == nil {
 		t.Fatal("dashboard Test accepted signing key")
 	}
 	if _, err := buildOutbound(context.Background(), svc, good, "POST", "/", "", http.Header{}, http.NoBody, 0); err == nil {

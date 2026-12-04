@@ -202,6 +202,16 @@ func (h *Handler) clientFor(svc policy.Service) *http.Client {
 // Config returns the settings in use.
 func (h *Handler) Config() *policy.Config { return h.snap.Load().config }
 
+// ConfigInForce returns the settings in use and the APIKEY:SECRET values
+// the proxy signs Bitfinex calls with now (policy.AccessList.BitfinexValues
+// of the keys in use), from one snapshot. A caller that sends values from a
+// store read, which may be ahead of the proxy's, refuses these as well as
+// the store's own (TestKey, SendNotice).
+func (h *Handler) ConfigInForce() (*policy.Config, map[string]bool) {
+	snap := h.snap.Load()
+	return snap.config, snap.config.BitfinexValues(snap.keys)
+}
+
 // CheckStoredKeyChange refuses settings next with stored values keys when,
 // compared with the settings and keys in use, they add a use of a stored
 // Bitcoin key by a service other than a Bitcoin signing service
@@ -240,7 +250,7 @@ func (h *Handler) Swap(config *policy.Config, keys map[string]string) {
 
 // SwapWithOrder is Swap with a new value order, published together.
 func (h *Handler) SwapWithOrder(config *policy.Config, keys map[string]string, order map[string][]string) {
-	snap := &snapshot{config: config, keys: keys, order: order, refusedValues: refusedValues(config.AccessList, keys)}
+	snap := &snapshot{config: config, keys: keys, order: order, refusedValues: refusedValues(keys, config.BitfinexValues(keys))}
 	if svc, ok := config.Services["apple-ads"]; ok && svc.Auth == policy.AuthAppleAdsSign {
 		snap.appleAdsKey = parseAppleSigningKey(keys[svc.Key])
 	}
@@ -957,55 +967,57 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	var resp *http.Response
 	var err error
-	for i, name := range tries {
-		if svc.Auth == policy.AuthBitfinex {
-			// One builder signs and sends, the key's calls in turn; it
-			// refuses a call it gives up on before taking a nonce, and
-			// never retries.
-			resp, err = h.sendBitfinex(r.Context(), svc, bfxKey, bfxChecked, header.Clone(), bfxBody)
-			var refusal *bitfinexRefusal
-			if errors.As(err, &refusal) {
+	if svc.Auth == policy.AuthBitfinex {
+		// A Bitfinex key is never pooled (key_pool needs bearer, header or
+		// query authentication, policy.Service.validate): one builder signs
+		// and sends the one call, the key's calls in turn. It refuses a call
+		// it gives up on before taking a nonce, and never retries one whose
+		// outcome is unknown.
+		resp, err = h.sendBitfinex(r.Context(), svc, bfxKey, bfxChecked, header.Clone(), bfxBody)
+		var refusal *bitfinexRefusal
+		if errors.As(err, &refusal) {
+			h.refund(roleName, service, access.DailyRequests, day)
+			fail(refusal.status, refusal.note)
+			return
+		}
+	} else {
+		for i, name := range tries {
+			reqBody, length, value := io.Reader(r.Body), r.ContentLength, sendKey
+			if name != "" {
+				value = snap.keys[name]
+				reqBody, length = body.body(r.ContentLength)
+				rec.Key, rec.Attempts = name, i+1
+			}
+			var out *http.Request
+			out, err = buildOutbound(r.Context(), sendSvc, value, r.Method, rest, r.URL.RawQuery, header.Clone(), reqBody, length)
+			if errors.Is(err, errBadQuery) {
 				h.refund(roleName, service, access.DailyRequests, day)
-				fail(refusal.status, refusal.note)
+				fail(http.StatusBadRequest, "malformed query string")
 				return
 			}
-			break
+			if err != nil {
+				fail(http.StatusBadGateway, "could not build upstream request")
+				return
+			}
+			resp, err = h.clientFor(svc).Do(out)
+			if err != nil || name == "" {
+				break
+			}
+			got := h.now()
+			v := judge(svc, resp, got)
+			switch {
+			case v.keyProblem:
+				h.poolFailed(name, snap.gens[name], resp.StatusCode, v, got)
+			case resp.StatusCode < 400:
+				h.poolWorked(name, snap.gens[name], got)
+			}
+			if !v.keyProblem || i == len(tries)-1 || body.once() {
+				break
+			}
+			// The provider refused this value before doing anything: send
+			// the same request with the next one.
+			resp.Body.Close()
 		}
-		reqBody, length, value := io.Reader(r.Body), r.ContentLength, sendKey
-		if name != "" {
-			value = snap.keys[name]
-			reqBody, length = body.body(r.ContentLength)
-			rec.Key, rec.Attempts = name, i+1
-		}
-		var out *http.Request
-		out, err = buildOutbound(r.Context(), sendSvc, value, r.Method, rest, r.URL.RawQuery, header.Clone(), reqBody, length)
-		if errors.Is(err, errBadQuery) {
-			h.refund(roleName, service, access.DailyRequests, day)
-			fail(http.StatusBadRequest, "malformed query string")
-			return
-		}
-		if err != nil {
-			fail(http.StatusBadGateway, "could not build upstream request")
-			return
-		}
-		resp, err = h.clientFor(svc).Do(out)
-		if err != nil || name == "" {
-			break
-		}
-		got := h.now()
-		v := judge(svc, resp, got)
-		switch {
-		case v.keyProblem:
-			h.poolFailed(name, snap.gens[name], resp.StatusCode, v, got)
-		case resp.StatusCode < 400:
-			h.poolWorked(name, snap.gens[name], got)
-		}
-		if !v.keyProblem || i == len(tries)-1 || body.once() {
-			break
-		}
-		// The provider refused this value before doing anything: send the
-		// same request with the next one.
-		resp.Body.Close()
 	}
 	releaseAccount()
 	if err != nil {
@@ -1207,21 +1219,34 @@ func outboundURL(svc policy.Service, rest string) *url.URL {
 	return target
 }
 
-// TestKey sends the service's test request with cfg and keys, the settings
-// and stored values the caller read together, and returns the status code.
-// The key sent (keys[svc.Key]), the values the service names and the values
-// it may not send (refusedValues, Bitfinex values included) all come from
-// keys, judged by the services of cfg, never by the settings in force now:
-// a key renamed since the caller's read cannot pair the new names with the
-// old store. The refusal is judged on the store the value came from, even
-// when it is ahead of the proxy's (keyring set before a reload). It never
-// returns the reply body, which could echo the key. For an oauth2 service,
-// the key is the refresh token: the test mints an access token with it and
-// the client secret in keys.
-func (h *Handler) TestKey(ctx context.Context, cfg *policy.Config, svc policy.Service, keys map[string]string) (int, error) {
-	snap := *h.snap.Load()
-	snap.config, snap.keys, snap.refusedValues = cfg, keys, refusedValues(cfg.AccessList, keys)
-	resp, err := h.testRequest(ctx, &snap, svc, keys[svc.Key])
+// TestKey sends the test request of the service named service in cfg with
+// keys, the settings and stored values the caller read together, and
+// returns the status code. The service, the key sent (keys[svc.Key]), the
+// values it names and the values it may not send (refusedValues) all come
+// from cfg and keys, never from the settings in force now: a key renamed
+// since the caller's read cannot pair the new names with the old store. The
+// values it may not send are judged on that store, even when it is ahead of
+// the proxy's (keyring set before a reload), and include live, the
+// APIKEY:SECRET values the proxy signs Bitfinex calls with now
+// (ConfigInForce): after a rotation on disk only, a value the proxy still
+// signs with can sit in keys under another name that no bitfinex-hmac
+// service of cfg names. It never returns the reply body, which could echo
+// the key. For an oauth2 service, the key is the refresh token: the test
+// mints an access token with it and the client secret in keys.
+func (h *Handler) TestKey(ctx context.Context, cfg *policy.Config, keys map[string]string, service string, live map[string]bool) (int, error) {
+	svc, ok := cfg.Services[service]
+	if !ok {
+		return 0, fmt.Errorf("no service %s", service)
+	}
+	bitfinex := cfg.BitfinexValues(keys)
+	for v := range live {
+		if bitfinex == nil {
+			bitfinex = map[string]bool{}
+		}
+		bitfinex[v] = true
+	}
+	snap := &snapshot{config: cfg, keys: keys, refusedValues: refusedValues(keys, bitfinex)}
+	resp, err := h.testRequest(ctx, snap, svc, keys[svc.Key])
 	if err != nil {
 		return 0, err
 	}

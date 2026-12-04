@@ -42,10 +42,11 @@ func noticeChannelNames() []string {
 // dashboard password, and shows the outcome on the service page. Both
 // outcomes are audited. The channel, the service and the token come from
 // one settingsAndStore read, so the Bitfinex guard on the token is judged
-// on the store it came from, with the services that named its values then.
+// on the store it came from, with the services that named its values then,
+// and on the values the proxy signs with now.
 func (b *Backend) testNotice(w http.ResponseWriter, r *http.Request, sid string) {
 	name := r.PathValue("name")
-	cfg, keys, err := b.settingsAndStore()
+	cfg, keys, live, err := b.settingsAndStore()
 	if err != nil {
 		b.fail(w, sid, err)
 		return
@@ -64,7 +65,7 @@ func (b *Backend) testNotice(w http.ResponseWriter, r *http.Request, sid string)
 		b.renderService(w, sid, http.StatusConflict, f, "", "", "No signature notice channel is set in the rules file.")
 		return
 	}
-	err = server.SendNotice(r.Context(), cfg, keys, "keyring: test signature notice from the dashboard ("+name+")")
+	err = server.SendNotice(r.Context(), cfg, keys, live, "keyring: test signature notice from the dashboard ("+name+")")
 	fields := map[string]any{"channel": cfg.Notify.Channel, "service": name, "sent": err == nil}
 	if err != nil {
 		fields["error"] = err.Error()

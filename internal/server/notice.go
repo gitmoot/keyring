@@ -36,9 +36,12 @@ var noticeClient = &http.Client{
 // SendNotice sends text through the notice channel of cfg, with keys
 // holding its token, and waits for the answer within NoticeTimeout. A token
 // whose value is the APIKEY:SECRET of a bitfinex-hmac service of cfg in
-// keys is refused before anything is sent (policy.RefuseNoticeToken). The
+// keys, or one of live, is refused before anything is sent
+// (policy.AccessList.RefuseNoticeToken). live are the values the proxy signs
+// Bitfinex calls with now (Handler.ConfigInForce) when keys is a store read
+// that may be ahead of the proxy's; nil when keys is the proxy's own. The
 // error never holds the token.
-func SendNotice(ctx context.Context, cfg *policy.Config, keys map[string]string, text string) error {
+func SendNotice(ctx context.Context, cfg *policy.Config, keys map[string]string, live map[string]bool, text string) error {
 	notify := cfg.Notify
 	if notify == nil {
 		return errors.New("no notice channel set")
@@ -47,7 +50,7 @@ func SendNotice(ctx context.Context, cfg *policy.Config, keys map[string]string,
 	if token == "" {
 		return fmt.Errorf("%s is not stored", notify.TokenKey)
 	}
-	if err := cfg.RefuseNoticeToken(keys, notify.TokenKey); err != nil {
+	if err := cfg.RefuseNoticeToken(keys, notify.TokenKey, live); err != nil {
 		return err
 	}
 	switch notify.Channel {
@@ -93,7 +96,7 @@ func SendNotice(ctx context.Context, cfg *policy.Config, keys map[string]string,
 // audit log.
 func (h *Handler) notifyBitcoin(cfg *policy.Config, keys map[string]string, role, service, msg string) {
 	go func() {
-		err := SendNotice(context.Background(), cfg, keys, msg)
+		err := SendNotice(context.Background(), cfg, keys, nil, msg)
 		if err == nil {
 			return
 		}

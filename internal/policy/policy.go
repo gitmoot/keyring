@@ -776,11 +776,16 @@ func noticeTokenUse(bitfinexValues map[string]bool, keys map[string]string, noti
 
 // RefuseNoticeToken is the *StoredKeyError a signature notice is refused
 // with, before anything is sent, when the stored value of its token
-// notifyToken is the APIKEY:SECRET of a bitfinex-hmac service of a (#235);
+// notifyToken is the APIKEY:SECRET of a bitfinex-hmac service of a (#235)
+// or one of also, further values only bitfinex-hmac services may use (the
+// ones the proxy signs with now, when keys is a store read ahead of it);
 // nil otherwise. Changes may not add such a token (CheckAddedStoredKeys),
 // but settings and keys loaded as they are can hold one; this stops it.
-func (a AccessList) RefuseNoticeToken(keys map[string]string, notifyToken string) error {
+func (a AccessList) RefuseNoticeToken(keys map[string]string, notifyToken string, also map[string]bool) error {
 	if u := noticeTokenUse(a.BitfinexValues(keys), keys, notifyToken); u != nil {
+		return u
+	}
+	if u := noticeTokenUse(also, keys, notifyToken); u != nil {
 		return u
 	}
 	return nil
