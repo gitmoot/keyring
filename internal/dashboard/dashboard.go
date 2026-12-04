@@ -1978,7 +1978,7 @@ func (b *Backend) testKey(w http.ResponseWriter, r *http.Request, sid string) {
 			}
 			sent[kn] = v
 		}
-		status, testErr = b.Proxy.TestKey(ctx, svc, sent[names[0]])
+		status, testErr = b.Proxy.TestKey(ctx, svc, keys)
 	}
 	m := KeyMeta{CheckedAt: b.Now().UTC()}
 	switch {

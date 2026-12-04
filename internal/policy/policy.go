@@ -634,15 +634,19 @@ const (
 // a seal key used by any other service (KeyUseSeal), or a seal service's
 // key holding a value the keyring did not generate (KeyUseNotSeal), and for
 // the value of a bitfinex-hmac service's key used by a service of another
-// kind (KeyUseBitfinex, #235).
+// kind or held by the signature notice token (KeyUseBitfinex, #235).
 type StoredKeyError struct {
 	Service string // the service that would use the key, or
-	Account string // the alias of the Workspace account that would
+	Account string // the alias of the Workspace account that would, or
+	Notice  bool   // the signature notice, whose token Key is
 	Key     string // the store name of the key, never its value
 	Kind    string // "" (a Bitcoin key), KeyUseSeal, KeyUseNotSeal or KeyUseBitfinex
 }
 
 func (e *StoredKeyError) Error() string {
+	if e.Notice {
+		return fmt.Sprintf("notify: the notice token %s holds the APIKEY:SECRET of a bitfinex-hmac service; a notice would send it, and only bitfinex-hmac services may use it", e.Key)
+	}
 	who := "service " + e.Service
 	if e.Account != "" {
 		who = "Workspace account " + e.Account
@@ -658,15 +662,16 @@ func (e *StoredKeyError) Error() string {
 	return fmt.Sprintf("%s: %s is a Bitcoin key; it can only be used by a Bitcoin signing service", who, e.Key)
 }
 
-// CheckStoredKeys returns a *StoredKeyError when a service would use a
-// stored key it may not (StoredKeyUses): a Bitcoin private key outside a
-// bitcoin-psbt-sign service, a seal key outside its seal service, or a
-// Bitfinex APIKEY:SECRET outside the bitfinex-hmac services.
+// CheckStoredKeys returns a *StoredKeyError when a service, or the
+// signature notice whose token is notifyToken ("" without notify), would
+// use a stored key it may not (StoredKeyUses): a Bitcoin private key
+// outside a bitcoin-psbt-sign service, a seal key outside its seal service,
+// or a Bitfinex APIKEY:SECRET outside the bitfinex-hmac services.
 // Validation does not read the store, so every place that changes settings
 // or stored values calls it, or CheckAddedStoredKeys, before anything is
 // written.
-func (a AccessList) CheckStoredKeys(keys map[string]string) error {
-	if uses := a.StoredKeyUses(keys); len(uses) > 0 {
+func (a AccessList) CheckStoredKeys(keys map[string]string, notifyToken string) error {
+	if uses := a.StoredKeyUses(keys, notifyToken); len(uses) > 0 {
 		return &uses[0]
 	}
 	return nil
@@ -675,12 +680,12 @@ func (a AccessList) CheckStoredKeys(keys map[string]string) error {
 // CheckAddedStoredKeys is CheckStoredKeys for a change from the settings
 // before with the stored values beforeKeys: it refuses only a use the change
 // adds (AddedStoredKeyUse).
-func (a AccessList) CheckAddedStoredKeys(keys map[string]string, before AccessList, beforeKeys map[string]string) error {
-	uses := a.StoredKeyUses(keys)
+func (a AccessList) CheckAddedStoredKeys(keys map[string]string, before AccessList, beforeKeys map[string]string, notifyToken string) error {
+	uses := a.StoredKeyUses(keys, notifyToken)
 	if len(uses) == 0 {
 		return nil
 	}
-	return AddedStoredKeyUse(uses, keys, before.StoredKeyUses(beforeKeys), beforeKeys)
+	return AddedStoredKeyUse(uses, keys, before.StoredKeyUses(beforeKeys, notifyToken), beforeKeys)
 }
 
 // AddedStoredKeyUse returns the first of uses, of the stored values keys,
@@ -705,8 +710,10 @@ func AddedStoredKeyUse(uses []StoredKeyError, keys map[string]string, kept []Sto
 // of a bitfinex-hmac service's key (BitfinexValues, under any name) by a
 // service other than a bitfinex-hmac one: one of its KeyNames, or, for a
 // key pool, any value of its key. It also lists each value of a seal
-// service's key that is not a seal key (KeyUseNotSeal).
-func (a AccessList) StoredKeyUses(keys map[string]string) []StoredKeyError {
+// service's key that is not a seal key (KeyUseNotSeal), then the notice
+// token notifyToken ("" without notify) when it holds such a Bitfinex
+// value (noticeTokenUse).
+func (a AccessList) StoredKeyUses(keys map[string]string, notifyToken string) []StoredKeyError {
 	var found, sealed, bitfinex []string
 	bitfinexValues := a.BitfinexValues(keys)
 	for name, value := range keys {
@@ -749,7 +756,34 @@ func (a AccessList) StoredKeyUses(keys map[string]string) []StoredKeyError {
 			add(bitfinex, KeyUseBitfinex)
 		}
 	}
+	if u := noticeTokenUse(bitfinexValues, keys, notifyToken); u != nil {
+		uses = append(uses, *u)
+	}
 	return uses
+}
+
+// noticeTokenUse is the use of the notice token notifyToken ("" without
+// notify) when its stored value is one of bitfinexValues (BitfinexValues):
+// a signature notice would send that APIKEY:SECRET as its bearer token; nil
+// otherwise. The token is judged by its value, not only by its name
+// (checkKeySharing), as the same value may be stored under any name.
+func noticeTokenUse(bitfinexValues map[string]bool, keys map[string]string, notifyToken string) *StoredKeyError {
+	if notifyToken == "" || !bitfinexValues[keys[notifyToken]] {
+		return nil
+	}
+	return &StoredKeyError{Notice: true, Key: notifyToken, Kind: KeyUseBitfinex}
+}
+
+// RefuseNoticeToken is the *StoredKeyError a signature notice is refused
+// with, before anything is sent, when the stored value of its token
+// notifyToken is the APIKEY:SECRET of a bitfinex-hmac service of a (#235);
+// nil otherwise. Changes may not add such a token (CheckAddedStoredKeys),
+// but settings and keys loaded as they are can hold one; this stops it.
+func (a AccessList) RefuseNoticeToken(keys map[string]string, notifyToken string) error {
+	if u := noticeTokenUse(a.BitfinexValues(keys), keys, notifyToken); u != nil {
+		return u
+	}
+	return nil
 }
 
 // OAuth2 is the public half of an OAuth client: the refresh token and client

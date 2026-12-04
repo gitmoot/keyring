@@ -389,6 +389,13 @@ func (h *Handler) serveBitcoin(w http.ResponseWriter, snap *snapshot, svc policy
 				fail(http.StatusServiceUnavailable, "bitcoin unavailable: no owner notification configured")
 				return
 			}
+			// Nor would a token holding a Bitfinex APIKEY:SECRET, which no
+			// notice ever sends (SendNotice).
+			if err := snap.config.RefuseNoticeToken(snap.keys, snap.config.Notify.TokenKey); err != nil {
+				h.refund(role, service, access.DailyRequests, day)
+				fail(http.StatusServiceUnavailable, "bitcoin unavailable: "+err.Error())
+				return
+			}
 			if err := policy.CheckBitcoinMainnetGrant(access); err != nil {
 				h.refund(role, service, access.DailyRequests, day)
 				fail(http.StatusServiceUnavailable, "bitcoin grant unavailable: "+err.Error())
@@ -421,7 +428,7 @@ func (h *Handler) serveBitcoin(w http.ResponseWriter, snap *snapshot, svc policy
 		// the reply is written, which a slow client may hold up.
 		if mainnet {
 			b := rec.Bitcoin
-			h.notifyBitcoin(snap.config.Notify, snap.keys, role, service, fmt.Sprintf("keyring: mainnet signature by %s on %s: txid %s, %d sats external, fee %d sats, %s sat/vB",
+			h.notifyBitcoin(snap.config, snap.keys, role, service, fmt.Sprintf("keyring: mainnet signature by %s on %s: txid %s, %d sats external, fee %d sats, %s sat/vB",
 				role, service, b.Txid, b.ExternalSats, b.FeeSats, b.FeeRate()))
 		}
 	}

@@ -8,6 +8,7 @@ import (
 	"crypto/sha512"
 	"encoding/hex"
 	"errors"
+	"io"
 	"maps"
 	"net/http"
 	"net/url"
@@ -29,6 +30,12 @@ import (
 // bitfinexBodyLimit caps the body read to be signed; a larger call is 413.
 const bitfinexBodyLimit = 1 << 20
 
+// bitfinexMaxNonce is the largest nonce Bitfinex accepts: its documented
+// ceiling, JavaScript's MAX_SAFE_INTEGER, 2^53-1 = 9007199254740991
+// (docs.bitfinex.com/docs/requirements-and-limitations, "Nonce
+// MAX_SAFE_INTEGER"). No saved nonce is above it, and no call takes one.
+const bitfinexMaxNonce = 1<<53 - 1
+
 // bitfinexWithdrawNote is the refusal of a withdrawal, whatever the grant.
 const bitfinexWithdrawNote = "Bitfinex withdrawals (/v2/auth/w/withdraw) are never signed by the keyring"
 
@@ -47,6 +54,7 @@ var (
 	errBitfinexGaveUp       = &bitfinexRefusal{http.StatusServiceUnavailable, "the call ended while waiting for the key's previous Bitfinex call; nothing was sent"}
 	errBitfinexNonceUnsaved = &bitfinexRefusal{http.StatusServiceUnavailable, "the Bitfinex nonce could not be saved; nothing was sent"}
 	errBitfinexNoncesFile   = &bitfinexRefusal{http.StatusServiceUnavailable, "the Bitfinex nonces file cannot be trusted (see the keyring's start log); nothing was sent"}
+	errBitfinexNonceLimit   = &bitfinexRefusal{http.StatusServiceUnavailable, "the next Bitfinex nonce would be above Bitfinex's limit (2^53-1); nothing was sent"}
 )
 
 // bitfinexKey is a parsed "APIKEY:SECRET" value.
@@ -83,8 +91,8 @@ func bitfinexKeyID(apiKey string) string {
 // not wait for each other. Each nonce is the largest of one more than the
 // key's last, the clock in microseconds, and one more than the last saved
 // in path (BitfinexNoncesPath), which keeps it increasing across restarts
-// even when the clock went back. With path "" (OpenBitfinexNonces not
-// called) nonces are kept in memory only.
+// even when the clock went back; never above bitfinexMaxNonce. With path ""
+// (OpenBitfinexNonces not called) nonces are kept in memory only.
 type bitfinexNonces struct {
 	mu    sync.Mutex
 	lanes map[string]chan struct{}
@@ -93,6 +101,9 @@ type bitfinexNonces struct {
 	// unavailable: the file could not be trusted at start; every call is
 	// refused until it is fixed and the keyring restarted.
 	unavailable bool
+	// waiting, set by tests only, is called when a call finds its key's
+	// slot taken, just before it waits for it.
+	waiting func()
 }
 
 // bitfinexNoncesFile is the nonces file: the last nonce taken per key ID.
@@ -110,7 +121,8 @@ func BitfinexNoncesPath(base string) string {
 // OpenBitfinexNonces loads and from then on saves the Bitfinex nonces in
 // BitfinexNoncesPath(base); call it once before serving. A file that cannot
 // be trusted is left as it is, and every Bitfinex call is refused until it
-// is fixed.
+// is fixed: one that is not version 1 with a "nonces" object, or holds an
+// entry that is not a key ID with a nonce from 1 to bitfinexMaxNonce.
 func (h *Handler) OpenBitfinexNonces(base string) error {
 	n := &h.bitfinexNonces
 	n.mu.Lock()
@@ -122,11 +134,13 @@ func (h *Handler) OpenBitfinexNonces(base string) error {
 		return err
 	}
 	if found {
-		if file.Version != 1 {
+		// A missing or null "nonces" would read as no nonces at all, and
+		// let a damaged file reset every key's watermark.
+		if file.Version != 1 || file.Nonces == nil {
 			return errors.New("bitfinex nonces file is not valid")
 		}
 		for id, v := range file.Nonces {
-			if _, err := hex.DecodeString(id); err != nil || len(id) != 2*sha256.Size || id != strings.ToLower(id) || v <= 0 {
+			if _, err := hex.DecodeString(id); err != nil || len(id) != 2*sha256.Size || id != strings.ToLower(id) || v <= 0 || v > bitfinexMaxNonce {
 				return errors.New("bitfinex nonces file is not valid")
 			}
 		}
@@ -157,7 +171,8 @@ func (n *bitfinexNonces) lane(id string) chan struct{} {
 }
 
 // next takes the next nonce of the key id at the clock now (microseconds),
-// saved before it is returned; nothing is taken when it cannot be saved.
+// saved before it is returned; nothing is taken when it cannot be saved or
+// would be above bitfinexMaxNonce.
 func (n *bitfinexNonces) next(id string, now int64) (int64, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -167,8 +182,12 @@ func (n *bitfinexNonces) next(id string, now int64) (int64, error) {
 	if n.last == nil {
 		n.last = map[string]int64{}
 	}
+	// before is at most bitfinexMaxNonce, so before+1 cannot overflow.
 	before, had := n.last[id]
 	v := max(before+1, now)
+	if v > bitfinexMaxNonce {
+		return 0, errBitfinexNonceLimit
+	}
 	n.last[id] = v
 	if n.path != "" {
 		if err := writeSealState(n.path, bitfinexNoncesFile{Version: 1, Nonces: maps.Clone(n.last)}); err != nil {
@@ -212,53 +231,75 @@ func bitfinexWithdraw(escaped string) bool {
 	return strings.Contains(path.Clean("/"+strings.Join(segments, "/")), "/v2/auth/w/withdraw")
 }
 
-// sendBitfinex builds, signs and sends a Bitfinex call of svc with key: the
-// checked path rest below the base, rawQuery, header and exactly body. It
-// refuses a withdrawal on the URL it would send, before taking a nonce. It
-// then removes every caller-sent bfx-* header in any casing (and
-// Authorization), waits for the key's previous call to be answered (a ctx
-// that ends first sends nothing and takes no nonce), takes and saves the
-// nonce, signs the escaped path (without its query) and body, and sends.
-// The key's next call may go once the answer headers are in. It never
-// retries. A *bitfinexRefusal means nothing was sent.
-func (h *Handler) sendBitfinex(ctx context.Context, svc policy.Service, key bitfinexKey, method, rest, rawQuery string, header http.Header, body []byte) (*http.Response, error) {
+// bitfinexTarget is the URL a Bitfinex call of svc to the checked path rest
+// below the base, with rawQuery, is signed and sent with (sendBitfinex). It
+// holds the one withdrawal check: errBitfinexWithdraw when that URL would
+// reach a withdrawal. The proxy runs it before it reads the body or counts
+// the call, the key test before it sends.
+func bitfinexTarget(svc policy.Service, rest, rawQuery string) (*url.URL, error) {
 	target := outboundURL(svc, rest)
 	target.RawQuery = rawQuery
-	out, err := http.NewRequestWithContext(ctx, method, target.String(), bytes.NewReader(body))
+	if bitfinexWithdraw(target.EscapedPath()) {
+		return nil, errBitfinexWithdraw
+	}
+	return target, nil
+}
+
+// sendBitfinex builds, signs and sends a Bitfinex call of svc with key: to
+// target (from bitfinexTarget, sent as it is), with header and exactly body.
+// It removes every caller-sent bfx-* header in any casing, Authorization
+// and the idempotency headers, waits for the key's previous call to be
+// answered (a ctx that ends first sends nothing and takes no nonce), takes
+// and saves the nonce, signs the escaped path (without its query) and body,
+// and sends. The key's next call may go once the answer headers are in. It
+// never retries, and the transport cannot either: the body cannot be read
+// again (no GetBody) and no Idempotency-Key marks the call as safe to
+// repeat, so a signed call, and its nonce, goes out at most once. A
+// *bitfinexRefusal means nothing was sent.
+func (h *Handler) sendBitfinex(ctx context.Context, svc policy.Service, key bitfinexKey, method string, target *url.URL, header http.Header, body []byte) (*http.Response, error) {
+	out, err := http.NewRequestWithContext(ctx, method, target.String(), nil)
 	if err != nil {
 		return nil, err
 	}
-	escaped := out.URL.EscapedPath()
-	if bitfinexWithdraw(escaped) {
-		return nil, errBitfinexWithdraw
+	out.URL = target
+	if len(body) > 0 {
+		out.Body = io.NopCloser(bytes.NewReader(body))
 	}
-	setFixedHeaders(header, svc)
+	out.ContentLength = int64(len(body))
 	for name := range header {
-		if lower := strings.ToLower(name); strings.HasPrefix(lower, "bfx-") || lower == "authorization" {
+		switch lower := strings.ToLower(name); {
+		case strings.HasPrefix(lower, "bfx-"), lower == "authorization", lower == "idempotency-key", lower == "x-idempotency-key":
 			delete(header, name)
 		}
 	}
 	out.Header = header
-	out.ContentLength = int64(len(body))
 
 	id := bitfinexKeyID(key.apiKey)
-	lane := h.bitfinexNonces.lane(id)
+	n := &h.bitfinexNonces
+	lane := n.lane(id)
 	select {
 	case lane <- struct{}{}:
-	case <-ctx.Done():
-		return nil, errBitfinexGaveUp
+	default:
+		if n.waiting != nil {
+			n.waiting()
+		}
+		select {
+		case lane <- struct{}{}:
+		case <-ctx.Done():
+			return nil, errBitfinexGaveUp
+		}
 	}
 	defer func() { <-lane }()
 	if ctx.Err() != nil {
 		return nil, errBitfinexGaveUp
 	}
-	n, err := h.bitfinexNonces.next(id, h.now().UnixMicro())
+	v, err := n.next(id, h.now().UnixMicro())
 	if err != nil {
 		return nil, err
 	}
-	nonce := strconv.FormatInt(n, 10)
+	nonce := strconv.FormatInt(v, 10)
 	mac := hmac.New(sha512.New384, []byte(key.secret))
-	mac.Write([]byte("/api" + escaped + nonce))
+	mac.Write([]byte("/api" + target.EscapedPath() + nonce))
 	mac.Write(body)
 	out.Header.Set("bfx-apikey", key.apiKey)
 	out.Header.Set("bfx-nonce", nonce)

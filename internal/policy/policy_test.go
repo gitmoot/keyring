@@ -758,10 +758,10 @@ func TestBitfinexKeyGuard(t *testing.T) {
 	const value = "bfx-api-key:bfx-secret"
 	cfg := validConfig()
 	cfg.Services["bitfinex"] = Service{Base: BitfinexBase, Key: "BITFINEX_KEY", Auth: AuthBitfinex}
-	if err := cfg.CheckStoredKeys(map[string]string{"BITFINEX_KEY": value, "OPENROUTER_API_KEY": "sk-or"}); err != nil {
+	if err := cfg.CheckStoredKeys(map[string]string{"BITFINEX_KEY": value, "OPENROUTER_API_KEY": "sk-or"}, ""); err != nil {
 		t.Fatalf("the Bitfinex service's own key: %v", err)
 	}
-	err := cfg.CheckStoredKeys(map[string]string{"BITFINEX_KEY": value, "OPENROUTER_API_KEY": value})
+	err := cfg.CheckStoredKeys(map[string]string{"BITFINEX_KEY": value, "OPENROUTER_API_KEY": value}, "")
 	var refused *StoredKeyError
 	if !errors.As(err, &refused) || refused.Kind != KeyUseBitfinex || refused.Service != "openrouter" || refused.Key != "OPENROUTER_API_KEY" ||
 		err.Error() != "service openrouter: OPENROUTER_API_KEY holds the APIKEY:SECRET of a bitfinex-hmac service; it can only be used by bitfinex-hmac services" {
@@ -772,22 +772,63 @@ func TestBitfinexKeyGuard(t *testing.T) {
 	}
 	// An extra header holding it under a third name.
 	cfg.Services["openrouter"] = Service{Base: "https://openrouter.ai", Key: "OPENROUTER_API_KEY", Auth: AuthBearer, ExtraHeaders: map[string]string{"X-Second": "COPY"}}
-	err = cfg.CheckStoredKeys(map[string]string{"BITFINEX_KEY": value, "OPENROUTER_API_KEY": "sk-or", "COPY": value})
+	err = cfg.CheckStoredKeys(map[string]string{"BITFINEX_KEY": value, "OPENROUTER_API_KEY": "sk-or", "COPY": value}, "")
 	if !errors.As(err, &refused) || refused.Kind != KeyUseBitfinex || refused.Key != "COPY" {
 		t.Fatalf("Bitfinex value in an extra header: %v", err)
 	}
 	// Another Bitfinex service may hold it under its own name.
 	cfg.Services["openrouter"] = Service{Base: "https://openrouter.ai", Key: "OPENROUTER_API_KEY", Auth: AuthBearer}
 	cfg.Services["bitfinex2"] = Service{Base: BitfinexBase, Key: "BITFINEX_COPY", Auth: AuthBitfinex}
-	if err := cfg.CheckStoredKeys(map[string]string{"BITFINEX_KEY": value, "BITFINEX_COPY": value, "OPENROUTER_API_KEY": "sk-or"}); err != nil {
+	if err := cfg.CheckStoredKeys(map[string]string{"BITFINEX_KEY": value, "BITFINEX_COPY": value, "OPENROUTER_API_KEY": "sk-or"}, ""); err != nil {
 		t.Fatalf("two Bitfinex services: %v", err)
 	}
 	if got := cfg.BitfinexValues(map[string]string{"BITFINEX_KEY": value, "OPENROUTER_API_KEY": value}); len(got) != 1 || !got[value] {
 		t.Fatalf("BitfinexValues = %v", got)
 	}
 	// An empty value is no Bitfinex value.
-	if err := cfg.CheckStoredKeys(map[string]string{"BITFINEX_KEY": "", "OPENROUTER_API_KEY": ""}); err != nil {
+	if err := cfg.CheckStoredKeys(map[string]string{"BITFINEX_KEY": "", "OPENROUTER_API_KEY": ""}, ""); err != nil {
 		t.Fatalf("empty values: %v", err)
+	}
+}
+
+// The signature notice token is judged by its value too: holding a
+// Bitfinex APIKEY:SECRET under its own name, a notice would send it as its
+// bearer token, so a check refuses it, a change may not add it and a notice
+// is refused (#235).
+func TestBitfinexKeyNotNoticeToken(t *testing.T) {
+	const value, token = "bfx-api-key:bfx-secret", "KEYRING_NOTIFY_TOKEN"
+	cfg := validConfig()
+	cfg.Services["bitfinex"] = Service{Base: BitfinexBase, Key: "BITFINEX_KEY", Auth: AuthBitfinex}
+	fine := map[string]string{"BITFINEX_KEY": value, "OPENROUTER_API_KEY": "sk-or", token: "notice-token"}
+	bad := map[string]string{"BITFINEX_KEY": value, "OPENROUTER_API_KEY": "sk-or", token: value}
+	if err := cfg.CheckStoredKeys(fine, token); err != nil {
+		t.Fatalf("a notice token of its own: %v", err)
+	}
+	if err := cfg.CheckStoredKeys(bad, ""); err != nil {
+		t.Fatalf("without a notice channel the name is unused: %v", err)
+	}
+	err := cfg.CheckStoredKeys(bad, token)
+	var refused *StoredKeyError
+	if !errors.As(err, &refused) || !refused.Notice || refused.Kind != KeyUseBitfinex || refused.Service != "" || refused.Key != token ||
+		err.Error() != "notify: the notice token KEYRING_NOTIFY_TOKEN holds the APIKEY:SECRET of a bitfinex-hmac service; a notice would send it, and only bitfinex-hmac services may use it" {
+		t.Fatalf("Bitfinex value as the notice token: %v", err)
+	}
+	if strings.Contains(err.Error(), "bfx-") {
+		t.Fatal("the guard's message holds the value")
+	}
+	if err := cfg.CheckAddedStoredKeys(bad, cfg.AccessList, fine, token); !errors.As(err, &refused) || !refused.Notice {
+		t.Fatalf("replacing the notice token with the Bitfinex value: %v", err)
+	}
+	// The Bitfinex key replaced with the notice token's value is refused too.
+	same := map[string]string{"BITFINEX_KEY": "notice-token", "OPENROUTER_API_KEY": "sk-or", token: "notice-token"}
+	if err := cfg.CheckAddedStoredKeys(same, cfg.AccessList, fine, token); !errors.As(err, &refused) || !refused.Notice {
+		t.Fatalf("the Bitfinex key replaced with the notice token's value: %v", err)
+	}
+	if err := cfg.RefuseNoticeToken(bad, token); !errors.As(err, &refused) || !refused.Notice {
+		t.Fatalf("RefuseNoticeToken = %v", err)
+	}
+	if err := cfg.RefuseNoticeToken(fine, token); err != nil {
+		t.Fatalf("RefuseNoticeToken of its own token: %v", err)
 	}
 }
 

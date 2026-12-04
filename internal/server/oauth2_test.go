@@ -305,7 +305,7 @@ func TestOAuthTestKeyMintsWithGivenRefreshToken(t *testing.T) {
 	up, got := upstream(t)
 	te := newTokenEndpoint(t, 3600)
 	h, _, _ := newOAuthHandler(t, up.URL, te.srv.URL, policy.Access{Paths: []string{"/"}})
-	status, err := h.TestKey(t.Context(), h.Config().Services["api"], testRefresh)
+	status, err := testKeyValue(t.Context(), h, h.Config().Services["api"], testRefresh)
 	if err != nil || status != http.StatusOK {
 		t.Fatalf("TestKey = %d, %v", status, err)
 	}

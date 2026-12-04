@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -29,6 +30,16 @@ const (
 	testToken = "role-token-phobos"
 	caller    = "100.64.0.20"
 )
+
+// testKeyValue tests svc with value as its key, over the store h holds.
+func testKeyValue(ctx context.Context, h *Handler, svc policy.Service, value string) (int, error) {
+	keys := maps.Clone(h.snap.Load().keys)
+	if keys == nil {
+		keys = map[string]string{}
+	}
+	keys[svc.Key] = value
+	return h.TestKey(ctx, svc, keys)
+}
 
 type seen struct {
 	mu       sync.Mutex
@@ -186,7 +197,7 @@ func TestFixedHeadersPreserveBytesAndCredentials(t *testing.T) {
 			t.Fatalf("fixed values altered bytes or credential redaction: %d %q %v", w.Code, w.Body.Bytes(), w.Header())
 		}
 	}
-	if status, err := h.TestKey(context.Background(), h.Config().Services["api"], primary); err != nil || status != 200 {
+	if status, err := testKeyValue(context.Background(), h, h.Config().Services["api"], primary); err != nil || status != 200 {
 		t.Fatalf("test request lost fixed header: %d %v", status, err)
 	}
 	before := calls.Load()
@@ -233,7 +244,7 @@ func TestExtraHeaderProxy(t *testing.T) {
 			t.Fatal("upstream echoed credential escaped redaction")
 		}
 	}
-	if status, err := h.TestKey(context.Background(), h.Config().Services["api"], primary); err != nil || status != 200 {
+	if status, err := testKeyValue(context.Background(), h, h.Config().Services["api"], primary); err != nil || status != 200 {
 		t.Fatalf("dashboard test omitted extra credentials: %d %v", status, err)
 	}
 	h.Swap(h.Config(), map[string]string{"API_KEY": primary})

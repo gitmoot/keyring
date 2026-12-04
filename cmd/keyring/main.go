@@ -294,7 +294,7 @@ func check(configPath, storePath string, stdout io.Writer) error {
 		return err
 	}
 	// A check refuses what serve only warns about (bitcoinKeyWarnings).
-	if err := cfg.CheckStoredKeys(keys); err != nil {
+	if err := cfg.CheckStoredKeys(keys, cfg.NotifyTokenKey()); err != nil {
 		return err
 	}
 	fmt.Fprintf(stdout, "rules ok: %d services, %d roles\n", len(cfg.Services), len(cfg.Roles))

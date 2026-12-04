@@ -82,15 +82,15 @@ func TestTestKeyUsesPinnedClient(t *testing.T) {
 	up, pin := tlsUpstream(t)
 	h, _ := newHandler(t, up.URL, pinned(t, pin, "/v1/capabilities"), allowAll)
 	svc := h.Config().Services["api"]
-	if status, err := h.TestKey(context.Background(), svc, testKey); err != nil || status != 200 {
+	if status, err := testKeyValue(context.Background(), h, svc, testKey); err != nil || status != 200 {
 		t.Fatalf("matching pin: %d %v", status, err)
 	}
 	other, _ := newHandler(t, up.URL, pinned(t, strings.Repeat("a", 64), "/v1/capabilities"), allowAll)
-	if _, err := other.TestKey(context.Background(), other.Config().Services["api"], testKey); err == nil || !strings.Contains(err.Error(), "pinned certificate") {
+	if _, err := testKeyValue(context.Background(), other, other.Config().Services["api"], testKey); err == nil || !strings.Contains(err.Error(), "pinned certificate") {
 		t.Fatalf("wrong pin: %v", err)
 	}
 	plain, _ := newHandler(t, up.URL, pinned(t, "", "/v1/capabilities"), allowAll)
-	if _, err := plain.TestKey(context.Background(), plain.Config().Services["api"], testKey); err == nil || !strings.Contains(err.Error(), "unreachable") {
+	if _, err := testKeyValue(context.Background(), plain, plain.Config().Services["api"], testKey); err == nil || !strings.Contains(err.Error(), "unreachable") {
 		t.Fatalf("unpinned self-signed: %v", err)
 	}
 }

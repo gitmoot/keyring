@@ -209,7 +209,7 @@ func (h *Handler) Config() *policy.Config { return h.snap.Load().config }
 // request time instead, and blocks no change.
 func (h *Handler) CheckStoredKeyChange(next policy.AccessList, keys map[string]string) error {
 	in := h.snap.Load()
-	return next.CheckAddedStoredKeys(keys, in.config.AccessList, in.keys)
+	return next.CheckAddedStoredKeys(keys, in.config.AccessList, in.keys, in.config.NotifyTokenKey())
 }
 
 // SetValueOrder sets each key's list order of its value names (key ->
@@ -622,6 +622,19 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(http.StatusNotFound, "an egress-proxy service only opens tunnels at /<service>/_tunnel")
 		return
 	}
+	// A Bitfinex withdrawal is refused at once, whatever the grant says,
+	// before the body is read or the call counted, judged on the URL that
+	// would be signed and sent; that same URL is the one sent.
+	var bfxTarget *url.URL
+	if svc.Auth == policy.AuthBitfinex {
+		var refusal *bitfinexRefusal
+		target, err := bitfinexTarget(svc, rest, r.URL.RawQuery)
+		if errors.As(err, &refusal) {
+			fail(refusal.status, refusal.note)
+			return
+		}
+		bfxTarget = target
+	}
 	if !access.AllowsMethod(r.Method) {
 		fail(http.StatusForbidden, "method not allowed for this role")
 		return
@@ -940,9 +953,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	for i, name := range tries {
 		if svc.Auth == policy.AuthBitfinex {
 			// One builder signs and sends, the key's calls in turn; it
-			// refuses a withdrawal, and a call it gives up on, before
-			// taking a nonce, and never retries.
-			resp, err = h.sendBitfinex(r.Context(), svc, bfxKey, r.Method, rest, r.URL.RawQuery, header.Clone(), bfxBody)
+			// refuses a call it gives up on before taking a nonce, and
+			// never retries.
+			resp, err = h.sendBitfinex(r.Context(), svc, bfxKey, r.Method, bfxTarget, header.Clone(), bfxBody)
 			var refusal *bitfinexRefusal
 			if errors.As(err, &refusal) {
 				h.refund(roleName, service, access.DailyRequests, day)
@@ -1137,7 +1150,16 @@ func buildOutbound(ctx context.Context, svc policy.Service, key, method, rest, r
 		}
 		target.RawQuery = q.Encode()
 	}
-	setFixedHeaders(header, svc)
+	// Replace every casing and repeated caller value, including noncanonical
+	// map keys from in-process callers. Constants are not response secrets.
+	for name, value := range svc.FixedHeaders {
+		for incoming := range header {
+			if strings.EqualFold(incoming, name) {
+				delete(header, incoming)
+			}
+		}
+		header.Set(name, value)
+	}
 	switch svc.Auth {
 	case policy.AuthAPNs:
 		header.Set("Authorization", "bearer "+key)
@@ -1169,20 +1191,6 @@ func buildOutbound(ctx context.Context, svc policy.Service, key, method, rest, r
 	return out, nil
 }
 
-// setFixedHeaders sets svc's fixed_headers in header, replacing every
-// casing and repeated caller value, including noncanonical map keys from
-// in-process callers. Constants are not response secrets.
-func setFixedHeaders(header http.Header, svc policy.Service) {
-	for name, value := range svc.FixedHeaders {
-		for incoming := range header {
-			if strings.EqualFold(incoming, name) {
-				delete(header, incoming)
-			}
-		}
-		header.Set(name, value)
-	}
-}
-
 // outboundURL is the service base with the checked path below it (escaped
 // again by net/url), no query yet.
 func outboundURL(svc policy.Service, rest string) *url.URL {
@@ -1192,19 +1200,19 @@ func outboundURL(svc policy.Service, rest string) *url.URL {
 	return target
 }
 
-// TestKey sends the service's test request with key and returns the status
-// code. It never returns the reply body, which could echo the key. For an
-// oauth2 service, key is the refresh token: the test mints an access token
-// with it and the client secret in use.
-func (h *Handler) TestKey(ctx context.Context, svc policy.Service, key string) (int, error) {
-	snap := h.snap.Load()
-	// key may come from the store on disk rather than snap: checked itself.
-	if svc.Auth != policy.AuthBitcoinPSBTSign {
-		if err := policy.RefuseStoredKeys(key); err != nil {
-			return 0, err
-		}
-	}
-	resp, err := h.testRequest(ctx, snap, svc, key)
+// TestKey sends the service's test request with the stored values keys,
+// the store the caller read, and returns the status code. The key sent
+// (keys[svc.Key]), the values the service names and the values it may not
+// send (refusedValues, Bitfinex values included) all come from keys, so the
+// refusal is judged on the store the value came from, even when it is ahead
+// of the proxy's (keyring set before a reload). It never returns the reply
+// body, which could echo the key. For an oauth2 service, the key is the
+// refresh token: the test mints an access token with it and the client
+// secret in keys.
+func (h *Handler) TestKey(ctx context.Context, svc policy.Service, keys map[string]string) (int, error) {
+	snap := *h.snap.Load()
+	snap.keys, snap.refusedValues = keys, refusedValues(snap.config.AccessList, keys)
+	resp, err := h.testRequest(ctx, &snap, svc, keys[svc.Key])
 	if err != nil {
 		return 0, err
 	}
@@ -1262,13 +1270,18 @@ func (h *Handler) testRequest(ctx context.Context, snap *snapshot, svc policy.Se
 	}
 	if svc.Auth == policy.AuthBitfinex {
 		// Bitfinex's authenticated endpoints are POST with a signed JSON
-		// body; the call waits its turn on the key like a proxied one.
+		// body; the call is checked, then waits its turn on the key, like
+		// a proxied one.
+		target, err := bitfinexTarget(svc, path, query)
+		if err != nil {
+			return nil, err
+		}
 		bfxKey, valid := parseBitfinexKey(key)
 		if !valid {
 			return nil, errors.New("stored key " + svc.Key + " is not APIKEY:SECRET")
 		}
 		header.Set("Content-Type", "application/json")
-		resp, err := h.sendBitfinex(ctx, svc, bfxKey, method, path, query, header, []byte("{}"))
+		resp, err := h.sendBitfinex(ctx, svc, bfxKey, method, target, header, []byte("{}"))
 		var refusal *bitfinexRefusal
 		if errors.As(err, &refusal) {
 			return nil, err

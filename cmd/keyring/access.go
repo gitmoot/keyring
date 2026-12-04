@@ -232,7 +232,11 @@ func reloadMessage(cfg *policy.Config, err error, keysMissing []string) string {
 // that would add such a use are refused.
 func bitcoinKeyWarnings(cfg *policy.Config, keys map[string]string) []string {
 	var lines []string
-	for _, u := range cfg.StoredKeyUses(keys) {
+	for _, u := range cfg.StoredKeyUses(keys, cfg.NotifyTokenKey()) {
+		if u.Notice {
+			lines = append(lines, "warning: "+u.Error()+"; signature notices are refused until the token or the Bitfinex key is changed")
+			continue
+		}
 		lines = append(lines, "warning: "+u.Error()+"; its calls are refused until the key or the service is changed")
 	}
 	return lines

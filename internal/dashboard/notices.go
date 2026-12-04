@@ -64,7 +64,7 @@ func (b *Backend) testNotice(w http.ResponseWriter, r *http.Request, sid string)
 		b.fail(w, sid, err)
 		return
 	}
-	err = server.SendNotice(r.Context(), cfg.Notify, keys, "keyring: test signature notice from the dashboard ("+name+")")
+	err = server.SendNotice(r.Context(), cfg, keys, "keyring: test signature notice from the dashboard ("+name+")")
 	fields := map[string]any{"channel": cfg.Notify.Channel, "service": name, "sent": err == nil}
 	if err != nil {
 		fields["error"] = err.Error()

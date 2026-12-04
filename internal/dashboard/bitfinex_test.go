@@ -82,3 +82,76 @@ func TestBitfinexKeyOnlyForBitfinexServices(t *testing.T) {
 		t.Fatal("key value on the page or in the audit log")
 	}
 }
+
+// A key test is judged on the store it read, not the one the keyring
+// loaded: the Bitfinex key replaced on disk and the new value stored for
+// another service before a reload is refused, and nothing is sent (#235).
+func TestBitfinexKeyTestJudgedOnTheStoreRead(t *testing.T) {
+	e := newEnv(t)
+	if err := store.Set(e.backend.StorePath, "BFX_KEY", "bfx-dash-key:bfx-dash-secret"); err != nil {
+		t.Fatal(err)
+	}
+	e.withService("bitfinex", policy.Service{Base: policy.BitfinexBase, Key: "BFX_KEY", Auth: policy.AuthBitfinex})
+	e.reload(t)
+	for _, name := range []string{"BFX_KEY", "API_KEY"} {
+		if err := store.Set(e.backend.StorePath, name, "bfx-dash-new:bfx-dash-rotated"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.seenAuth.Store("")
+	if w := e.request("POST", "/keys/API_KEY/test", url.Values{}); w.Code != http.StatusSeeOther {
+		t.Fatalf("test: %d %s", w.Code, w.Body)
+	}
+	if e.seenAuth.Load() != "" {
+		t.Fatal("the rotated Bitfinex value was sent")
+	}
+	meta, err := e.backend.loadMeta()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := meta["API_KEY"]; m.Status != "failing" || !strings.Contains(m.Reason, policy.ErrBitfinexKeyRefused.Error()) {
+		t.Fatalf("Test recorded %q (%s)", m.Status, m.Reason)
+	}
+}
+
+// The signature notice token may not hold a Bitfinex APIKEY:SECRET: storing
+// it there is refused with a reason, and one stored behind the dashboard's
+// back makes the test notice fail before the relay is called (#235).
+func TestBitfinexKeyNotNoticeToken(t *testing.T) {
+	e := newEnv(t)
+	addMainnet(e)
+	const value = "bfx-dash-key:bfx-dash-secret"
+	for name, v := range map[string]string{"BFX_KEY": value, noticeTokenKey: "notice-token-0123456789abcdef"} {
+		if err := store.Set(e.backend.StorePath, name, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.withService("bitfinex", policy.Service{Base: policy.BitfinexBase, Key: "BFX_KEY", Auth: policy.AuthBitfinex})
+	e.reload(t)
+	w := e.request("POST", "/keys/"+noticeTokenKey+"/replace", url.Values{"value": {value}, "password": {password}})
+	loc, err := url.Parse(w.Header().Get("Location"))
+	if err != nil || w.Code != http.StatusSeeOther || loc.Query().Get("error") != "bitfinex-notice" {
+		t.Fatalf("replace: %d %s", w.Code, w.Header().Get("Location"))
+	}
+	page := e.request("GET", loc.String(), nil).Body.String()
+	if !strings.Contains(page, "The signature notice token "+noticeTokenKey+" would hold the APIKEY:SECRET of a Bitfinex service") {
+		t.Fatalf("the page does not say why:\n%s", page)
+	}
+	if now, _ := store.Load(e.backend.StorePath); now[noticeTokenKey] == value {
+		t.Fatal("saved")
+	}
+	if err := store.Set(e.backend.StorePath, noticeTokenKey, value); err != nil {
+		t.Fatal(err)
+	}
+	e.seenAuth.Store("")
+	w = e.request("POST", "/services/btc-main/test-notice", url.Values{"password": {password}})
+	if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), "The test notice was not sent: notify: the notice token "+noticeTokenKey+" holds the APIKEY:SECRET") {
+		t.Fatalf("test notice: %d %s", w.Code, w.Body)
+	}
+	if e.seenAuth.Load() != "" {
+		t.Fatal("the relay got the Bitfinex value")
+	}
+	if strings.Contains(page+w.Body.String()+e.audit.String(), "bfx-dash-") {
+		t.Fatal("key value on a page or in the audit log")
+	}
+}

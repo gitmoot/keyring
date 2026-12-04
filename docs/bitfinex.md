@@ -28,7 +28,8 @@ one and send their calls unsigned.
 
 The keyring reads the whole request body, at most 1 MiB. A larger body gets 413 and
 nothing is sent. The keyring then removes every `bfx-*` header the caller sent (in
-any casing) and `Authorization`, and sets these headers:
+any casing), `Authorization`, `Idempotency-Key` and `X-Idempotency-Key`, and sets
+these headers:
 
 - `bfx-apikey`: the API key.
 - `bfx-nonce`: the nonce (see below).
@@ -40,6 +41,10 @@ The body goes upstream byte for byte, exactly as signed, with a matching
 `Content-Length`. Replies come back unchanged, except that the API key and the secret
 are masked if Bitfinex ever echoes them. The secret never leaves the keyring. The key,
 secret, signature and body are never logged.
+
+A signed call goes out at most once. The keyring never retries it, and the HTTP
+transport cannot send it again on a dropped connection either: the body cannot be
+read a second time and no idempotency header marks the call as safe to repeat.
 
 Grant a role `POST` on the paths it needs, for example `/v2/auth/r` to read only, or
 `/v2/auth/r` plus `/v2/auth/w/order` to also trade. The role then calls
@@ -70,11 +75,17 @@ key to its last nonce; it holds neither the key nor the secret. After a restart,
 when the clock is set back, the next nonce is larger than any the keyring used before:
 the larger of the time and the saved nonce plus one.
 
+Bitfinex takes nonces up to 2^53-1 (9007199254740991, JavaScript's
+`MAX_SAFE_INTEGER`). A call whose nonce would be above that (a saved nonce at the
+limit, or a clock far in the future) gets 503 `the next Bitfinex nonce would be above
+Bitfinex's limit (2^53-1); nothing was sent`, and so does the key test.
+
 - If the file cannot be written, the call gets 503 `the Bitfinex nonce could not be
   saved; nothing was sent`, and the key's nonce stays where it was.
 - If the file cannot be trusted when the keyring starts (not a regular file, group or
-  world access, a directory others can write, not valid JSON, an unknown version, or
-  an entry that is not a SHA-256 and a positive nonce), the start log says
+  world access, a directory others can write, not valid JSON, an unknown version, no
+  `nonces` map (missing or `null`), or an entry that is not a SHA-256 and a nonce from
+  1 to 2^53-1), the start log says
   `bitfinex nonces unavailable: …`. The keyring leaves the file as it is, and every
   Bitfinex call gets 503 `the Bitfinex nonces file cannot be trusted (see the
   keyring's start log); nothing was sent` until the file is fixed (or removed) and the
@@ -98,11 +109,20 @@ name:
   would use …, which holds the APIKEY:SECRET of a Bitfinex service`). A settings file
   that names the key elsewhere is invalid.
 - When the keyring starts or reloads with such a value already stored, it warns, and
-  the other service's calls and key test get 503 `bitfinex key refused`. Nothing is
-  sent.
+  the other service's calls get 503 `bitfinex key refused`. Nothing is sent.
+- **Test** on a key page is judged on the store it reads, not on the one the keyring
+  loaded: a key replaced on disk (`keyring set`) before a reload, with the same value
+  stored for another service, is refused the same way, and nothing is sent.
 - The consent server never sends it to an OAuth provider: a disconnect deletes the
   key without revoking it, and a sign-in whose client secret is the value is refused
   before the code exchange.
+- The signature notice token (`notify.token_key`) is checked by its value too: a
+  notice sends its token as a bearer token. `keyring check` and the dashboard refuse
+  a token holding such a value (the dashboard says `The signature notice token … would
+  hold the APIKEY:SECRET of a Bitfinex service`); `keyring serve` warns when one is
+  already stored. Then every notice, the dashboard's test notice included, is refused
+  before the relay is called, and mainnet signing gets 503 `bitcoin unavailable: …`,
+  as it does without a notice channel.
 
 The value is never shown in any of these messages.
 
@@ -111,8 +131,10 @@ The value is never shown in any of these messages.
 
 The keyring never signs a call to `/v2/auth/w/withdraw`, whatever the role's grant
 says. Such a call gets 403 `Bitfinex withdrawals (/v2/auth/w/withdraw) are never
-signed by the keyring`. Nothing is sent, no nonce is taken, and the refusal is in the
-audit log. A `test_path` to it gets the same refusal from **Test**. There is one check,
+signed by the keyring` before its body is read and before it counts against the
+role's requests, so a role with no requests left still gets the 403. Nothing is sent,
+no nonce is taken, and the refusal is in the audit log. A `test_path` to it gets the
+same refusal from **Test**. There is one check,
 run on the final URL that would be signed and sent, for proxied calls and the key test
 alike. Before matching, the keyring undoes `%`-escapes (repeatedly), folds case,
 resolves `//`, `.` and `..`, and drops trailing dots and `;` parameters. Any path that
