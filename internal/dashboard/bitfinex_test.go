@@ -54,3 +54,31 @@ func TestConnectBitfinexKey(t *testing.T) {
 		t.Fatal("key value on a page or in the audit log")
 	}
 }
+
+// A Bitfinex APIKEY:SECRET stored again for a proxy service is refused:
+// the key page says why, nothing is saved and the value never shows (#235).
+func TestBitfinexKeyOnlyForBitfinexServices(t *testing.T) {
+	e := newEnv(t)
+	const value = "bfx-dash-key:bfx-dash-secret"
+	if err := store.Set(e.backend.StorePath, "BFX_KEY", value); err != nil {
+		t.Fatal(err)
+	}
+	e.withService("bitfinex", policy.Service{Base: policy.BitfinexBase, Key: "BFX_KEY", Auth: policy.AuthBitfinex})
+	e.reload(t)
+	before, _ := store.Load(e.backend.StorePath)
+	w := e.request("POST", "/keys/API_KEY/replace", url.Values{"value": {value}, "password": {password}})
+	loc, err := url.Parse(w.Header().Get("Location"))
+	if err != nil || w.Code != http.StatusSeeOther || loc.Query().Get("error") != "bitfinex-key" {
+		t.Fatalf("replace: %d %s", w.Code, w.Header().Get("Location"))
+	}
+	page := e.request("GET", loc.String(), nil).Body.String()
+	if !strings.Contains(page, "Service api would use API_KEY, which holds the APIKEY:SECRET of a Bitfinex service") {
+		t.Fatalf("the page does not say why:\n%s", page)
+	}
+	if now, _ := store.Load(e.backend.StorePath); now["API_KEY"] != before["API_KEY"] {
+		t.Fatal("saved")
+	}
+	if strings.Contains(page+e.audit.String(), "bfx-dash-") {
+		t.Fatal("key value on the page or in the audit log")
+	}
+}

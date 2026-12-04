@@ -44,6 +44,7 @@ var keyEditErrors = map[string]string{
 	"too-many":             fmt.Sprintf("A key has at most %d values. Remove one first.", maxParts),
 	"seal-key":             "{service} would use {value}, which is a seal key: only its seal service uses it. Nothing was saved.",
 	"not-seal-key":         "{service} is a seal service: its key holds only seal keys the keyring generated, and {value} would not be one. Use Rotate on the service's page for a new seal key. Nothing was saved.",
+	"bitfinex-key":         "{service} would use {value}, which holds the APIKEY:SECRET of a Bitfinex service: only bitfinex-hmac services use it. Nothing was saved.",
 	"seal-pasted":          "A seal key is never typed or pasted: the keyring generates seal keys (create a seal service, or use Rotate on its page). Nothing was saved.",
 	"seal-rename":          "Seal keys and their values keep their names: every ciphertext names its value (key_id). Nothing was saved.",
 	"seal-edit":            "This key holds seal keys: the keyring generates them, so its values are never added or replaced here. Use Rotate on its seal service's page for a new seal key. Nothing was saved.",
@@ -153,6 +154,8 @@ func refusedStoredKey(w http.ResponseWriter, r *http.Request, name string, err e
 		code = "seal-key"
 	case policy.KeyUseNotSeal:
 		code = "not-seal-key"
+	case policy.KeyUseBitfinex:
+		code = "bitfinex-key"
 	}
 	http.Redirect(w, r, "/keys/"+name+"?"+url.Values{"error": {code}, "service": {refused.Service}, "value": {refused.Key}}.Encode(), http.StatusSeeOther)
 	return true

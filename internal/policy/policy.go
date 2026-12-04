@@ -570,6 +570,28 @@ var ErrBitcoinKeyRefused = errors.New("bitcoin key refused")
 // (RefuseStoredKeys).
 var ErrSealKeyRefused = errors.New("seal key refused")
 
+// ErrBitfinexKeyRefused refuses to send the stored value of a bitfinex-hmac
+// service's key ("APIKEY:SECRET") from any other service or OAuth flow
+// (#235): Bitfinex services sign with it, and nothing ever sends it.
+var ErrBitfinexKeyRefused = errors.New("bitfinex key refused")
+
+// BitfinexValues are the stored values of the keys of the bitfinex-hmac
+// services of a, which only bitfinex-hmac services may use (StoredKeyUses,
+// ErrBitfinexKeyRefused); nil when there are none. Unlike a Bitcoin or seal
+// key, such a value is known by the service using it, not by its form.
+func (a AccessList) BitfinexValues(keys map[string]string) map[string]bool {
+	var values map[string]bool
+	for _, svc := range a.Services {
+		if v := keys[svc.Key]; svc.Auth == AuthBitfinex && v != "" {
+			if values == nil {
+				values = map[string]bool{}
+			}
+			values[v] = true
+		}
+	}
+	return values
+}
+
 // RefuseStoredKeys is the one check every outbound use of stored
 // credentials passes, other than a Bitcoin signing service's: the values
 // about to be sent (a service's key, pool value or extra header to its
@@ -600,6 +622,9 @@ const (
 	// KeyUseNotSeal: a seal service's key holds a value that is not a seal
 	// key the keyring generated, or not under a number (KEY.1, KEY.2, ...).
 	KeyUseNotSeal = "not-seal"
+	// KeyUseBitfinex: a service other than a bitfinex-hmac one would use
+	// the value of a bitfinex-hmac service's key (#235).
+	KeyUseBitfinex = "bitfinex"
 )
 
 // StoredKeyError refuses settings in which a service other than a Bitcoin
@@ -607,12 +632,14 @@ const (
 // would send it upstream as its credential, a Workspace account to Google
 // as its refresh token. With Kind it refuses the same for seal keys (#221):
 // a seal key used by any other service (KeyUseSeal), or a seal service's
-// key holding a value the keyring did not generate (KeyUseNotSeal).
+// key holding a value the keyring did not generate (KeyUseNotSeal), and for
+// the value of a bitfinex-hmac service's key used by a service of another
+// kind (KeyUseBitfinex, #235).
 type StoredKeyError struct {
 	Service string // the service that would use the key, or
 	Account string // the alias of the Workspace account that would
 	Key     string // the store name of the key, never its value
-	Kind    string // "" (a Bitcoin key), KeyUseSeal or KeyUseNotSeal
+	Kind    string // "" (a Bitcoin key), KeyUseSeal, KeyUseNotSeal or KeyUseBitfinex
 }
 
 func (e *StoredKeyError) Error() string {
@@ -625,13 +652,16 @@ func (e *StoredKeyError) Error() string {
 		return fmt.Sprintf("%s: %s is a seal key; it can only be used by its seal service", who, e.Key)
 	case KeyUseNotSeal:
 		return fmt.Sprintf("%s: %s is not a seal key the keyring generated under a number (KEY.1, KEY.2, ...); a seal service's key holds only those (rotate on its page for a new one)", who, e.Key)
+	case KeyUseBitfinex:
+		return fmt.Sprintf("%s: %s holds the APIKEY:SECRET of a bitfinex-hmac service; it can only be used by bitfinex-hmac services", who, e.Key)
 	}
 	return fmt.Sprintf("%s: %s is a Bitcoin key; it can only be used by a Bitcoin signing service", who, e.Key)
 }
 
 // CheckStoredKeys returns a *StoredKeyError when a service would use a
 // stored key it may not (StoredKeyUses): a Bitcoin private key outside a
-// bitcoin-psbt-sign service, or a seal key outside its seal service.
+// bitcoin-psbt-sign service, a seal key outside its seal service, or a
+// Bitfinex APIKEY:SECRET outside the bitfinex-hmac services.
 // Validation does not read the store, so every place that changes settings
 // or stored values calls it, or CheckAddedStoredKeys, before anything is
 // written.
@@ -670,12 +700,15 @@ func AddedStoredKeyUse(uses []StoredKeyError, keys map[string]string, kept []Sto
 }
 
 // StoredKeyUses lists, by service then key name, every use of a stored
-// Bitcoin private key by a service other than a bitcoin-psbt-sign one, and
-// of a seal key by a service other than an aes-gcm-seal one: one of its
-// KeyNames, or, for a key pool, any value of its key. It also lists each
-// value of a seal service's key that is not a seal key (KeyUseNotSeal).
+// Bitcoin private key by a service other than a bitcoin-psbt-sign one, of
+// a seal key by a service other than an aes-gcm-seal one, and of a value
+// of a bitfinex-hmac service's key (BitfinexValues, under any name) by a
+// service other than a bitfinex-hmac one: one of its KeyNames, or, for a
+// key pool, any value of its key. It also lists each value of a seal
+// service's key that is not a seal key (KeyUseNotSeal).
 func (a AccessList) StoredKeyUses(keys map[string]string) []StoredKeyError {
-	var found, sealed []string
+	var found, sealed, bitfinex []string
+	bitfinexValues := a.BitfinexValues(keys)
 	for name, value := range keys {
 		if bitcoin.IsKey(value) {
 			found = append(found, name)
@@ -683,9 +716,13 @@ func (a AccessList) StoredKeyUses(keys map[string]string) []StoredKeyError {
 		if seal.IsKey(value) {
 			sealed = append(sealed, name)
 		}
+		if bitfinexValues[value] {
+			bitfinex = append(bitfinex, name)
+		}
 	}
 	slices.Sort(found)
 	slices.Sort(sealed)
+	slices.Sort(bitfinex)
 	var uses []StoredKeyError
 	for _, name := range slices.Sorted(maps.Keys(a.Services)) {
 		svc := a.Services[name]
@@ -708,6 +745,9 @@ func (a AccessList) StoredKeyUses(keys map[string]string) []StoredKeyError {
 			add(found, "")
 		}
 		add(sealed, KeyUseSeal)
+		if svc.Auth != AuthBitfinex {
+			add(bitfinex, KeyUseBitfinex)
+		}
 	}
 	return uses
 }
@@ -1886,10 +1926,10 @@ func CheckProposedService(name string, svc Service) error {
 }
 
 // CheckKeySharing is Validate's key-sharing check for services with svc
-// added as name (#216): key pools, signing keys, OAuth refresh tokens and
-// client secrets, and the notice token notifyToken ("" without notify). It
-// only reads; unlike Validate it changes nothing, so it may run against the
-// settings in force.
+// added as name (#216): key pools, signing keys, Bitfinex keys, OAuth
+// refresh tokens and client secrets, and the notice token notifyToken (""
+// without notify). It only reads; unlike Validate it changes nothing, so it
+// may run against the settings in force.
 func (a AccessList) CheckKeySharing(name string, svc Service, notifyToken string) error {
 	services := maps.Clone(a.Services)
 	if services == nil {
@@ -1937,6 +1977,25 @@ func checkKeySharing(services map[string]Service, notifyToken string) error {
 					}
 					return errors.New("a signing key cannot be shared with another service")
 				}
+			}
+		}
+	}
+	for bitfinexName, bitfinex := range services {
+		if bitfinex.Auth != AuthBitfinex {
+			continue
+		}
+		// The APIKEY:SECRET only signs (a bitfinex-hmac service takes no
+		// other key): a service of another kind naming it (its key, an
+		// extra header, a client secret, or a pool over its values) would
+		// send the secret as it is (#235). The same value stored under
+		// another name is StoredKeyUses' to find.
+		base, _ := store.SplitPart(bitfinex.Key)
+		for name, svc := range services {
+			if svc.Auth == AuthBitfinex {
+				continue
+			}
+			if slices.Contains(svc.KeyNames(), bitfinex.Key) || svc.KeyPool && svc.Key == base {
+				return fmt.Errorf("service %s: %s is the key of bitfinex-hmac service %s; only bitfinex-hmac services may use it", name, bitfinex.Key, bitfinexName)
 			}
 		}
 	}

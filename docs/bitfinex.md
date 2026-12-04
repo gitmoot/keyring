@@ -49,26 +49,76 @@ with a JSON body such as `{}`.
 ## Nonce
 
 The nonce is the current time in microseconds since the epoch. If the clock has not
-moved past the last nonce, or has gone back, the nonce is one more than the last.
-Every bitfinex-hmac call in the keyring process takes its nonce from one counter, so
-the nonce is strictly increasing even under concurrent calls. Because the nonce comes
-from the clock, it keeps increasing across restarts.
+moved past the last nonce for the API key, or has gone back, the nonce is one more
+than the last.
+
+Calls with the same API key go out one at a time, in nonce order. A call takes the
+key's slot before it gets its nonce and keeps it until Bitfinex's answer headers have
+come back (or the send failed), so Bitfinex always sees a key's nonces in increasing
+order, even when many agents call at once. This holds for every service that holds
+the same `APIKEY:SECRET` and for the key test. Calls with different API keys do not
+wait for each other. A call is never retried. A call that ends while it waits for the
+slot (the agent hung up or timed out) takes no nonce and sends nothing; the proxy
+answers 503 `the call ended while waiting for the key's previous Bitfinex call;
+nothing was sent`, and so does the key test.
 
 Bitfinex refuses any nonce that is not larger than the last one it saw for that API
-key. Give the keyring a key of its own. A script or bot that uses the same key with
-larger nonces (for example a counter, or the time in nanoseconds) makes every keyring
-call fail with `nonce: small`.
+key. So the keyring saves the last nonce of each key in `<store>.bitfinex-nonces.json`
+next to the key store (for example `keys.json.bitfinex-nonces.json`), mode 0600,
+written atomically before each call is sent. The file maps the hex SHA-256 of the API
+key to its last nonce; it holds neither the key nor the secret. After a restart, or
+when the clock is set back, the next nonce is larger than any the keyring used before:
+the larger of the time and the saved nonce plus one.
+
+- If the file cannot be written, the call gets 503 `the Bitfinex nonce could not be
+  saved; nothing was sent`, and the key's nonce stays where it was.
+- If the file cannot be trusted when the keyring starts (not a regular file, group or
+  world access, a directory others can write, not valid JSON, an unknown version, or
+  an entry that is not a SHA-256 and a positive nonce), the start log says
+  `bitfinex nonces unavailable: …`. The keyring leaves the file as it is, and every
+  Bitfinex call gets 503 `the Bitfinex nonces file cannot be trusted (see the
+  keyring's start log); nothing was sent` until the file is fixed (or removed) and the
+  keyring restarted. Other services keep working.
+
+Give the keyring a key of its own. A script or bot that uses the same key with larger
+nonces (for example a counter, or the time in nanoseconds) makes every keyring call
+fail with `nonce: small`. The only fix then is a new API key on Bitfinex for the
+keyring.
+
+## The key is not shared
+
+A `bitfinex-hmac` service's `APIKEY:SECRET` is only ever signed with, never sent. Only
+bitfinex-hmac services may use it; several bitfinex-hmac services may share one key.
+Any other service that would send it is refused, whether it names the key as its
+`key`, in `extra_headers`, as an OAuth refresh token or `client_secret_key`, through a
+`key_pool` over the key's base name, or holds the same value stored under another
+name:
+
+- `keyring check` and the dashboard refuse the change (the dashboard says `Service …
+  would use …, which holds the APIKEY:SECRET of a Bitfinex service`). A settings file
+  that names the key elsewhere is invalid.
+- When the keyring starts or reloads with such a value already stored, it warns, and
+  the other service's calls and key test get 503 `bitfinex key refused`. Nothing is
+  sent.
+- The consent server never sends it to an OAuth provider: a disconnect deletes the
+  key without revoking it, and a sign-in whose client secret is the value is refused
+  before the code exchange.
+
+The value is never shown in any of these messages.
+
 
 ## Withdrawals are refused
 
 The keyring never signs a call to `/v2/auth/w/withdraw`, whatever the role's grant
 says. Such a call gets 403 `Bitfinex withdrawals (/v2/auth/w/withdraw) are never
-signed by the keyring`. Nothing is sent, and the refusal is in the audit log. The check
-runs on the path that would be signed and sent. Before matching, the keyring undoes
-`%`-escapes (repeatedly), folds case, resolves `//`, `.` and `..`, and drops trailing
-dots and `;` parameters. Any path that still contains `/v2/auth/w/withdraw` after that,
-anywhere, is refused. A path written with escaped `/`, `.` or `\`, or with `..`, `.`
-or `;` segments, is already refused with 400, as for every service.
+signed by the keyring`. Nothing is sent, no nonce is taken, and the refusal is in the
+audit log. A `test_path` to it gets the same refusal from **Test**. There is one check,
+run on the final URL that would be signed and sent, for proxied calls and the key test
+alike. Before matching, the keyring undoes `%`-escapes (repeatedly), folds case,
+resolves `//`, `.` and `..`, and drops trailing dots and `;` parameters. Any path that
+still contains `/v2/auth/w/withdraw` after that, anywhere, is refused. A path written
+with escaped `/`, `.` or `\`, or with `..`, `.` or `;` segments, is already refused
+with 400, as for every service.
 
 This is a backstop, not a permission system: create the Bitfinex API key without the
 withdrawal permission as well.
@@ -76,6 +126,6 @@ withdrawal permission as well.
 ## Host mode only
 
 bitfinex-hmac services run only under `keyring serve`. An instance (`keyring instance`)
-refuses a change that adds one. Several instances or supervisors holding the same key
-would each keep their own nonce counter and race each other. See
+refuses a change that adds one. One process orders a key's calls and saves its nonces;
+several instances or supervisors holding the same key would race each other. See
 [instance-mode.md](instance-mode.md).

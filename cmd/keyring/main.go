@@ -374,6 +374,11 @@ func serve(configPath, storePath string, stderr io.Writer) error {
 		// refused until the files are fixed.
 		fmt.Fprintf(stderr, "seal counts or reveals unavailable: %v\n", err)
 	}
+	if err := handler.OpenBitfinexNonces(storePath); err != nil {
+		// Kept closed likewise: every Bitfinex call is refused until the
+		// file is fixed; it is never replaced.
+		fmt.Fprintf(stderr, "bitfinex nonces unavailable: %v\n", err)
+	}
 	// Stops the hourly reveal pruner when the server stops.
 	defer handler.CloseSeal()
 	usageFile := usagePath(storePath)

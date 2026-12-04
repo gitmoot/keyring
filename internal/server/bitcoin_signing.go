@@ -72,14 +72,20 @@ func BitcoinSpendPath(base string) string {
 }
 
 // refusedValues are the values of keys that policy.RefuseStoredKeys refuses
-// to send, with the error a call is refused with for one
-// (policy.ErrBitcoinKeyRefused, policy.ErrSealKeyRefused), nil when there
-// are none; Swap finds them once per snapshot, so a call only looks its
-// values up.
-func refusedValues(keys map[string]string) map[string]error {
+// to send, and the values of access's bitfinex-hmac services' keys
+// (policy.AccessList.BitfinexValues), with the error a call is refused with
+// for one (policy.ErrBitcoinKeyRefused, policy.ErrSealKeyRefused,
+// policy.ErrBitfinexKeyRefused), nil when there are none; Swap finds them
+// once per snapshot, so a call only looks its values up.
+func refusedValues(access policy.AccessList, keys map[string]string) map[string]error {
 	var refused map[string]error
+	bitfinex := access.BitfinexValues(keys)
 	for _, value := range keys {
-		if err := policy.RefuseStoredKeys(value); err != nil {
+		err := policy.RefuseStoredKeys(value)
+		if err == nil && bitfinex[value] {
+			err = policy.ErrBitfinexKeyRefused
+		}
+		if err != nil {
 			if refused == nil {
 				refused = map[string]error{}
 			}
@@ -90,17 +96,19 @@ func refusedValues(keys map[string]string) map[string]error {
 }
 
 // sendsRefusedKey is the error to refuse a call with when svc would send a
-// value policy.RefuseStoredKeys refuses: key, a value of pool, or a value
-// it names (extra headers, OAuth client secret); nil when it would not. A
-// Bitcoin signing service uses its Bitcoin key and a seal service its seal
-// keys, without sending either.
+// value refusedValues holds: key, a value of pool, or a value it names
+// (extra headers, OAuth client secret); nil when it would not. A Bitcoin
+// signing service uses its Bitcoin key, a seal service its seal keys and a
+// bitfinex-hmac service its APIKEY:SECRET (its only key), without sending
+// any.
 func (s *snapshot) sendsRefusedKey(svc policy.Service, key string, pool []string) error {
 	if len(s.refusedValues) == 0 || svc.Auth == policy.AuthAESGCMSeal {
 		return nil
 	}
 	refused := func(value string) error {
 		err := s.refusedValues[value]
-		if errors.Is(err, policy.ErrBitcoinKeyRefused) && svc.Auth == policy.AuthBitcoinPSBTSign {
+		if errors.Is(err, policy.ErrBitcoinKeyRefused) && svc.Auth == policy.AuthBitcoinPSBTSign ||
+			errors.Is(err, policy.ErrBitfinexKeyRefused) && svc.Auth == policy.AuthBitfinex {
 			return nil
 		}
 		return err

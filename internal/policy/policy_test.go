@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/netip"
 	"net/url"
 	"slices"
@@ -707,6 +708,86 @@ func TestValidateBitfinex(t *testing.T) {
 		if err := c.Validate(); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+}
+
+// The key of a bitfinex-hmac service is only signed with: Validate refuses
+// any other kind of service naming it, in every form a service names a key
+// (#235). Two Bitfinex services may share it.
+func TestBitfinexKeyNotShared(t *testing.T) {
+	bitfinex := Service{Base: BitfinexBase, Key: "BITFINEX_KEY", Auth: AuthBitfinex}
+	other := "https://other.example"
+	for name, c := range map[string]struct {
+		bitfinexKey string
+		svc         Service
+	}{
+		"key":                 {"BITFINEX_KEY", Service{Base: other, Key: "BITFINEX_KEY", Auth: AuthBearer}},
+		"header key":          {"BITFINEX_KEY", Service{Base: other, Key: "BITFINEX_KEY", Auth: AuthHeader, Header: "X-Key"}},
+		"extra header":        {"BITFINEX_KEY", Service{Base: other, Key: "OWN", Auth: AuthBearer, ExtraHeaders: map[string]string{"X-Second": "BITFINEX_KEY"}}},
+		"oauth refresh token": {"BITFINEX_KEY", Service{Base: other, Key: "BITFINEX_KEY", Auth: AuthOAuth2, OAuth2: &OAuth2{TokenURL: other + "/token", ClientID: "c"}}},
+		"oauth client secret": {"BITFINEX_KEY", Service{Base: other, Key: "REFRESH", Auth: AuthOAuth2, OAuth2: &OAuth2{TokenURL: other + "/token", ClientID: "c", ClientSecretKey: "BITFINEX_KEY"}}},
+		"key pool":            {"BFX.main", Service{Base: other, Key: "BFX", Auth: AuthBearer, KeyPool: true}},
+	} {
+		cfg := validConfig()
+		b := bitfinex
+		b.Key = c.bitfinexKey
+		cfg.Services["bitfinex"], cfg.Services["other"] = b, c.svc
+		err := cfg.Validate()
+		if err == nil {
+			t.Errorf("%s: accepted", name)
+			continue
+		}
+		if name != "key pool" && !strings.Contains(err.Error(), "only bitfinex-hmac services may use it") {
+			t.Errorf("%s: %v", name, err)
+		}
+		if err := cfg.CheckKeySharing("other", c.svc, ""); err == nil {
+			t.Errorf("%s: CheckKeySharing accepted", name)
+		}
+	}
+	cfg := validConfig()
+	cfg.Services["bitfinex"], cfg.Services["bitfinex2"] = bitfinex, bitfinex
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("two Bitfinex services on one key: %v", err)
+	}
+}
+
+// The same APIKEY:SECRET stored under another name is found by its value:
+// CheckStoredKeys refuses it for every kind of service but bitfinex-hmac,
+// naming the key, never its value.
+func TestBitfinexKeyGuard(t *testing.T) {
+	const value = "bfx-api-key:bfx-secret"
+	cfg := validConfig()
+	cfg.Services["bitfinex"] = Service{Base: BitfinexBase, Key: "BITFINEX_KEY", Auth: AuthBitfinex}
+	if err := cfg.CheckStoredKeys(map[string]string{"BITFINEX_KEY": value, "OPENROUTER_API_KEY": "sk-or"}); err != nil {
+		t.Fatalf("the Bitfinex service's own key: %v", err)
+	}
+	err := cfg.CheckStoredKeys(map[string]string{"BITFINEX_KEY": value, "OPENROUTER_API_KEY": value})
+	var refused *StoredKeyError
+	if !errors.As(err, &refused) || refused.Kind != KeyUseBitfinex || refused.Service != "openrouter" || refused.Key != "OPENROUTER_API_KEY" ||
+		err.Error() != "service openrouter: OPENROUTER_API_KEY holds the APIKEY:SECRET of a bitfinex-hmac service; it can only be used by bitfinex-hmac services" {
+		t.Fatalf("Bitfinex value on a bearer service: %v", err)
+	}
+	if strings.Contains(err.Error(), "bfx-secret") || strings.Contains(err.Error(), "bfx-api-key") {
+		t.Fatal("the guard's message holds the value")
+	}
+	// An extra header holding it under a third name.
+	cfg.Services["openrouter"] = Service{Base: "https://openrouter.ai", Key: "OPENROUTER_API_KEY", Auth: AuthBearer, ExtraHeaders: map[string]string{"X-Second": "COPY"}}
+	err = cfg.CheckStoredKeys(map[string]string{"BITFINEX_KEY": value, "OPENROUTER_API_KEY": "sk-or", "COPY": value})
+	if !errors.As(err, &refused) || refused.Kind != KeyUseBitfinex || refused.Key != "COPY" {
+		t.Fatalf("Bitfinex value in an extra header: %v", err)
+	}
+	// Another Bitfinex service may hold it under its own name.
+	cfg.Services["openrouter"] = Service{Base: "https://openrouter.ai", Key: "OPENROUTER_API_KEY", Auth: AuthBearer}
+	cfg.Services["bitfinex2"] = Service{Base: BitfinexBase, Key: "BITFINEX_COPY", Auth: AuthBitfinex}
+	if err := cfg.CheckStoredKeys(map[string]string{"BITFINEX_KEY": value, "BITFINEX_COPY": value, "OPENROUTER_API_KEY": "sk-or"}); err != nil {
+		t.Fatalf("two Bitfinex services: %v", err)
+	}
+	if got := cfg.BitfinexValues(map[string]string{"BITFINEX_KEY": value, "OPENROUTER_API_KEY": value}); len(got) != 1 || !got[value] {
+		t.Fatalf("BitfinexValues = %v", got)
+	}
+	// An empty value is no Bitfinex value.
+	if err := cfg.CheckStoredKeys(map[string]string{"BITFINEX_KEY": "", "OPENROUTER_API_KEY": ""}); err != nil {
+		t.Fatalf("empty values: %v", err)
 	}
 }
 

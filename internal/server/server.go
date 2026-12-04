@@ -4,7 +4,6 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/sha256"
@@ -76,9 +75,10 @@ type Handler struct {
 	google        googleCache
 	googleHistory googleHistory
 	bitcoinSpend  bitcoinSpend
-	// bitfinexNonce numbers every Bitfinex call this process signs.
-	bitfinexNonce bitfinexNonce
-	seal          sealBook
+	// bitfinexNonces serializes the Bitfinex calls of each API key and
+	// numbers them (sendBitfinex), saved in <store>.bitfinex-nonces.json.
+	bitfinexNonces bitfinexNonces
+	seal           sealBook
 	// Set before serving: the container seals SDK changes before token use.
 	googleCommand func(context.Context, policy.GoogleAccount, *gcloudexec.RenewalTrace) (string, error)
 	// Set before serving in the container: seals Google's answer to call
@@ -240,7 +240,7 @@ func (h *Handler) Swap(config *policy.Config, keys map[string]string) {
 
 // SwapWithOrder is Swap with a new value order, published together.
 func (h *Handler) SwapWithOrder(config *policy.Config, keys map[string]string, order map[string][]string) {
-	snap := &snapshot{config: config, keys: keys, order: order, refusedValues: refusedValues(keys)}
+	snap := &snapshot{config: config, keys: keys, order: order, refusedValues: refusedValues(config.AccessList, keys)}
 	if svc, ok := config.Services["apple-ads"]; ok && svc.Auth == policy.AuthAppleAdsSign {
 		snap.appleAdsKey = parseAppleSigningKey(keys[svc.Key])
 	}
@@ -622,12 +622,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(http.StatusNotFound, "an egress-proxy service only opens tunnels at /<service>/_tunnel")
 		return
 	}
-	// A Bitfinex withdrawal is refused whatever the grant says, judged on
-	// the path that would be signed and sent.
-	if svc.Auth == policy.AuthBitfinex && bitfinexWithdraw(outboundURL(svc, rest).EscapedPath()) {
-		fail(http.StatusForbidden, bitfinexWithdrawNote)
-		return
-	}
 	if !access.AllowsMethod(r.Method) {
 		fail(http.StatusForbidden, "method not allowed for this role")
 		return
@@ -944,10 +938,20 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var resp *http.Response
 	var err error
 	for i, name := range tries {
-		reqBody, length, value := io.Reader(r.Body), r.ContentLength, sendKey
 		if svc.Auth == policy.AuthBitfinex {
-			reqBody, length = bytes.NewReader(bfxBody), int64(len(bfxBody))
+			// One builder signs and sends, the key's calls in turn; it
+			// refuses a withdrawal, and a call it gives up on, before
+			// taking a nonce, and never retries.
+			resp, err = h.sendBitfinex(r.Context(), svc, bfxKey, r.Method, rest, r.URL.RawQuery, header.Clone(), bfxBody)
+			var refusal *bitfinexRefusal
+			if errors.As(err, &refusal) {
+				h.refund(roleName, service, access.DailyRequests, day)
+				fail(refusal.status, refusal.note)
+				return
+			}
+			break
 		}
+		reqBody, length, value := io.Reader(r.Body), r.ContentLength, sendKey
 		if name != "" {
 			value = snap.keys[name]
 			reqBody, length = body.body(r.ContentLength)
@@ -963,13 +967,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			fail(http.StatusBadGateway, "could not build upstream request")
 			return
-		}
-		if svc.Auth == policy.AuthBitfinex {
-			if err = h.signBitfinex(out, bfxKey, bfxBody); err != nil {
-				h.refund(roleName, service, access.DailyRequests, day)
-				fail(http.StatusForbidden, bitfinexWithdrawNote)
-				return
-			}
 		}
 		resp, err = h.clientFor(svc).Do(out)
 		if err != nil || name == "" {
@@ -1113,10 +1110,14 @@ var errBadQuery = errors.New("malformed query string")
 // buildOutbound makes the request sent to the service: the checked path below
 // the service base (escaped again by net/url, never the caller's raw text),
 // the query, and the key placed the way the service expects. The proxy and
-// the key test both use it.
+// the key test both use it, for every service but a bitfinex-hmac one, whose
+// request only sendBitfinex builds, signs and sends.
 func buildOutbound(ctx context.Context, svc policy.Service, key, method, rest, rawQuery string, header http.Header, body io.Reader, length int64) (*http.Request, error) {
 	if svc.SignOnly() {
 		return nil, errors.New("sign-only service cannot proxy requests")
+	}
+	if svc.Auth == policy.AuthBitfinex {
+		return nil, errors.New("a Bitfinex request is built, signed and sent by sendBitfinex")
 	}
 	if svc.Auth == policy.AuthGcloudLogin {
 		return nil, errors.New("Google login is a consent-only service")
@@ -1136,21 +1137,10 @@ func buildOutbound(ctx context.Context, svc policy.Service, key, method, rest, r
 		}
 		target.RawQuery = q.Encode()
 	}
-	// Replace every casing and repeated caller value, including noncanonical
-	// map keys from in-process callers. Constants are not response secrets.
-	for name, value := range svc.FixedHeaders {
-		for incoming := range header {
-			if strings.EqualFold(incoming, name) {
-				delete(header, incoming)
-			}
-		}
-		header.Set(name, value)
-	}
+	setFixedHeaders(header, svc)
 	switch svc.Auth {
 	case policy.AuthAPNs:
 		header.Set("Authorization", "bearer "+key)
-	case policy.AuthBitfinex:
-		// Signed once built, over the exact path and body (signBitfinex).
 	case policy.AuthBearer:
 		header.Set("Authorization", svc.AuthorizationScheme()+" "+key)
 	case policy.AuthOAuth2, policy.AuthGcloud:
@@ -1177,6 +1167,20 @@ func buildOutbound(ctx context.Context, svc policy.Service, key, method, rest, r
 	out.Header = header
 	out.ContentLength = length
 	return out, nil
+}
+
+// setFixedHeaders sets svc's fixed_headers in header, replacing every
+// casing and repeated caller value, including noncanonical map keys from
+// in-process callers. Constants are not response secrets.
+func setFixedHeaders(header http.Header, svc policy.Service) {
+	for name, value := range svc.FixedHeaders {
+		for incoming := range header {
+			if strings.EqualFold(incoming, name) {
+				delete(header, incoming)
+			}
+		}
+		header.Set(name, value)
+	}
 }
 
 // outboundURL is the service base with the checked path below it (escaped
@@ -1256,25 +1260,27 @@ func (h *Handler) testRequest(ctx context.Context, snap *snapshot, svc policy.Se
 	if name := unsendableKey(svc, key, snap.keys); name != "" {
 		return nil, errors.New("stored key " + name + " contains a line break or control character")
 	}
-	// Bitfinex's authenticated endpoints are POST with a signed JSON body.
-	var body []byte
-	var bfxKey bitfinexKey
 	if svc.Auth == policy.AuthBitfinex {
-		var valid bool
-		if bfxKey, valid = parseBitfinexKey(key); !valid {
+		// Bitfinex's authenticated endpoints are POST with a signed JSON
+		// body; the call waits its turn on the key like a proxied one.
+		bfxKey, valid := parseBitfinexKey(key)
+		if !valid {
 			return nil, errors.New("stored key " + svc.Key + " is not APIKEY:SECRET")
 		}
-		body = []byte("{}")
 		header.Set("Content-Type", "application/json")
-	}
-	out, err := buildOutbound(ctx, svc, key, method, path, query, header, bytes.NewReader(body), int64(len(body)))
-	if err != nil {
-		return nil, err
-	}
-	if svc.Auth == policy.AuthBitfinex {
-		if err := h.signBitfinex(out, bfxKey, body); err != nil {
+		resp, err := h.sendBitfinex(ctx, svc, bfxKey, method, path, query, header, []byte("{}"))
+		var refusal *bitfinexRefusal
+		if errors.As(err, &refusal) {
 			return nil, err
 		}
+		if err != nil {
+			return nil, errors.New("service unreachable")
+		}
+		return resp, nil
+	}
+	out, err := buildOutbound(ctx, svc, key, method, path, query, header, http.NoBody, 0)
+	if err != nil {
+		return nil, err
 	}
 	resp, err := h.clientFor(svc).Do(out)
 	if err != nil {

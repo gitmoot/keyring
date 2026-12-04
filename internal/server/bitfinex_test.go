@@ -6,12 +6,15 @@ import (
 	"crypto/hmac"
 	"crypto/sha512"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,11 +35,18 @@ const (
 )
 
 // bfxRecorder stands in for api.bitfinex.com: it keeps each request with its
-// body and echoes the API key, as a careless API might.
+// body, in the order they arrive, and echoes the API key, as a careless API
+// might. Like Bitfinex it accepts a nonce only above the last it accepted
+// for the API key, answering 10114 "nonce: small" otherwise. A request
+// takes up to jitter to arrive, so calls sent close together may overtake
+// one another.
 type bfxRecorder struct {
-	mu     sync.Mutex
-	calls  []*http.Request
-	bodies [][]byte
+	jitter time.Duration
+
+	mu       sync.Mutex
+	calls    []*http.Request
+	bodies   [][]byte
+	accepted map[string]int64
 }
 
 func (b *bfxRecorder) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -44,12 +54,25 @@ func (b *bfxRecorder) RoundTrip(r *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
+	if b.jitter > 0 {
+		time.Sleep(rand.N(b.jitter))
+	}
 	b.mu.Lock()
+	defer b.mu.Unlock()
 	b.calls = append(b.calls, r.Clone(context.Background()))
 	b.bodies = append(b.bodies, body)
-	b.mu.Unlock()
+	if b.accepted == nil {
+		b.accepted = map[string]int64{}
+	}
+	apiKey := r.Header.Get("bfx-apikey")
+	nonce, err := strconv.ParseInt(r.Header.Get("bfx-nonce"), 10, 64)
+	if err != nil || nonce <= b.accepted[apiKey] {
+		return &http.Response{StatusCode: 400, Request: r, Header: http.Header{"Content-Type": {"application/json"}},
+			Body: io.NopCloser(strings.NewReader(`["error",10114,"nonce: small"]`))}, nil
+	}
+	b.accepted[apiKey] = nonce
 	return &http.Response{StatusCode: 200, Request: r, Header: http.Header{"Content-Type": {"application/json"}},
-		Body: io.NopCloser(strings.NewReader(`["echo","` + r.Header.Get("bfx-apikey") + `"]`))}, nil
+		Body: io.NopCloser(strings.NewReader(`["echo","` + apiKey + `"]`))}, nil
 }
 
 func (b *bfxRecorder) count() int {
@@ -131,10 +154,13 @@ func TestBitfinexSignatureVector(t *testing.T) {
 	}
 }
 
-// The nonce only ever grows: across 50 concurrent calls on a stopped clock,
-// and when the clock goes back.
+// Calls on one key are taken in turn, from nonce to Bitfinex's answer: 50
+// concurrent calls over a transport whose latency varies all reach Bitfinex
+// in nonce order and are all accepted. The nonce only ever grows, also when
+// the clock goes back.
 func TestBitfinexNonceStrictlyIncreasing(t *testing.T) {
 	h, rec, _ := bfxHandler(t, bfxValue)
+	rec.jitter = 2 * time.Millisecond
 	h.now = func() time.Time { return time.UnixMicro(bfxEpoch) }
 	var wg sync.WaitGroup
 	codes := make([]int, 50)
@@ -143,29 +169,35 @@ func TestBitfinexNonceStrictlyIncreasing(t *testing.T) {
 			codes[i] = bfxCall(h, "/v2/auth/r/wallets", []byte(`{"n":`+strconv.Itoa(i)+`}`), nil).Code
 		})
 	}
+	// The dashboard's key test waits its turn on the same key.
+	svc := h.snap.Load().config.Services["api"]
+	var testCode int
+	var testErr error
+	wg.Go(func() { testCode, testErr = h.TestKey(context.Background(), svc, bfxValue) })
 	wg.Wait()
 	for i, code := range codes {
 		if code != 200 {
 			t.Fatalf("call %d: %d", i, code)
 		}
 	}
-	// Calls may reach the transport in another order than they were signed,
-	// so the nonces are checked as a set: on a stopped clock, one apart,
-	// none repeated, each signed into its own call.
-	seen := map[int64]bool{}
-	last := int64(0)
+	if testErr != nil || testCode != 200 {
+		t.Fatalf("key test: %d %v", testCode, testErr)
+	}
+	// On a stopped clock: one apart, in the order they arrived, each signed
+	// into its own call.
+	if rec.count() != 51 {
+		t.Fatalf("%d calls reached Bitfinex, want 51", rec.count())
+	}
+	last := int64(bfxEpoch - 1)
 	for i, r := range rec.calls {
 		n, err := strconv.ParseInt(r.Header.Get("bfx-nonce"), 10, 64)
-		if err != nil || seen[n] || n < bfxEpoch || n >= bfxEpoch+50 {
-			t.Fatalf("call %d: nonce %q (seen %v)", i, r.Header.Get("bfx-nonce"), seen[n])
+		if err != nil || n != last+1 {
+			t.Fatalf("call %d: nonce %q after %d", i, r.Header.Get("bfx-nonce"), last)
 		}
 		if !bfxSigned(r, rec.bodies[i]) {
 			t.Fatalf("call %d: bad signature", i)
 		}
-		seen[n], last = true, max(last, n)
-	}
-	if len(seen) != 50 {
-		t.Fatalf("%d nonces for 50 calls", len(seen))
+		last = n
 	}
 
 	// The clock jumps back an hour, then a second; the nonce still grows.
@@ -284,29 +316,37 @@ func TestBitfinexRefusesWithdraw(t *testing.T) {
 	}
 }
 
-// The signer refuses a withdrawal on the URL it would sign, whatever path
-// form reached it (the second line behind the proxy's early check).
+// The one withdrawal check runs on the URL sendBitfinex would send, whatever
+// path form reached it, before a nonce is taken: nothing is sent, for the
+// proxy and the key test alike.
 func TestBitfinexSignerRefusesWithdraw(t *testing.T) {
-	h, _, _ := bfxHandler(t, bfxValue)
+	h, rec, _ := bfxHandler(t, bfxValue)
 	key, _ := parseBitfinexKey(bfxValue)
-	for _, raw := range []string{
-		"https://api.bitfinex.com/v2/auth/w/withdraw",
-		"https://api.bitfinex.com/v2/auth/w%2Fwithdraw",
-		"https://api.bitfinex.com/v2/auth/w/%77ithdraw",
-		"https://api.bitfinex.com/v2/auth/w/%2577ithdraw",
-		"https://api.bitfinex.com//v2/auth/w/withdraw",
-		"https://api.bitfinex.com/v2/auth/w/./withdraw",
-		"https://api.bitfinex.com/v2/auth/x/../w/withdraw",
-		"https://api.bitfinex.com/v2/auth/x/%2E%2E/w/withdraw",
-		"https://api.bitfinex.com/V2/Auth/W/Withdraw..",
+	svc := h.snap.Load().config.Services["api"]
+	for _, rest := range []string{
+		"/v2/auth/w/withdraw",
+		"/v2/auth/w%2Fwithdraw",
+		"/v2/auth/w/%77ithdraw",
+		"/v2/auth/w/%2577ithdraw",
+		"//v2/auth/w/withdraw",
+		"/v2/auth/w/./withdraw",
+		"/v2/auth/x/../w/withdraw",
+		"/v2/auth/x/%2E%2E/w/withdraw",
+		"/V2/Auth/W/Withdraw..",
+		`/v2/auth/w\withdraw`,
 	} {
-		out, err := http.NewRequest("POST", raw, nil)
-		if err != nil {
-			t.Fatal(err)
+		resp, err := h.sendBitfinex(context.Background(), svc, key, "POST", rest, "", http.Header{}, nil)
+		if err != errBitfinexWithdraw || resp != nil {
+			t.Errorf("%s: %v", rest, err)
 		}
-		if err := h.signBitfinex(out, key, nil); err == nil || out.Header.Get("bfx-signature") != "" {
-			t.Errorf("%s signed", raw)
+		test := svc
+		test.TestPath = rest
+		if _, err := h.TestKey(context.Background(), test, bfxValue); err != errBitfinexWithdraw {
+			t.Errorf("key test %s: %v", rest, err)
 		}
+	}
+	if rec.count() != 0 || len(h.bitfinexNonces.last) != 0 {
+		t.Fatalf("%d sent, nonces taken: %v", rec.count(), h.bitfinexNonces.last)
 	}
 	for _, p := range []string{"/v2/auth/w/order/submit", "/v2/auth/r/info/user", "/v2/auth/r/withdraw", "/v2/auth/w/deposit/address"} {
 		if bitfinexWithdraw(p) {
@@ -465,5 +505,235 @@ func TestBitfinexProperty(t *testing.T) {
 	}
 	if sent < 150 {
 		t.Fatalf("only %d of 200 ordinary calls sent", sent)
+	}
+}
+
+// bfxGate holds the first call in the transport until release is closed.
+type bfxGate struct {
+	*bfxRecorder
+	entered, release chan struct{}
+	once             sync.Once
+}
+
+func (g *bfxGate) RoundTrip(r *http.Request) (*http.Response, error) {
+	first := false
+	g.once.Do(func() { first = true })
+	if first {
+		close(g.entered)
+		<-g.release
+	}
+	return g.bfxRecorder.RoundTrip(r)
+}
+
+// A call waiting for the key's previous call gives up when its request
+// ends: it is answered 503, nothing is sent and no nonce is taken, so the
+// next call carries the nonce after the first one's.
+func TestBitfinexWaitingCallGivesUp(t *testing.T) {
+	h, rec, audit := bfxHandler(t, bfxValue)
+	h.now = func() time.Time { return time.UnixMicro(bfxEpoch) }
+	gate := &bfxGate{bfxRecorder: rec, entered: make(chan struct{}), release: make(chan struct{})}
+	h.client = &http.Client{Transport: gate}
+	first := make(chan int)
+	go func() { first <- bfxCall(h, "/v2/auth/r/wallets", []byte("{}"), nil).Code }()
+	<-gate.entered
+
+	ctx, cancel := context.WithCancel(context.Background())
+	r := httptest.NewRequestWithContext(ctx, "POST", "/api/v2/auth/r/wallets", strings.NewReader("{}"))
+	r.RemoteAddr = caller + ":51000"
+	r.Header.Set(TokenHeader, testToken)
+	w := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() { h.ServeHTTP(w, r); close(done) }()
+	time.Sleep(10 * time.Millisecond) // let it reach the key's turn
+	cancel()
+	<-done
+	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "nothing was sent") {
+		t.Fatalf("gave up: %d %s", w.Code, w.Body)
+	}
+	// The key test gives up the same way.
+	svc := h.snap.Load().config.Services["api"]
+	if _, err := h.TestKey(ctx, svc, bfxValue); err != errBitfinexGaveUp {
+		t.Fatalf("key test: %v", err)
+	}
+	close(gate.release)
+	if code := <-first; code != 200 {
+		t.Fatalf("first call: %d", code)
+	}
+	if w := bfxCall(h, "/v2/auth/r/wallets", []byte("{}"), nil); w.Code != 200 {
+		t.Fatalf("next call: %d %s", w.Code, w.Body)
+	}
+	if rec.count() != 2 || rec.calls[0].Header.Get("bfx-nonce") != strconv.Itoa(bfxEpoch) || rec.calls[1].Header.Get("bfx-nonce") != strconv.Itoa(bfxEpoch+1) {
+		t.Fatalf("%d sent, nonces %v", rec.count(), rec.calls)
+	}
+	if !strings.Contains(audit.String(), `"status":503`) {
+		t.Fatalf("the call that gave up is not audited: %s", audit)
+	}
+}
+
+// The last nonce of each key is saved before its call goes: a keyring
+// started again on a clock a second behind still signs above it. The file
+// names the key by its hash, never the key or the secret.
+func TestBitfinexNonceSurvivesRestart(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "keys.json")
+	h1, _, _ := bfxHandler(t, bfxValue)
+	if err := h1.OpenBitfinexNonces(base); err != nil {
+		t.Fatal(err)
+	}
+	h1.now = func() time.Time { return time.UnixMicro(bfxEpoch) }
+	for range 3 {
+		if w := bfxCall(h1, "/v2/auth/r/wallets", []byte("{}"), nil); w.Code != 200 {
+			t.Fatalf("call: %d %s", w.Code, w.Body)
+		}
+	}
+	path := BitfinexNoncesPath(base)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info, _ := os.Stat(path); info.Mode().Perm() != 0o600 {
+		t.Errorf("nonces file mode %v", info.Mode())
+	}
+	if want := `{"version":1,"nonces":{"` + bitfinexKeyID(bfxAPIKey) + `":` + strconv.Itoa(bfxEpoch+2) + "}}\n"; string(raw) != want {
+		t.Errorf("nonces file %s, want %s", raw, want)
+	}
+	if strings.Contains(string(raw), bfxAPIKey) || strings.Contains(string(raw), bfxSecret) {
+		t.Fatal("the nonces file shows the key")
+	}
+
+	h2, rec2, _ := bfxHandler(t, bfxValue)
+	if err := h2.OpenBitfinexNonces(base); err != nil {
+		t.Fatal(err)
+	}
+	h2.now = func() time.Time { return time.UnixMicro(bfxEpoch - 1_000_000) }
+	if w := bfxCall(h2, "/v2/auth/r/wallets", []byte("{}"), nil); w.Code != 200 {
+		t.Fatalf("after restart: %d %s", w.Code, w.Body)
+	}
+	if n := rec2.calls[0].Header.Get("bfx-nonce"); n != strconv.Itoa(bfxEpoch+3) {
+		t.Fatalf("after restart on a clock 1s behind: nonce %s, want %d", n, bfxEpoch+3)
+	}
+}
+
+// A nonce that cannot be saved is not used: the call is refused with 503
+// and nothing is sent; once the file can be written the nonce is taken.
+func TestBitfinexNonceUnsavedSendsNothing(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "keys.json")
+	h, rec, audit := bfxHandler(t, bfxValue)
+	if err := h.OpenBitfinexNonces(base); err != nil {
+		t.Fatal(err)
+	}
+	h.now = func() time.Time { return time.UnixMicro(bfxEpoch) }
+	path := BitfinexNoncesPath(base)
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	w := bfxCall(h, "/v2/auth/r/wallets", []byte("{}"), nil)
+	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "could not be saved") {
+		t.Fatalf("unsaved: %d %s", w.Code, w.Body)
+	}
+	if got := lastAudit(t, audit); got.Status != http.StatusServiceUnavailable {
+		t.Fatalf("audit %+v", got)
+	}
+	svc := h.snap.Load().config.Services["api"]
+	if _, err := h.TestKey(context.Background(), svc, bfxValue); err != errBitfinexNonceUnsaved {
+		t.Fatalf("key test: %v", err)
+	}
+	if rec.count() != 0 {
+		t.Fatal("a call was sent with an unsaved nonce")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if w := bfxCall(h, "/v2/auth/r/wallets", []byte("{}"), nil); w.Code != 200 || rec.calls[0].Header.Get("bfx-nonce") != strconv.Itoa(bfxEpoch) {
+		t.Fatalf("after the fix: %d %s", w.Code, w.Body)
+	}
+}
+
+// A nonces file the keyring cannot trust is left as it is, and every
+// Bitfinex call is refused until it is fixed: a lower saved nonce could
+// otherwise be signed again.
+func TestBitfinexUntrustedNoncesFile(t *testing.T) {
+	id := bitfinexKeyID(bfxAPIKey)
+	for name, file := range map[string]struct {
+		body string
+		mode os.FileMode
+	}{
+		"open to others": {`{"version":1,"nonces":{}}`, 0o644},
+		"version":        {`{"version":2,"nonces":{}}`, 0o600},
+		"key not hashed": {`{"version":1,"nonces":{"` + bfxAPIKey + `":5}}`, 0o600},
+		"upper case id":  {`{"version":1,"nonces":{"` + strings.ToUpper(id) + `":5}}`, 0o600},
+		"nonce":          {`{"version":1,"nonces":{"` + id + `":0}}`, 0o600},
+		"unknown field":  {`{"version":1,"nonces":{},"x":1}`, 0o600},
+		"not json":       {`{"version":1,`, 0o600},
+	} {
+		base := filepath.Join(t.TempDir(), "keys.json")
+		path := BitfinexNoncesPath(base)
+		if err := os.WriteFile(path, []byte(file.body), file.mode); err != nil {
+			t.Fatal(err)
+		}
+		h, rec, _ := bfxHandler(t, bfxValue)
+		if err := h.OpenBitfinexNonces(base); err == nil {
+			t.Errorf("%s: opened", name)
+		}
+		w := bfxCall(h, "/v2/auth/r/wallets", []byte("{}"), nil)
+		if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "cannot be trusted") || rec.count() != 0 {
+			t.Errorf("%s: %d %s, %d sent", name, w.Code, w.Body, rec.count())
+		}
+		if raw, _ := os.ReadFile(path); string(raw) != file.body {
+			t.Errorf("%s: file replaced: %s", name, raw)
+		}
+	}
+}
+
+// The APIKEY:SECRET of a bitfinex-hmac service is only signed with: the
+// same value under another name, as the key of a service of another kind,
+// an extra header, an OAuth client secret or a key pool value, is refused
+// before anything is sent, and the key test refuses it too. The Bitfinex
+// service itself keeps working.
+func TestBitfinexKeyNotSentByOtherServices(t *testing.T) {
+	other := "https://api.example.com"
+	cfg := &policy.Config{
+		Rules: policy.Rules{Listen: "127.0.0.1:7701", AllowSources: []string{caller}, AuditLog: "audit.log"},
+		AccessList: policy.AccessList{
+			Services: map[string]policy.Service{
+				"bfx":   {Base: policy.BitfinexBase, Auth: policy.AuthBitfinex, Key: "BFX", TestPath: "/v2/auth/r/info/user"},
+				"plain": {Base: other, Auth: policy.AuthBearer, Key: "COPY", TestPath: "/me"},
+				"extra": {Base: other, Auth: policy.AuthBearer, Key: "OWN", ExtraHeaders: map[string]string{"X-Second": "COPY2"}},
+				"oauth": {Base: other, Auth: policy.AuthOAuth2, Key: "REFRESH", TestPath: "/me", OAuth2: &policy.OAuth2{TokenURL: other + "/token", ClientID: "client", ClientSecretKey: "COPY3"}},
+				"pool":  {Base: other, Auth: policy.AuthBearer, Key: "POOL", KeyPool: true, TestPath: "/me"},
+			},
+			Roles: map[string]policy.Role{
+				"phobos": {TokenSHA256: tokenHash(testToken), Access: map[string]policy.Access{
+					"bfx": allowAll, "plain": allowAll, "extra": allowAll, "oauth": allowAll, "pool": allowAll,
+				}},
+			},
+		},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	keys := map[string]string{"BFX": bfxValue, "COPY": bfxValue, "COPY2": bfxValue, "OWN": "own-token", "REFRESH": "refresh-token", "COPY3": bfxValue, "POOL.1": bfxValue}
+	audit := &bytes.Buffer{}
+	h := New(cfg, keys, audit)
+	rec := &bfxRecorder{}
+	h.client = &http.Client{Transport: rec}
+	for _, target := range []string{"/plain/me", "/extra/me", "/oauth/me", "/pool/me"} {
+		w := call(h, "POST", target, testToken, nil)
+		if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), policy.ErrBitfinexKeyRefused.Error()) {
+			t.Errorf("%s: %d %s", target, w.Code, w.Body)
+		}
+	}
+	for name, key := range map[string]string{"plain": bfxValue, "extra": "own-token", "oauth": "refresh-token", "pool": bfxValue} {
+		if _, err := h.TestKey(context.Background(), cfg.Services[name], key); !errors.Is(err, policy.ErrBitfinexKeyRefused) {
+			t.Errorf("key test %s: %v", name, err)
+		}
+	}
+	if rec.count() != 0 {
+		t.Fatalf("%d calls sent the Bitfinex value", rec.count())
+	}
+	if w := call(h, "POST", "/bfx/v2/auth/r/wallets", testToken, nil); w.Code != 200 || rec.count() != 1 {
+		t.Fatalf("bitfinex service: %d %s", w.Code, w.Body)
+	}
+	if strings.Contains(audit.String(), bfxSecret) {
+		t.Fatal("audit shows the secret")
 	}
 }

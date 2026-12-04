@@ -225,7 +225,7 @@ func reloadMessage(cfg *policy.Config, err error, keysMissing []string) string {
 }
 
 // bitcoinKeyWarnings are the lines serve and a reload log for each stored
-// Bitcoin key a service other than a Bitcoin signing service would use
+// Bitcoin key, seal key or Bitfinex APIKEY:SECRET a service may not use
 // (policy.StoredKeyUses). They do not stop the keyring: every other
 // service keeps working, the proxy refuses those calls before anything is
 // sent, and the owner fixes the key or the service in the dashboard. Changes

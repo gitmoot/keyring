@@ -1033,6 +1033,43 @@ func TestBitcoinKeyNeverGoesToTheProvider(t *testing.T) {
 	}
 }
 
+// The APIKEY:SECRET of a bitfinex-hmac service, stored again under an OAuth
+// service's names, never goes to the provider (#235): a disconnect deletes
+// without revoking, and a sign-in with it as client secret is refused before
+// the code exchange.
+func TestBitfinexKeyNeverGoesToTheProvider(t *testing.T) {
+	const value = "bfx-consent-key:bfx-consent-secret"
+	e := newEnv(t)
+	e.cfg.Services["bitfinex"] = policy.Service{Base: policy.BitfinexBase, Key: "BFX_KEY", Auth: policy.AuthBitfinex}
+	e.keys.Set("BFX_KEY", value)
+	for _, c := range []struct{ refresh, secret string }{
+		{value, "google-client-secret"},
+		{"1//person-refresh", value},
+	} {
+		e.keys.Set("GMAIL_REFRESH", c.refresh)
+		e.keys.Set("GOOGLE_SECRET", c.secret)
+		w := e.api("DELETE", "/keys/gmail", apiToken, "")
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"revoked":false`) || !strings.Contains(w.Body.String(), "bitfinex key refused") || e.keys.get("GMAIL_REFRESH") != "" {
+			t.Fatalf("disconnect: %d %s", w.Code, w.Body)
+		}
+	}
+	e.keys.Set("GOOGLE_SECRET", value)
+	to, cookie := e.startSignIn()
+	w := e.page("GET", callbackPath(url.Values{"code": {"good-code"}, "state": {to.Query().Get("state")}}), nil, nil, cookie)
+	if w.Code == http.StatusOK || e.keys.get("GMAIL_REFRESH") != "" {
+		t.Fatalf("sign-in with a Bitfinex client secret: %d %s", w.Code, w.Body)
+	}
+	e.prov.mu.Lock()
+	revoked, exchanged := len(e.prov.revoked), len(e.prov.exchanges)
+	e.prov.mu.Unlock()
+	if revoked != 0 || exchanged != 0 {
+		t.Fatalf("the provider got %d revokes and %d exchanges", revoked, exchanged)
+	}
+	if strings.Contains(e.audit.String()+w.Body.String(), "bfx-consent-") {
+		t.Fatal("the Bitfinex value in the audit log or the page")
+	}
+}
+
 // A seal key typed into the proxy form is refused as typed: building the
 // proxy URL would encode its prefix where the stored-value check no longer
 // sees it.
