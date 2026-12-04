@@ -5,7 +5,6 @@ import (
 
 	"github.com/gitmoot/keyring/internal/policy"
 	"github.com/gitmoot/keyring/internal/server"
-	"github.com/gitmoot/keyring/internal/store"
 )
 
 // Signature notices (#187): every mainnet signature sends the owner a notice
@@ -41,10 +40,16 @@ func noticeChannelNames() []string {
 
 // testNotice sends a test notice through the configured channel, after the
 // dashboard password, and shows the outcome on the service page. Both
-// outcomes are audited.
+// outcomes are audited. The channel, the service and the token come from
+// one settingsAndStore read, so the Bitfinex guard on the token is judged
+// on the store it came from, with the services that named its values then.
 func (b *Backend) testNotice(w http.ResponseWriter, r *http.Request, sid string) {
 	name := r.PathValue("name")
-	cfg := b.Proxy.Config()
+	cfg, keys, err := b.settingsAndStore()
+	if err != nil {
+		b.fail(w, sid, err)
+		return
+	}
 	svc, ok := cfg.Services[name]
 	if !ok || svc.Auth != policy.AuthBitcoinPSBTSign {
 		b.notFound(w, sid)
@@ -57,11 +62,6 @@ func (b *Backend) testNotice(w http.ResponseWriter, r *http.Request, sid string)
 	}
 	if cfg.Notify == nil {
 		b.renderService(w, sid, http.StatusConflict, f, "", "", "No signature notice channel is set in the rules file.")
-		return
-	}
-	keys, err := store.Load(b.StorePath)
-	if err != nil {
-		b.fail(w, sid, err)
 		return
 	}
 	err = server.SendNotice(r.Context(), cfg, keys, "keyring: test signature notice from the dashboard ("+name+")")

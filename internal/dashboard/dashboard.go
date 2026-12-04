@@ -1928,9 +1928,34 @@ func (b *Backend) testService(cfg *policy.Config, name string) string {
 	return names[0]
 }
 
+// settingsAndStore reads the settings in force and the store on disk
+// together, under b.Mu: every dashboard key change (a rename included),
+// consent link and reload holds it from its store write to its
+// publication, so a key renamed meanwhile is renamed in both or in
+// neither. The lock is let go before it returns, so the slow call that
+// sends with the pair holds up no change; that call uses this pair alone,
+// never a later read of either.
+func (b *Backend) settingsAndStore() (*policy.Config, map[string]string, error) {
+	b.Mu.Lock()
+	defer b.Mu.Unlock()
+	keys, err := store.Load(b.StorePath)
+	if err != nil {
+		return nil, nil, err
+	}
+	return b.Proxy.Config(), keys, nil
+}
+
+// testKey tests a key with the first service that uses it. The service, the
+// settings and the store come from one settingsAndStore read: the value
+// guard of the test is judged on the store the value came from, with the
+// services that named it then.
 func (b *Backend) testKey(w http.ResponseWriter, r *http.Request, sid string) {
 	name := r.PathValue("name")
-	cfg := b.Proxy.Config()
+	cfg, keys, err := b.settingsAndStore()
+	if err != nil {
+		b.fail(w, sid, err)
+		return
+	}
 	sname := b.testService(cfg, name)
 	if sname == "" {
 		http.Redirect(w, r, "/keys/"+name+"?error=no-test", http.StatusSeeOther)
@@ -1959,11 +1984,6 @@ func (b *Backend) testKey(w http.ResponseWriter, r *http.Request, sid string) {
 			return
 		}
 	} else {
-		keys, err := store.Load(b.StorePath)
-		if err != nil {
-			b.fail(w, sid, err)
-			return
-		}
 		names := svc.KeyNames()
 		if len(names) == 0 {
 			http.Redirect(w, r, "/keys/"+name+"?error=no-value", http.StatusSeeOther)
@@ -1978,7 +1998,7 @@ func (b *Backend) testKey(w http.ResponseWriter, r *http.Request, sid string) {
 			}
 			sent[kn] = v
 		}
-		status, testErr = b.Proxy.TestKey(ctx, svc, keys)
+		status, testErr = b.Proxy.TestKey(ctx, cfg, svc, keys)
 	}
 	m := KeyMeta{CheckedAt: b.Now().UTC()}
 	switch {

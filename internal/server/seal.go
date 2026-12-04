@@ -692,33 +692,61 @@ func countsOf(file sealCountsFile) (map[[3]string]int, error) {
 	return counts, nil
 }
 
-// readSealState reads a seal state file into v, as OpenBitcoinSpend does:
-// its directory not writable by others, the file regular, 0600 at most and
-// within sealStateBytes, strict JSON. A missing file is no error.
+// readSealState reads a seal state file into v (readStateFile, within
+// sealStateBytes, then decodeStateFile). A missing file is no error.
 func readSealState(path, what string, v any) (bool, error) {
+	raw, found, err := readStateFile(path, what, sealStateBytes)
+	if err != nil || !found {
+		return false, err
+	}
+	if err := decodeStateFile(raw, what, v); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// readStateFile reads the keyring state file at path, as OpenBitcoinSpend
+// does: its directory not writable by others, the file regular, 0600 at
+// most and within limit bytes, read no further than that. A missing file is
+// no error (found false); what names the file in errors.
+func readStateFile(path, what string, limit int64) (raw []byte, found bool, err error) {
 	parent, err := os.Stat(filepath.Dir(path))
 	if err != nil || !parent.IsDir() || parent.Mode().Perm()&0o022 != 0 {
-		return false, errors.New(what + " directory is unavailable or writable by other users")
+		return nil, false, errors.New(what + " directory is unavailable or writable by other users")
 	}
 	info, err := os.Lstat(path)
 	if os.IsNotExist(err) {
-		return false, nil
+		return nil, false, nil
 	}
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 || info.Size() > sealStateBytes {
-		return false, errors.New(what + " file is unavailable, unsafe or oversized")
+	oversized := errors.New(what + " file is unavailable, unsafe or oversized")
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 || info.Size() > limit {
+		return nil, false, oversized
 	}
-	raw, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
-		return false, errors.New(what + " file cannot be read")
+		return nil, false, errors.New(what + " file cannot be read")
 	}
+	defer f.Close()
+	raw, err = io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, false, errors.New(what + " file cannot be read")
+	}
+	if int64(len(raw)) > limit {
+		return nil, false, oversized
+	}
+	return raw, true, nil
+}
+
+// decodeStateFile decodes raw, the state file what, into v: strict JSON,
+// one value and nothing after it (a file with more is not one this keyring
+// wrote).
+func decodeStateFile(raw []byte, what string, v any) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
-	// One JSON value and nothing after it: a file with more is not one
-	// this keyring wrote.
 	if dec.Decode(v) != nil || dec.Decode(&struct{}{}) != io.EOF {
-		return false, errors.New(what + " file is not valid")
+		return errors.New(what + " file is not valid")
 	}
-	return true, nil
+	return nil
 }
 
 // errSealStateFull: a seal state file would be larger than the loader takes
@@ -727,12 +755,20 @@ func readSealState(path, what string, v any) (bool, error) {
 var errSealStateFull = errors.New("seal state file would be too large")
 
 func writeSealState(path string, v any) error {
+	return writeStateFile(path, sealStateBytes, v, errSealStateFull)
+}
+
+// writeStateFile writes v as one line of JSON at path, atomically and 0600,
+// unless that is above limit bytes, which its reader (readStateFile with
+// the same limit) would refuse: then nothing is written and the error is
+// full.
+func writeStateFile(path string, limit int, v any, full error) error {
 	raw, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
-	if len(raw)+1 > sealStateBytes {
-		return errSealStateFull
+	if len(raw)+1 > limit {
+		return full
 	}
 	return fileutil.WriteAtomic(path, append(raw, '\n'), 0o600)
 }

@@ -31,14 +31,16 @@ const (
 	caller    = "100.64.0.20"
 )
 
-// testKeyValue tests svc with value as its key, over the store h holds.
+// testKeyValue tests svc with value as its key, over the settings and store
+// h holds.
 func testKeyValue(ctx context.Context, h *Handler, svc policy.Service, value string) (int, error) {
-	keys := maps.Clone(h.snap.Load().keys)
+	snap := h.snap.Load()
+	keys := maps.Clone(snap.keys)
 	if keys == nil {
 		keys = map[string]string{}
 	}
 	keys[svc.Key] = value
-	return h.TestKey(ctx, svc, keys)
+	return h.TestKey(ctx, snap.config, svc, keys)
 }
 
 type seen struct {

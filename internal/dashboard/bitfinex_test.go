@@ -1,10 +1,13 @@
 package dashboard
 
 import (
+	"maps"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gitmoot/keyring/internal/policy"
 	"github.com/gitmoot/keyring/internal/store"
@@ -111,6 +114,112 @@ func TestBitfinexKeyTestJudgedOnTheStoreRead(t *testing.T) {
 	}
 	if m := meta["API_KEY"]; m.Status != "failing" || !strings.Contains(m.Reason, policy.ErrBitfinexKeyRefused.Error()) {
 		t.Fatalf("Test recorded %q (%s)", m.Status, m.Reason)
+	}
+}
+
+// midRename takes the change lock as a rename of from to does, renames the
+// key in the store on disk, and returns the call that puts the renamed
+// settings in force and lets the lock go: between the two, a reader that
+// mixed the disk store with the settings in force would see the Bitfinex
+// value under a name no Bitfinex service has yet.
+func midRename(e *env, from, to string) func() {
+	e.t.Helper()
+	e.backend.Mu.Lock()
+	keys, err := store.Update(e.backend.StorePath, func(keys map[string]string) error {
+		keys[to] = keys[from]
+		delete(keys, from)
+		return nil
+	})
+	if err != nil {
+		e.backend.Mu.Unlock()
+		e.t.Fatal(err)
+	}
+	cfg := *e.proxy.Config()
+	cfg.Services = maps.Clone(cfg.Services)
+	for name, svc := range cfg.Services {
+		if svc.Key == from {
+			svc.Key = to
+			cfg.Services[name] = svc
+		}
+	}
+	return func() {
+		e.proxy.Swap(&cfg, keys)
+		e.backend.Mu.Unlock()
+	}
+}
+
+// duringRename runs send while midRename holds the change lock: send must
+// wait for the lock, as it reads settings and store together under it.
+func duringRename(e *env, from, to string, send func() *httptest.ResponseRecorder) *httptest.ResponseRecorder {
+	e.t.Helper()
+	finish := midRename(e, from, to)
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- send() }()
+	select {
+	case w := <-done:
+		finish()
+		e.t.Fatalf("finished during the rename: %d %s %s", w.Code, w.Header().Get("Location"), w.Body)
+	case <-time.After(100 * time.Millisecond):
+	}
+	finish()
+	return <-done
+}
+
+// A key test is judged on the settings and the store read together: with
+// the Bitfinex key renamed while the test starts, the value under the new
+// name is still refused for another service, and nothing is sent (#235).
+func TestBitfinexKeyTestDuringRename(t *testing.T) {
+	e := newEnv(t)
+	const value = "bfx-dash-key:bfx-dash-secret"
+	for _, name := range []string{"BFX_KEY", "API_KEY"} {
+		if err := store.Set(e.backend.StorePath, name, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.withService("bitfinex", policy.Service{Base: policy.BitfinexBase, Key: "BFX_KEY", Auth: policy.AuthBitfinex})
+	e.reload(t)
+	e.seenAuth.Store("")
+	w := duringRename(e, "BFX_KEY", "BFX_NEW", func() *httptest.ResponseRecorder {
+		return e.request("POST", "/keys/API_KEY/test", url.Values{})
+	})
+	if w.Code != http.StatusSeeOther || e.seenAuth.Load() != "" {
+		t.Fatalf("test: %d, upstream saw %q", w.Code, e.seenAuth.Load())
+	}
+	meta, err := e.backend.loadMeta()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := meta["API_KEY"]; m.Status != "failing" || !strings.Contains(m.Reason, policy.ErrBitfinexKeyRefused.Error()) {
+		t.Fatalf("Test recorded %q (%s)", m.Status, m.Reason)
+	}
+}
+
+// The test notice is judged the same way: the notice token holding the
+// value of a Bitfinex key renamed while the test starts is refused, and
+// the relay gets nothing (#235).
+func TestBitfinexNoticeTestDuringRename(t *testing.T) {
+	e := newEnv(t)
+	addMainnet(e)
+	const value = "bfx-dash-key:bfx-dash-secret"
+	for name, v := range map[string]string{"BFX_KEY": value, noticeTokenKey: "notice-token-0123456789abcdef"} {
+		if err := store.Set(e.backend.StorePath, name, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.withService("bitfinex", policy.Service{Base: policy.BitfinexBase, Key: "BFX_KEY", Auth: policy.AuthBitfinex})
+	e.reload(t)
+	if err := store.Set(e.backend.StorePath, noticeTokenKey, value); err != nil {
+		t.Fatal(err)
+	}
+	e.seenAuth.Store("")
+	w := duringRename(e, "BFX_KEY", "BFX_NEW", func() *httptest.ResponseRecorder {
+		return e.request("POST", "/services/btc-main/test-notice", url.Values{"password": {password}})
+	})
+	if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), "notify: the notice token "+noticeTokenKey+" holds the APIKEY:SECRET") {
+		t.Fatalf("test notice: %d %s", w.Code, w.Body)
+	}
+	if e.seenAuth.Load() != "" {
+		t.Fatal("the relay got the Bitfinex value")
 	}
 }
 

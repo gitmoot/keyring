@@ -46,6 +46,13 @@ A signed call goes out at most once. The keyring never retries it, and the HTTP
 transport cannot send it again on a dropped connection either: the body cannot be
 read a second time and no idempotency header marks the call as safe to repeat.
 
+Only `POST` is signed: a signed call without a body could be sent again by anyone who
+saw it. Any other method (`GET`, `HEAD`, …) gets 405 `Bitfinex calls are POST only (a
+signed call without a body could be replayed); nothing was sent` with `Allow: POST`,
+before its body is read or it counts against the role's requests. No nonce is taken,
+nothing is sent, the keyring closes the connection after the answer, and the refusal
+is in the audit log.
+
 Grant a role `POST` on the paths it needs, for example `/v2/auth/r` to read only, or
 `/v2/auth/r` plus `/v2/auth/w/order` to also trade. The role then calls
 `POST http://127.0.0.1:7700/<role>/bitfinex/v2/auth/r/info/user` through the relay
@@ -82,12 +89,16 @@ Bitfinex's limit (2^53-1); nothing was sent`, and so does the key test.
 
 - If the file cannot be written, the call gets 503 `the Bitfinex nonce could not be
   saved; nothing was sent`, and the key's nonce stays where it was.
+- The file is at most 1 MiB (about 12,000 API keys). A nonce that would make it larger
+  is not used: the call gets 503 `the Bitfinex nonces file is full (1 MiB) and the
+  nonce could not be saved; nothing was sent`, and so does the key test.
 - If the file cannot be trusted when the keyring starts (not a regular file, group or
-  world access, a directory others can write, not valid JSON, an unknown version, no
-  `nonces` map (missing or `null`), or an entry that is not a SHA-256 and a nonce from
-  1 to 2^53-1), the start log says
-  `bitfinex nonces unavailable: …`. The keyring leaves the file as it is, and every
-  Bitfinex call gets 503 `the Bitfinex nonces file cannot be trusted (see the
+  world access, a directory others can write, larger than 1 MiB, not valid JSON, a
+  member named twice in one object (in any casing, so an entry cannot hide behind a
+  later one with a lower nonce), an unknown version, no `nonces` map (missing or
+  `null`), or an entry that is not a SHA-256 and a nonce from 1 to 2^53-1), the start
+  log says `bitfinex nonces unavailable: …`. The keyring leaves the file as it is, and
+  every Bitfinex call gets 503 `the Bitfinex nonces file cannot be trusted (see the
   keyring's start log); nothing was sent` until the file is fixed (or removed) and the
   keyring restarted. Other services keep working.
 
@@ -112,7 +123,10 @@ name:
   the other service's calls get 503 `bitfinex key refused`. Nothing is sent.
 - **Test** on a key page is judged on the store it reads, not on the one the keyring
   loaded: a key replaced on disk (`keyring set`) before a reload, with the same value
-  stored for another service, is refused the same way, and nothing is sent.
+  stored for another service, is refused the same way, and nothing is sent. The
+  dashboard reads the settings and the store together, under the lock every dashboard
+  change and reload takes, before the test goes out: a Bitfinex key renamed meanwhile
+  is seen under its new name in both, and still refused.
 - The consent server never sends it to an OAuth provider: a disconnect deletes the
   key without revoking it, and a sign-in whose client secret is the value is refused
   before the code exchange.
@@ -122,7 +136,8 @@ name:
   hold the APIKEY:SECRET of a Bitfinex service`); `keyring serve` warns when one is
   already stored. Then every notice, the dashboard's test notice included, is refused
   before the relay is called, and mainnet signing gets 503 `bitcoin unavailable: …`,
-  as it does without a notice channel.
+  as it does without a notice channel. The test notice reads the settings and the
+  store together, as **Test** does.
 
 The value is never shown in any of these messages.
 
@@ -133,8 +148,10 @@ The keyring never signs a call to `/v2/auth/w/withdraw`, whatever the role's gra
 says. Such a call gets 403 `Bitfinex withdrawals (/v2/auth/w/withdraw) are never
 signed by the keyring` before its body is read and before it counts against the
 role's requests, so a role with no requests left still gets the 403. Nothing is sent,
-no nonce is taken, and the refusal is in the audit log. A `test_path` to it gets the
-same refusal from **Test**. There is one check,
+no nonce is taken, and the refusal is in the audit log. The keyring answers without
+reading the rest of the body and closes the connection, so a caller that is slow to
+send (or never finishes) its body gets the 403 at once. A `test_path` to it gets the
+same refusal from **Test**. There is one check, together with the `POST` check above,
 run on the final URL that would be signed and sent, for proxied calls and the key test
 alike. Before matching, the keyring undoes `%`-escapes (repeatedly), folds case,
 resolves `//`, `.` and `..`, and drops trailing dots and `;` parameters. Any path that

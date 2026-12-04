@@ -622,18 +622,25 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(http.StatusNotFound, "an egress-proxy service only opens tunnels at /<service>/_tunnel")
 		return
 	}
-	// A Bitfinex withdrawal is refused at once, whatever the grant says,
-	// before the body is read or the call counted, judged on the URL that
-	// would be signed and sent; that same URL is the one sent.
-	var bfxTarget *url.URL
+	// A Bitfinex call other than POST, or a withdrawal, is refused at once,
+	// whatever the grant says, before the body is read or the call
+	// counted, judged on the method and URL that would be signed and sent;
+	// that same URL is the one sent. The answer closes the connection: on
+	// a connection kept open, Go reads the unread body before it answers,
+	// and waits as long as the caller holds the body back.
+	var bfxChecked bitfinexCall
 	if svc.Auth == policy.AuthBitfinex {
 		var refusal *bitfinexRefusal
-		target, err := bitfinexTarget(svc, rest, r.URL.RawQuery)
+		checked, err := bitfinexCheck(svc, r.Method, rest, r.URL.RawQuery)
 		if errors.As(err, &refusal) {
+			w.Header().Set("Connection", "close")
+			if refusal == errBitfinexMethod {
+				w.Header().Set("Allow", http.MethodPost)
+			}
 			fail(refusal.status, refusal.note)
 			return
 		}
-		bfxTarget = target
+		bfxChecked = checked
 	}
 	if !access.AllowsMethod(r.Method) {
 		fail(http.StatusForbidden, "method not allowed for this role")
@@ -955,7 +962,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// One builder signs and sends, the key's calls in turn; it
 			// refuses a call it gives up on before taking a nonce, and
 			// never retries.
-			resp, err = h.sendBitfinex(r.Context(), svc, bfxKey, r.Method, bfxTarget, header.Clone(), bfxBody)
+			resp, err = h.sendBitfinex(r.Context(), svc, bfxKey, bfxChecked, header.Clone(), bfxBody)
 			var refusal *bitfinexRefusal
 			if errors.As(err, &refusal) {
 				h.refund(roleName, service, access.DailyRequests, day)
@@ -1200,18 +1207,20 @@ func outboundURL(svc policy.Service, rest string) *url.URL {
 	return target
 }
 
-// TestKey sends the service's test request with the stored values keys,
-// the store the caller read, and returns the status code. The key sent
-// (keys[svc.Key]), the values the service names and the values it may not
-// send (refusedValues, Bitfinex values included) all come from keys, so the
-// refusal is judged on the store the value came from, even when it is ahead
-// of the proxy's (keyring set before a reload). It never returns the reply
-// body, which could echo the key. For an oauth2 service, the key is the
-// refresh token: the test mints an access token with it and the client
-// secret in keys.
-func (h *Handler) TestKey(ctx context.Context, svc policy.Service, keys map[string]string) (int, error) {
+// TestKey sends the service's test request with cfg and keys, the settings
+// and stored values the caller read together, and returns the status code.
+// The key sent (keys[svc.Key]), the values the service names and the values
+// it may not send (refusedValues, Bitfinex values included) all come from
+// keys, judged by the services of cfg, never by the settings in force now:
+// a key renamed since the caller's read cannot pair the new names with the
+// old store. The refusal is judged on the store the value came from, even
+// when it is ahead of the proxy's (keyring set before a reload). It never
+// returns the reply body, which could echo the key. For an oauth2 service,
+// the key is the refresh token: the test mints an access token with it and
+// the client secret in keys.
+func (h *Handler) TestKey(ctx context.Context, cfg *policy.Config, svc policy.Service, keys map[string]string) (int, error) {
 	snap := *h.snap.Load()
-	snap.keys, snap.refusedValues = keys, refusedValues(snap.config.AccessList, keys)
+	snap.config, snap.keys, snap.refusedValues = cfg, keys, refusedValues(cfg.AccessList, keys)
 	resp, err := h.testRequest(ctx, &snap, svc, keys[svc.Key])
 	if err != nil {
 		return 0, err
@@ -1272,7 +1281,7 @@ func (h *Handler) testRequest(ctx context.Context, snap *snapshot, svc policy.Se
 		// Bitfinex's authenticated endpoints are POST with a signed JSON
 		// body; the call is checked, then waits its turn on the key, like
 		// a proxied one.
-		target, err := bitfinexTarget(svc, path, query)
+		call, err := bitfinexCheck(svc, method, path, query)
 		if err != nil {
 			return nil, err
 		}
@@ -1281,7 +1290,7 @@ func (h *Handler) testRequest(ctx context.Context, snap *snapshot, svc policy.Se
 			return nil, errors.New("stored key " + svc.Key + " is not APIKEY:SECRET")
 		}
 		header.Set("Content-Type", "application/json")
-		resp, err := h.sendBitfinex(ctx, svc, bfxKey, method, target, header, []byte("{}"))
+		resp, err := h.sendBitfinex(ctx, svc, bfxKey, call, header, []byte("{}"))
 		var refusal *bitfinexRefusal
 		if errors.As(err, &refusal) {
 			return nil, err
