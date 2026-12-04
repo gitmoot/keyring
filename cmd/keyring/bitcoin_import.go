@@ -96,5 +96,5 @@ func checkBitcoinValue(configPath, storePath, name, value string) error {
 			keys[k] = v
 		}
 	}
-	return cfg.CheckAddedStoredKeys(keys, cfg.AccessList, before)
+	return cfg.CheckAddedStoredKeys(keys, cfg.AccessList, before, cfg.NotifyTokenKey())
 }

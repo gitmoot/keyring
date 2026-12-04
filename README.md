@@ -35,6 +35,7 @@ The key never leaves the keyring machine. The agent holds only a role token, whi
 
 - **API proxy.** Bearer (or another `Authorization` scheme, such as `Key`), header or query-parameter keys, up to two extra secret headers, keys with up to 32 values (numbered or named, with optional labels), and [key pools](docs/proxy.md#key-pools-several-keys-behind-one-service) that try a key's values in the order you set and switch to the next when one is refused or runs out. Paths are normalised, keys echoed back by an API are masked, redirects are not followed. [Proxy](docs/proxy.md)
 - **Request signing without handing out the private key.** Apple Ads and App Store Connect JWTs, Sign in with Apple client secrets, APNs push, raw Ed25519, and minisign release signatures. [Apple](docs/apple.md) · [Signing](docs/signing.md)
+- **Exchange API signing.** Bitfinex REST v2 calls are signed in the keyring (HMAC-SHA384, nonce that only grows); the API key and secret never reach the agent, bodies are signed byte for byte, and withdrawals are always refused. [Bitfinex](docs/bitfinex.md)
 - **Bitcoin PSBT signing.** Imported tprv/xprv/WIF keys sign the PSBT inputs that are provably theirs (BIP86 taproot key path, BIP84 P2WPKH), only on allowed derivation paths, with per-grant sats limits per PSBT and per day; the key is never shown. Regtest, testnet, signet and mainnet; on mainnet the limits are required (at most 200,000 sats per PSBT and 1,000,000 per day), grants take a typed confirmation, the fee is capped at 50,000 sats or 200 sat/vB, and every signature notifies the owner. [Bitcoin](docs/bitcoin.md)
 - **Sealed names.** A seal service encrypts short texts such as person names with AES-256-GCM keys that keyring generates and never lets out. Agents can match a ciphertext against a candidate (answer: true or false), rewrap it after a key rotation, or ask for it to be revealed on the owner's dashboard. A plaintext never goes back to an agent or into a log. Each grant lists the ops it allows, with daily caps on matches and reveals. [Seal](docs/seal.md)
 - **OAuth with refresh.** The keyring holds the refresh token and mints access tokens, for Gmail, Drive and any OAuth 2 provider; Google accounts can also come from `gcloud`. [OAuth](docs/oauth.md) · [Google via gcloud](docs/google-gcloud.md)
@@ -137,6 +138,7 @@ Next: [turn on the dashboard](docs/dashboard.md), [install on a Mac](deploy/mac/
 | [Google via gcloud](docs/google-gcloud.md) | Personal and business Google accounts, renewal and recovery |
 | [Consent links](docs/consent-links.md) | One-time links for a person to connect their account |
 | [Apple](docs/apple.md) | Apple Ads, App Store Connect, Sign in with Apple, APNs |
+| [Bitfinex](docs/bitfinex.md) | Signed REST v2 calls (`bitfinex-hmac`), nonce, withdrawal refusal |
 | [Signing](docs/signing.md) | Ed25519 and minisign |
 | [Bitcoin](docs/bitcoin.md) | PSBT signing with imported keys (test networks and mainnet) |
 | [Seal](docs/seal.md) | Sealed names: encrypt, match, reveal to the owner, rotate and rewrap |

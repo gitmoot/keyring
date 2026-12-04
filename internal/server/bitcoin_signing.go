@@ -72,14 +72,20 @@ func BitcoinSpendPath(base string) string {
 }
 
 // refusedValues are the values of keys that policy.RefuseStoredKeys refuses
-// to send, with the error a call is refused with for one
-// (policy.ErrBitcoinKeyRefused, policy.ErrSealKeyRefused), nil when there
+// to send, and those that are in bitfinex, the APIKEY:SECRET values only
+// bitfinex-hmac services may use (policy.AccessList.BitfinexValues), with
+// the error a call is refused with for one (policy.ErrBitcoinKeyRefused,
+// policy.ErrSealKeyRefused, policy.ErrBitfinexKeyRefused), nil when there
 // are none; Swap finds them once per snapshot, so a call only looks its
 // values up.
-func refusedValues(keys map[string]string) map[string]error {
+func refusedValues(keys map[string]string, bitfinex map[string]bool) map[string]error {
 	var refused map[string]error
 	for _, value := range keys {
-		if err := policy.RefuseStoredKeys(value); err != nil {
+		err := policy.RefuseStoredKeys(value)
+		if err == nil && bitfinex[value] {
+			err = policy.ErrBitfinexKeyRefused
+		}
+		if err != nil {
 			if refused == nil {
 				refused = map[string]error{}
 			}
@@ -90,17 +96,19 @@ func refusedValues(keys map[string]string) map[string]error {
 }
 
 // sendsRefusedKey is the error to refuse a call with when svc would send a
-// value policy.RefuseStoredKeys refuses: key, a value of pool, or a value
-// it names (extra headers, OAuth client secret); nil when it would not. A
-// Bitcoin signing service uses its Bitcoin key and a seal service its seal
-// keys, without sending either.
+// value refusedValues holds: key, a value of pool, or a value it names
+// (extra headers, OAuth client secret); nil when it would not. A Bitcoin
+// signing service uses its Bitcoin key, a seal service its seal keys and a
+// bitfinex-hmac service its APIKEY:SECRET (its only key), without sending
+// any.
 func (s *snapshot) sendsRefusedKey(svc policy.Service, key string, pool []string) error {
 	if len(s.refusedValues) == 0 || svc.Auth == policy.AuthAESGCMSeal {
 		return nil
 	}
 	refused := func(value string) error {
 		err := s.refusedValues[value]
-		if errors.Is(err, policy.ErrBitcoinKeyRefused) && svc.Auth == policy.AuthBitcoinPSBTSign {
+		if errors.Is(err, policy.ErrBitcoinKeyRefused) && svc.Auth == policy.AuthBitcoinPSBTSign ||
+			errors.Is(err, policy.ErrBitfinexKeyRefused) && svc.Auth == policy.AuthBitfinex {
 			return nil
 		}
 		return err
@@ -381,6 +389,13 @@ func (h *Handler) serveBitcoin(w http.ResponseWriter, snap *snapshot, svc policy
 				fail(http.StatusServiceUnavailable, "bitcoin unavailable: no owner notification configured")
 				return
 			}
+			// Nor would a token holding a Bitfinex APIKEY:SECRET, which no
+			// notice ever sends (SendNotice).
+			if err := snap.config.RefuseNoticeToken(snap.keys, snap.config.Notify.TokenKey, nil); err != nil {
+				h.refund(role, service, access.DailyRequests, day)
+				fail(http.StatusServiceUnavailable, "bitcoin unavailable: "+err.Error())
+				return
+			}
 			if err := policy.CheckBitcoinMainnetGrant(access); err != nil {
 				h.refund(role, service, access.DailyRequests, day)
 				fail(http.StatusServiceUnavailable, "bitcoin grant unavailable: "+err.Error())
@@ -413,7 +428,7 @@ func (h *Handler) serveBitcoin(w http.ResponseWriter, snap *snapshot, svc policy
 		// the reply is written, which a slow client may hold up.
 		if mainnet {
 			b := rec.Bitcoin
-			h.notifyBitcoin(snap.config.Notify, snap.keys, role, service, fmt.Sprintf("keyring: mainnet signature by %s on %s: txid %s, %d sats external, fee %d sats, %s sat/vB",
+			h.notifyBitcoin(snap.config, snap.keys, role, service, fmt.Sprintf("keyring: mainnet signature by %s on %s: txid %s, %d sats external, fee %d sats, %s sat/vB",
 				role, service, b.Txid, b.ExternalSats, b.FeeSats, b.FeeRate()))
 		}
 	}

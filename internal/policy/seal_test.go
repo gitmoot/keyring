@@ -117,19 +117,19 @@ func TestSealValuesAndOwner(t *testing.T) {
 func TestSealKeyGuard(t *testing.T) {
 	k1, _ := seal.Generate()
 	keys := map[string]string{"NAMES.1": k1, "OPENROUTER_API_KEY": "sk-or-0123456789"}
-	if err := sealConfig().CheckStoredKeys(keys); err != nil {
+	if err := sealConfig().CheckStoredKeys(keys, ""); err != nil {
 		t.Fatalf("the seal service's own key: %v", err)
 	}
 	// A seal key sent by another service.
 	cfg := sealConfig()
-	err := cfg.CheckStoredKeys(map[string]string{"NAMES.1": k1, "OPENROUTER_API_KEY": k1})
+	err := cfg.CheckStoredKeys(map[string]string{"NAMES.1": k1, "OPENROUTER_API_KEY": k1}, "")
 	var refused *StoredKeyError
 	if !errors.As(err, &refused) || refused.Kind != KeyUseSeal || refused.Service != "openrouter" ||
 		err.Error() != "service openrouter: OPENROUTER_API_KEY is a seal key; it can only be used by its seal service" {
 		t.Fatalf("seal key on a bearer service: %v", err)
 	}
 	// A value under a seal service's key that the keyring did not generate.
-	err = cfg.CheckStoredKeys(map[string]string{"NAMES.1": k1, "NAMES.2": "pasted-secret", "OPENROUTER_API_KEY": "sk"})
+	err = cfg.CheckStoredKeys(map[string]string{"NAMES.1": k1, "NAMES.2": "pasted-secret", "OPENROUTER_API_KEY": "sk"}, "")
 	if !errors.As(err, &refused) || refused.Kind != KeyUseNotSeal || refused.Service != "names" || refused.Key != "NAMES.2" ||
 		!strings.Contains(err.Error(), "is not a seal key the keyring generated") {
 		t.Fatalf("pasted value on a seal service: %v", err)
@@ -157,7 +157,7 @@ func TestSealKeyNumberedValuesOnly(t *testing.T) {
 		if got := SealValues(svc, keys, nil); len(got) > 1 || len(got) == 1 && got[0] != "NAMES.1" {
 			t.Errorf("%s: SealValues = %v", name, got)
 		}
-		err := sealConfig().CheckStoredKeys(keys)
+		err := sealConfig().CheckStoredKeys(keys, "")
 		var refused *StoredKeyError
 		if !errors.As(err, &refused) || refused.Kind != KeyUseNotSeal || refused.Key == "NAMES.1" {
 			t.Errorf("%s: CheckStoredKeys = %v", name, err)

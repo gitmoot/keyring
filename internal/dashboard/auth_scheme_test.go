@@ -27,7 +27,7 @@ func TestConnectAndEditBearerScheme(t *testing.T) {
 	if svc.Scheme != "Key" {
 		t.Fatalf("pasted scheme not saved: %+v", svc)
 	}
-	if status, err := e.proxy.TestKey(context.Background(), svc, value); err != nil || status != http.StatusNoContent || got != "Key "+value {
+	if status, err := e.proxy.TestKey(context.Background(), e.proxy.Config(), map[string]string{svc.Key: value}, "higgsfield", nil); err != nil || status != http.StatusNoContent || got != "Key "+value {
 		scheme, _, _ := strings.Cut(got, " ")
 		t.Fatalf("test request: %d %v, Authorization scheme %q", status, err, scheme)
 	}

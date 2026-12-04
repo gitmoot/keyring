@@ -253,7 +253,7 @@ func TestAppStoreConnectKeyIsolationAndReload(t *testing.T) {
 	if got := signCall(h, "POST", "/appstoreconnect/", "", testToken).Code; got != 403 {
 		t.Fatalf("proxy escape status=%d", got)
 	}
-	if _, err := h.TestKey(context.Background(), svc, good); err == nil {
+	if _, err := testKeyValue(context.Background(), h, "appstoreconnect", good); err == nil {
 		t.Fatal("dashboard Test can expose ASC key")
 	}
 	if _, err := buildOutbound(context.Background(), svc, good, "POST", "/", "", http.Header{}, http.NoBody, 0); err == nil {

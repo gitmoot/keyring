@@ -95,13 +95,18 @@ func (s *State) config(auditName string, container bool) (*policy.Config, error)
 	}
 	// Every mainnet signature must notify the owner, and an instance has
 	// no trusted channel to do it (#187). Seal services reveal to the
-	// owner's dashboard inbox, which only host mode serves (#221).
+	// owner's dashboard inbox, which only host mode serves (#221). A
+	// Bitfinex key's nonce must only ever grow, which one process numbering
+	// every call guarantees and instances sharing a key could not (#234).
 	for name, svc := range s.Services {
 		if svc.BitcoinMainnet() {
 			return nil, fmt.Errorf("service %s: mainnet Bitcoin signing is not available in instance mode (no owner notification channel)", name)
 		}
 		if svc.Auth == policy.AuthAESGCMSeal {
 			return nil, fmt.Errorf("service %s: aes-gcm-seal services are not available in instance mode (host mode only)", name)
+		}
+		if svc.Auth == policy.AuthBitfinex {
+			return nil, fmt.Errorf("service %s: bitfinex-hmac services are not available in instance mode (host mode only)", name)
 		}
 	}
 	// Nor does it hold a seal key, checked on every state it commits, one

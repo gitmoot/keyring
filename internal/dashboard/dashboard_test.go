@@ -244,7 +244,7 @@ func TestConnectTakesSettingsPastedFromAnAgent(t *testing.T) {
 	if svc.Key != "ACME_KEY" || svc.Auth != "header" || svc.Header != "X-Acme-Key" || svc.Base != up.URL {
 		t.Fatalf("service from pasted settings: %+v", svc)
 	}
-	if status, err := e.proxy.TestKey(context.Background(), svc, "sk-acme-0123456789"); err != nil || status != http.StatusNoContent {
+	if status, err := e.proxy.TestKey(context.Background(), e.proxy.Config(), map[string]string{svc.Key: "sk-acme-0123456789"}, "acme", nil); err != nil || status != http.StatusNoContent {
 		t.Fatalf("owner-pasted service cannot reach configured upstream: %d %v", status, err)
 	}
 	for _, role := range e.proxy.Config().Roles {

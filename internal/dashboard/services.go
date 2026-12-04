@@ -150,10 +150,7 @@ func (b *Backend) renderService(w http.ResponseWriter, sid string, status int, f
 		}
 		secretStored = stored[svc.OAuth2.ClientSecretKey]
 	}
-	method := svc.TestMethod
-	if method == "" {
-		method = http.MethodGet
-	}
+	method := svc.TestRequestMethod()
 	sentAs := "" // from the stored service, never a refused edit
 	if svc.Auth == policy.AuthBearer {
 		sentAs = svc.AuthorizationScheme()

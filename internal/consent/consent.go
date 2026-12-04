@@ -518,9 +518,12 @@ func (s *Server) deleteOAuthKey(w http.ResponseWriter, r *http.Request, name str
 	}
 	result := map[string]any{"deleted": stored, "key": svc.Key}
 	if stored && svc.OAuth2.RevokeURL != "" {
-		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
-		revokeErr := s.revoke(ctx, *svc.OAuth2, value, keys[svc.OAuth2.ClientSecretKey])
-		cancel()
+		revokeErr := s.refuseBitfinex(keys, value, keys[svc.OAuth2.ClientSecretKey])
+		if revokeErr == nil {
+			ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+			revokeErr = s.revoke(ctx, *svc.OAuth2, value, keys[svc.OAuth2.ClientSecretKey])
+			cancel()
+		}
 		result["revoked"] = revokeErr == nil
 		if revokeErr != nil {
 			result["revoke_error"] = revokeErr.Error()
@@ -528,6 +531,19 @@ func (s *Server) deleteOAuthKey(w http.ResponseWriter, r *http.Request, name str
 	}
 	s.writeAudit("key_deleted", map[string]any{"service": name, "key": svc.Key, "revoked": result["revoked"]})
 	writeJSON(w, http.StatusOK, result)
+}
+
+// refuseBitfinex is policy.ErrBitfinexKeyRefused when one of values is the
+// APIKEY:SECRET of a bitfinex-hmac service (policy.AccessList.BitfinexValues
+// of keys): it is never sent to an OAuth provider (#235).
+func (s *Server) refuseBitfinex(keys map[string]string, values ...string) error {
+	bitfinex := s.config().BitfinexValues(keys)
+	for _, v := range values {
+		if bitfinex[v] {
+			return policy.ErrBitfinexKeyRefused
+		}
+	}
+	return nil
 }
 
 // revoke tells the provider a refresh token is no longer used (RFC 7009).
@@ -879,9 +895,12 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request, public *url.UR
 			return
 		}
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-	refresh, email, err := s.exchange(ctx, f.oauth, code, f.verifier, callbackURL(public), secret, f.workspace != nil)
-	cancel()
+	var refresh, email string
+	if err = s.refuseBitfinex(keys, secret); err == nil {
+		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		refresh, email, err = s.exchange(ctx, f.oauth, code, f.verifier, callbackURL(public), secret, f.workspace != nil)
+		cancel()
+	}
 	if err != nil {
 		s.writeAudit("connect_failed", map[string]any{"service": f.service, "reason": err.Error()})
 		render(w, http.StatusBadGateway, pageData{Service: f.service, Message: "Connecting failed: " + err.Error() + ". Ask for a new link."})

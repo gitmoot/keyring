@@ -10,6 +10,7 @@ keyring instance --admin-listen 127.0.0.1:7720 --admin-token-sha256 <hex> [--sta
 - Everything the instance knows is one **sealed state**: network settings, services, roles (token hashes only), consent settings and key values. It is encrypted with AES-256-GCM and bound to the instance id. The 32-byte data key comes from the supervisor with `create`, `unlock` or `rotate`, and the keyring never writes it anywhere. With `--state` the sealed state is kept in that file (mode 600). Without it, the state lives only in memory and the supervisor stores it from `GET /state`.
 - Every change is validated like the access file, and any new listener must be able to bind. Only then is the state sealed, written and applied; a refused change leaves everything as it was. Each change increases `version` by 1.
 - Seal services (`"auth": "aes-gcm-seal"`) run in host mode only: a change that adds one is refused, and so is any key value holding a seal key (`keyring-seal-v1:…`). See [seal.md](seal.md).
+- Bitfinex services (`"auth": "bitfinex-hmac"`) run in host mode only, and a change that adds one is refused. One `keyring serve` process sends a key's calls one at a time and saves each key's last nonce next to its store, so a key's nonce only ever grows. Instances holding the same key would race each other's nonces. See [bitfinex.md](bitfinex.md).
 - The audit log (`--audit`, or stdout) takes one JSON line per proxied call and per admin change. It never contains a key value, token or data key.
 - With no `create` or `unlock`, the instance serves only its admin API.
 

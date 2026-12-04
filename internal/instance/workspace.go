@@ -134,7 +134,7 @@ func (s *State) validateWorkspace(container bool) error {
 // key holds one, which the Workspace services send though no service names
 // it, by ID. An instance never holds a seal key (refuseSealValue).
 func (s *State) storedKeyUses(cfg *policy.Config) []policy.StoredKeyError {
-	uses := cfg.StoredKeyUses(s.Keys)
+	uses := cfg.StoredKeyUses(s.Keys, cfg.NotifyTokenKey())
 	for _, id := range slices.Sorted(maps.Keys(s.WorkspaceAccounts)) {
 		if a := s.WorkspaceAccounts[id]; bitcoin.IsKey(s.Keys[a.Key]) {
 			uses = append(uses, policy.StoredKeyError{Account: a.Alias, Key: a.Key})
