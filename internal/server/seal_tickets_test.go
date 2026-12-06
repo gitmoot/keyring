@@ -429,6 +429,169 @@ func TestSealAddRevealDoubleFailureMarksTicketConsumed(t *testing.T) {
 	}
 }
 
+func TestSealDoubleFailureMarkDoneBeforeRestartPersistsTicket(t *testing.T) {
+	k1, _ := seal.Generate()
+	keys := map[string]string{"NAMES.1": k1, "API_KEY": "sk"}
+	cfg := sealConfig(t, sealAll)
+	h, _, dir := sealHandler(t, cfg, keys)
+	s := sealEncrypt(t, h, "Ada", "a")
+
+	var revealWrites int
+	h.seal.writeState = func(path string, v any) error {
+		if path == h.seal.revealsPath {
+			revealWrites++
+			if revealWrites == 2 {
+				return errors.New("injected inbox restore failure")
+			}
+		}
+		return writeSealState(path, v)
+	}
+	h.seal.appendTicket = func(path, day string, digest [32]byte) error {
+		return errors.New("injected ticket append failure")
+	}
+
+	w := sealPost(h, "reveal", map[string]string{
+		"ct": s.CT, "nonce": s.Nonce, "key_id": s.KeyID, "aad": "a",
+		"purpose": "rights_request", "ticket": "DOUBLE-DONE-1",
+	})
+	if w.Code != 503 {
+		t.Fatalf("double failure = %d %s, want 503", w.Code, w.Body)
+	}
+	reveals := sealReveals(t, h, "names")
+	if len(reveals) != 1 {
+		t.Fatalf("expected 1 retained reveal, got %+v", reveals)
+	}
+	id := reveals[0].ID
+
+	// Restore inbox writes, keep ticket append failing: removal must be refused
+	// and ticketed calls must return 503 while unticketed calls keep working.
+	h.seal.writeState = nil
+	if err := h.SealRevealDone("names", id); !errors.Is(err, errSealTicketsUnavailable) {
+		t.Fatalf("SealRevealDone while append fails = %v, want errSealTicketsUnavailable", err)
+	}
+	if err := h.DropSealReveals("names"); !errors.Is(err, errSealTicketsUnavailable) {
+		t.Fatalf("DropSealReveals while append fails = %v, want errSealTicketsUnavailable", err)
+	}
+	if got := sealReveals(t, h, "names"); len(got) != 1 || got[0].ID != id {
+		t.Fatalf("reveal was removed despite failed ticket append: %+v", got)
+	}
+	if w := sealPost(h, "encrypt", map[string]string{"plaintext": "Ada", "aad": "a", "ticket": "OTHER-1"}); w.Code != 503 || !strings.Contains(w.Body.String(), "seal tickets unavailable") {
+		t.Fatalf("ticketed encrypt while untrusted = %d %s, want 503", w.Code, w.Body)
+	}
+	_ = sealEncrypt(t, h, "Ada", "a") // unticketed call on non-requiring grant keeps working
+
+	// Once ticket append works again, Mark Done persists the ticket and succeeds.
+	h.seal.appendTicket = nil
+	if err := h.SealRevealDone("names", id); err != nil {
+		t.Fatalf("SealRevealDone after append recovery: %v", err)
+	}
+	if got := sealReveals(t, h, "names"); len(got) != 0 {
+		t.Fatalf("reveal still present after Mark Done: %+v", got)
+	}
+
+	// After restart, retrying with the same ticket must still be refused with 409.
+	h.CloseSeal()
+	h2 := New(cfg, keys, &bytes.Buffer{})
+	if err := h2.OpenSeal(filepath.Join(dir, "keys.json")); err != nil {
+		t.Fatalf("reopen seal: %v", err)
+	}
+	t.Cleanup(h2.CloseSeal)
+	h2.ServeSealInbox()
+	w = sealPost(h2, "reveal", map[string]string{
+		"ct": s.CT, "nonce": s.Nonce, "key_id": s.KeyID, "aad": "a",
+		"purpose": "rights_request", "ticket": "DOUBLE-DONE-1",
+	})
+	if w.Code != 409 || !strings.Contains(w.Body.String(), "ticket already used") {
+		t.Fatalf("retry after Mark Done + restart = %d %s, want 409 ticket already used", w.Code, w.Body)
+	}
+}
+
+func TestSealOpenSealUnwritableTicketsLogMarksUntrusted(t *testing.T) {
+	k1, _ := seal.Generate()
+	keys := map[string]string{"NAMES.1": k1, "API_KEY": "sk"}
+	cfg := sealConfig(t, sealAll)
+	h, _, dir := sealHandler(t, cfg, keys)
+	base := filepath.Join(dir, "keys.json")
+	s := sealEncrypt(t, h, "Ada", "a")
+
+	// Create a retained reveal whose ticket is missing from the tickets log.
+	var revealWrites int
+	h.seal.writeState = func(path string, v any) error {
+		if path == h.seal.revealsPath {
+			revealWrites++
+			if revealWrites == 2 {
+				return errors.New("injected inbox restore failure")
+			}
+		}
+		return writeSealState(path, v)
+	}
+	h.seal.appendTicket = func(path, day string, digest [32]byte) error {
+		return errors.New("injected ticket append failure")
+	}
+	if w := sealPost(h, "reveal", map[string]string{
+		"ct": s.CT, "nonce": s.Nonce, "key_id": s.KeyID, "aad": "a",
+		"purpose": "rights_request", "ticket": "REOPEN-UNWRITABLE-1",
+	}); w.Code != 503 {
+		t.Fatalf("setup double failure = %d %s, want 503", w.Code, w.Body)
+	}
+	id := sealReveals(t, h, "names")[0].ID
+	h.CloseSeal()
+
+	// Reopen with a readable (empty/absent) but unwritable tickets log.
+	var logs bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(origOut) })
+
+	h2 := New(cfg, keys, &bytes.Buffer{})
+	t.Cleanup(h2.CloseSeal)
+	h2.ServeSealInbox()
+	h2.seal.appendTicket = func(path, day string, digest [32]byte) error {
+		return errors.New("injected unwritable tickets log")
+	}
+	if err := h2.OpenSeal(base); err == nil {
+		t.Fatal("OpenSeal returned nil when reveal ticket recovery append failed")
+	}
+	if !strings.Contains(logs.String(), "injected unwritable tickets log") {
+		t.Fatalf("OpenSeal did not log ticket recovery failure: %q", logs.String())
+	}
+
+	// Ticketed calls must return 503; unticketed calls on non-requiring grants keep working.
+	if w := sealPost(h2, "encrypt", map[string]string{"plaintext": "Ada", "aad": "a", "ticket": "ANY-1"}); w.Code != 503 || !strings.Contains(w.Body.String(), "seal tickets unavailable") {
+		t.Fatalf("ticketed call on untrusted log = %d %s, want 503", w.Code, w.Body)
+	}
+	_ = sealEncrypt(t, h2, "Ada", "a")
+
+	// Mark Done while still unwritable must be refused and leave the reveal intact.
+	if err := h2.SealRevealDone("names", id); !errors.Is(err, errSealTicketsUnavailable) {
+		t.Fatalf("SealRevealDone while unwritable = %v, want errSealTicketsUnavailable", err)
+	}
+	if got := sealReveals(t, h2, "names"); len(got) != 1 || got[0].ID != id {
+		t.Fatalf("reveal removed while tickets log unwritable: %+v", got)
+	}
+
+	// Restore writes; owner marks done (persists ticket digest first), then restart.
+	h2.seal.appendTicket = nil
+	if err := h2.SealRevealDone("names", id); err != nil {
+		t.Fatalf("SealRevealDone after restoring writes: %v", err)
+	}
+	h2.CloseSeal()
+
+	h3 := New(cfg, keys, &bytes.Buffer{})
+	if err := h3.OpenSeal(base); err != nil {
+		t.Fatalf("third OpenSeal: %v", err)
+	}
+	t.Cleanup(h3.CloseSeal)
+	h3.ServeSealInbox()
+	w := sealPost(h3, "reveal", map[string]string{
+		"ct": s.CT, "nonce": s.Nonce, "key_id": s.KeyID, "aad": "a",
+		"purpose": "rights_request", "ticket": "REOPEN-UNWRITABLE-1",
+	})
+	if w.Code != 409 || !strings.Contains(w.Body.String(), "ticket already used") {
+		t.Fatalf("retry after reopen + Mark Done + restart = %d %s, want 409 ticket already used", w.Code, w.Body)
+	}
+}
+
 func TestSealRequireTicketEnforcement(t *testing.T) {
 	k1, _ := seal.Generate()
 	grant := policy.Access{

@@ -29,7 +29,28 @@ const (
 	MaxPending  = 20
 	maxServices = 30
 	maxNote     = 300
+
+	// ErrorCodeAgentExists is the stable machine code when a request supplies a
+	// token fingerprint for a role that already exists.
+	ErrorCodeAgentExists = "agent_exists"
 )
+
+// CodedError carries a stable machine refusal code alongside its human text.
+type CodedError struct {
+	Code string
+	Msg  string
+}
+
+func (e *CodedError) Error() string { return e.Msg }
+
+// ErrorCode returns the stable machine code of err, or "" if none.
+func ErrorCode(err error) string {
+	var ce *CodedError
+	if errors.As(err, &ce) {
+		return ce.Code
+	}
+	return ""
+}
 
 var fingerprint = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
@@ -188,9 +209,9 @@ func Check(r Request, access policy.AccessList) error {
 	switch {
 	case exists && r.Fingerprint != "":
 		if existing.TokenSHA256 == r.Fingerprint {
-			return fmt.Errorf("agent %s already exists; a request cannot change its token", r.Role)
+			return &CodedError{Code: ErrorCodeAgentExists, Msg: fmt.Sprintf("agent %s already exists; a request cannot change its token", r.Role)}
 		}
-		return fmt.Errorf("agent %s exists with a different token fingerprint; a request cannot change its token", r.Role)
+		return &CodedError{Code: ErrorCodeAgentExists, Msg: fmt.Sprintf("agent %s exists with a different token fingerprint; a request cannot change its token", r.Role)}
 	case !exists && !fingerprint.MatchString(r.Fingerprint):
 		return fmt.Errorf("new agent %s needs its token's sha256 (64 lowercase hex characters, from keyring new-token)", r.Role)
 	}

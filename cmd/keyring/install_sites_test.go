@@ -319,6 +319,12 @@ func TestInstallKeepsOtherCaddySites(t *testing.T) {
 		if err == nil {
 			t.Fatalf("mktemp %s failing did not stop the install:\n%s", failing, out)
 		}
+		if !strings.Contains(out, "failed to create temporary files for Caddy import probe") {
+			t.Fatalf("mktemp %s failing did not report setup error:\n%s", failing, out)
+		}
+		if strings.Contains(out, "put it on one line") {
+			t.Fatalf("mktemp %s failing misleadingly told operator to rewrite import:\n%s", failing, out)
+		}
 		for _, pattern := range []string{"Caddyfile.candidate.*", "Caddyfile.probe.*", "probe-site.*", "probe-empty.*"} {
 			left, _ := filepath.Glob(filepath.Join(web, pattern))
 			for _, f := range left {
@@ -345,6 +351,12 @@ func TestInstallProbeHostFailureStops(t *testing.T) {
 	out, err := runCaddyfileBlockAfter(t, web, "ok", "tr() { return 7; }")
 	if err == nil {
 		t.Fatalf("failing tr in probe host generation did not stop install:\n%s", out)
+	}
+	if !strings.Contains(out, "failed to generate probe host suffix") {
+		t.Fatalf("probe host failure did not report its own error:\n%s", out)
+	}
+	if strings.Contains(out, "put it on one line") {
+		t.Fatalf("probe host failure misleadingly told operator to rewrite import:\n%s", out)
 	}
 	if after, _ := os.ReadFile(filepath.Join(web, "Caddyfile")); string(after) != orig {
 		t.Fatalf("Caddyfile changed after probe host failure:\n%s", after)

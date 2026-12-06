@@ -543,22 +543,32 @@ func (b *Backend) rowsOf(keys map[string]string) ([]keyRow, error) {
 	}
 	cfg := b.Proxy.Config()
 	usage := b.Proxy.Usage()
-	has := keyNamesOf(cfg, keys, "")
 	// One row per key: MODAL.id and MODAL.secret are the parts of MODAL.
-	byBase := map[string]map[string]bool{}
+	type keyGroup struct {
+		baseStored bool
+		parts      []keyPart
+	}
+	byBase := map[string]*keyGroup{}
 	var bases []string
-	for full, ok := range has {
-		base, _ := store.SplitPart(full)
-		if byBase[base] == nil {
-			byBase[base] = map[string]bool{}
+	visitKeyNames(cfg, keys, nil, func(full, base, part string, stored bool) {
+		g := byBase[base]
+		if g == nil {
+			g = &keyGroup{}
+			byBase[base] = g
 			bases = append(bases, base)
 		}
-		byBase[base][full] = ok
-	}
+		if part == "" {
+			g.baseStored = stored
+			return
+		}
+		g.parts = append(g.parts, keyPart{Name: part, Full: full, HasValue: stored})
+	})
 	slices.Sort(bases)
 	rows := make([]keyRow, 0, len(bases))
 	for _, name := range bases {
-		row := keyRow{Name: name, HasValue: has[name], Parts: partsFor(byBase[name], meta[name]), baseStored: has[name], Label: meta[name].label("")}
+		g := byBase[name]
+		orderParts(g.parts, meta[name])
+		row := keyRow{Name: name, HasValue: g.baseStored, Parts: g.parts, baseStored: g.baseStored, Label: meta[name].label("")}
 		row.AnyValue = row.HasValue
 		named := false // a named value is stored (MODAL.id)
 		for _, p := range row.Parts {
@@ -572,7 +582,7 @@ func (b *Backend) rowsOf(keys map[string]string) ([]keyRow, error) {
 			// the key's one plain value while it has no named ones; a value
 			// under the bare name next to named ones is not sent
 			// (policy.PoolMembers).
-			row.HasValue = named || len(row.Parts) == 0 && has[name]
+			row.HasValue = named || len(row.Parts) == 0 && g.baseStored
 		case len(row.Parts) > 0:
 			row.HasValue = true
 			for _, p := range row.Parts {
@@ -651,66 +661,53 @@ func (b *Backend) rowsOf(keys map[string]string) ([]keyRow, error) {
 	return rows, nil
 }
 
-// visitKeyNames calls fn for every stored key name (stored=true) and every
-// service-referenced key name not already stored (stored=false) whose base
-// satisfies keep (or all bases when keep is nil).
-func visitKeyNames(cfg *policy.Config, keys map[string]string, keep func(base string) bool, fn func(name, base string, stored bool)) {
+// visitKeyNames calls fn once for every stored key name (stored=true) and
+// every service-referenced key name not already stored (stored=false) whose
+// base satisfies keep (or all bases when keep is nil). Referenced names are
+// deduplicated in the pass.
+func visitKeyNames(cfg *policy.Config, keys map[string]string, keep func(base string) bool, fn func(name, base, part string, stored bool)) {
 	for name := range keys {
-		base, _ := store.SplitPart(name)
+		base, part := store.SplitPart(name)
 		if keep == nil || keep(base) {
-			fn(name, base, true)
+			fn(name, base, part, true)
 		}
 	}
+	var seen map[string]bool
 	for _, svc := range cfg.Services {
 		for _, kn := range svc.KeyNames() {
 			if _, stored := keys[kn]; stored {
 				continue
 			}
-			base, _ := store.SplitPart(kn)
-			if keep == nil || keep(base) {
-				fn(kn, base, false)
+			base, part := store.SplitPart(kn)
+			if keep != nil && !keep(base) {
+				continue
 			}
+			if seen == nil {
+				seen = map[string]bool{}
+			}
+			if seen[kn] {
+				continue
+			}
+			seen[kn] = true
+			fn(kn, base, part, false)
 		}
 	}
 }
 
-// keyNamesOf is every name the keys table shows, of key base alone unless
-// base is "": each stored name (true) and each name a service sends that
-// has no value (false).
-func keyNamesOf(cfg *policy.Config, keys map[string]string, base string) map[string]bool {
-	var keep func(string) bool
-	if base != "" {
-		keep = func(b string) bool { return b == base }
-	}
-	has := map[string]bool{}
-	visitKeyNames(cfg, keys, keep, func(name, _ string, stored bool) {
-		if !has[name] {
-			has[name] = stored
-		}
-	})
-	return has
-}
-
-// partsFor turns one base key's names in has into its parts (MODAL.id and
-// MODAL.secret are the parts of MODAL), in its list order from m.
-func partsFor(has map[string]bool, m KeyMeta) []keyPart {
-	var parts []keyPart
-	for _, full := range slices.Sorted(maps.Keys(has)) {
-		if _, part := store.SplitPart(full); part != "" {
-			parts = append(parts, keyPart{Name: part, Full: full, HasValue: has[full]})
-		}
-	}
-	orderParts(parts, m)
-	return parts
-}
-
-// keyParts is what rowsOf gives key name's row as Parts, by the same rules
-// (keyNamesOf, partsFor) without the rest of the row: its values stored
-// under a part and those a service names, in its list order m, and whether
-// a value is stored under the bare name.
+// keyParts is what rowsOf gives key name's row as Parts, by the same
+// traversal without the rest of the row: its values stored under a part and
+// those a service names, in its list order m, and whether a value is stored
+// under the bare name.
 func keyParts(cfg *policy.Config, keys map[string]string, name string, m KeyMeta) (parts []keyPart, baseStored bool) {
-	has := keyNamesOf(cfg, keys, name)
-	return partsFor(has, m), has[name]
+	visitKeyNames(cfg, keys, func(b string) bool { return b == name }, func(full, _, part string, stored bool) {
+		if part == "" {
+			baseStored = stored
+			return
+		}
+		parts = append(parts, keyPart{Name: part, Full: full, HasValue: stored})
+	})
+	orderParts(parts, m)
+	return parts, baseStored
 }
 
 // poolsKey reports whether a key_pool service sends the values of key.

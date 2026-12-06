@@ -244,7 +244,14 @@ twice, bad permissions, or a malformed ticket line), keyring leaves it as it
 is and refuses the affected calls — capped ops, reveals, or ticketed calls
 (`seal tickets unavailable`) — with 503 until you fix it. Unticketed calls on
 grants without `seal_require_ticket` keep working if only the tickets log is
-unavailable. A call's `daily_requests` and its seal cap are charged together,
+unavailable. If a waiting reveal's consumed ticket could not be appended to
+`<store>.seal-tickets.log` (after a failed reveal rollback or on startup),
+keyring marks the tickets subsystem untrusted (ticketed calls return 503
+`seal tickets unavailable`, while unticketed calls on non-requiring grants
+keep working) and refuses to remove that reveal (Mark Done, orphan cleanup,
+service removal or expiry) until its ticket digest is durably appended to the
+log; trust is restored once a later ticketed call or reveal removal succeeds
+in appending all pending digests. A call's `daily_requests` and its seal cap are charged together,
 on one UTC day, and a call that gives its `daily_requests` back gives it back
 on that day. A call that read the clock just before midnight, charged after
 one of the next day, counts on that next day: the counts never go back a day.

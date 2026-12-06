@@ -518,6 +518,7 @@ type sealBook struct {
 	counts                                                    map[[3]string]int
 	reveals                                                   []SealReveal
 	seenTickets                                               map[[32]byte]string
+	unpersistedTickets                                        map[[32]byte]string
 	pendingTickets                                            map[[32]byte]chan struct{}
 	// closed is set by CloseSeal: no seal state file is written after it.
 	// stop ends the pruner OpenSeal starts.
@@ -654,6 +655,9 @@ func (h *Handler) DropSealReveals(service string) error {
 		return nil
 	}
 	if err := b.setReveals(slices.DeleteFunc(slices.Clone(b.reveals), of)); err != nil {
+		if errors.Is(err, errSealTicketsUnavailable) {
+			return errSealTicketsUnavailable
+		}
 		return errors.New("the reveals file could not be saved")
 	}
 	return nil
@@ -701,6 +705,7 @@ func (h *Handler) OpenSeal(base string) error {
 	b.countsPath, b.revealsPath, b.ticketsPath = SealCountsPath(base), SealRevealsPath(base), SealTicketsPath(base)
 	b.countsUnavailable, b.revealsUnavailable, b.ticketsUnavailable = true, true, true
 	b.revealsWhy = errors.New("seal reveals file not opened")
+	b.unpersistedTickets = nil
 	var errs []error
 	var counts sealCountsFile
 	if found, err := readSealState(b.countsPath, "seal counts", &counts); err != nil {
@@ -725,12 +730,6 @@ func (h *Handler) OpenSeal(base string) error {
 		errs = append(errs, b.revealsWhy)
 	} else {
 		b.revealsUnavailable, b.revealsWhy, b.reveals = false, nil, reveals.Reveals
-		// Nothing older than sealRevealDays stays on disk.
-		if kept, dropped := unexpired(b.reveals, h.now()); dropped {
-			if err := b.setReveals(kept); err != nil {
-				errs = append(errs, errors.New("seal reveals file: expired reveals could not be removed"))
-			}
-		}
 	}
 	if all, kept, pruned, err := loadSealTickets(b.ticketsPath, h.now()); err != nil {
 		errs = append(errs, err)
@@ -751,6 +750,7 @@ func (h *Handler) OpenSeal(base string) error {
 		}
 	}
 	if !b.revealsUnavailable && !b.ticketsUnavailable {
+		var repairFailed bool
 		for _, rev := range b.reveals {
 			if rev.Service == "" || rev.Ticket == "" {
 				continue
@@ -767,8 +767,24 @@ func (h *Handler) OpenSeal(base string) error {
 				b.seenTickets = map[[32]byte]string{}
 			}
 			b.seenTickets[digest] = day
-			if !b.closed {
-				_ = appendSealTicket(b.ticketsPath, day, digest)
+			if b.closed {
+				b.recordUnpersistedTicketLocked(digest, day)
+				repairFailed = true
+			} else if err := b.appendTicketFn()(b.ticketsPath, day, digest); err != nil {
+				b.recordUnpersistedTicketLocked(digest, day)
+				log.Printf("seal ticket recovery failed for %s: %v", rev.Service, err)
+				repairFailed = true
+			}
+		}
+		if repairFailed {
+			errs = append(errs, errors.New("seal tickets file: consumed reveal tickets could not be persisted"))
+		}
+	}
+	if !b.revealsUnavailable {
+		// Nothing older than sealRevealDays stays on disk once its ticket is durable.
+		if kept, dropped := unexpired(b.reveals, h.now()); dropped {
+			if err := b.setReveals(kept); err != nil {
+				errs = append(errs, errors.New("seal reveals file: expired reveals could not be removed"))
 			}
 		}
 	}
@@ -962,8 +978,22 @@ func unexpired(list []SealReveal, now time.Time) (kept []SealReveal, dropped boo
 // setReveals saves next as the reveals file, then keeps it as the
 // reveals: a failed save changes nothing, so a reveal dropped from next
 // (expired, done or of a removed service) stays until a save succeeds.
-// Callers hold b.mu.
+// Before any reveal entry is removed, its consumed-ticket digest must be
+// durably in the ticket log; otherwise the removal is refused. Callers
+// hold b.mu.
 func (b *sealBook) setReveals(next []SealReveal) error {
+	if b.revealsPath == "" || b.revealsUnavailable {
+		return errors.New("reveals need the reveals file on disk, which is unavailable")
+	}
+	if err := b.ensureRemovedTicketsPersistedLocked(next); err != nil {
+		return err
+	}
+	return b.writeRevealsLocked(next)
+}
+
+// writeRevealsLocked writes next to the reveals file and updates b.reveals on
+// success without checking removed-reveal ticket persistence. Callers hold b.mu.
+func (b *sealBook) writeRevealsLocked(next []SealReveal) error {
 	if b.revealsPath == "" || b.revealsUnavailable {
 		return errors.New("reveals need the reveals file on disk, which is unavailable")
 	}
@@ -974,6 +1004,41 @@ func (b *sealBook) setReveals(next []SealReveal) error {
 		return err
 	}
 	b.reveals = next
+	return nil
+}
+
+// ensureRemovedTicketsPersistedLocked ensures every reveal removed between
+// b.reveals and next has its consumed-ticket digest durably in the ticket log.
+// Callers hold b.mu.
+func (b *sealBook) ensureRemovedTicketsPersistedLocked(next []SealReveal) error {
+	if len(b.reveals) == 0 {
+		return nil
+	}
+	keptIDs := make(map[string]bool, len(next))
+	for _, r := range next {
+		if r.ID != "" {
+			keptIDs[r.ID] = true
+		}
+	}
+	for _, r := range b.reveals {
+		if r.ID != "" && keptIDs[r.ID] {
+			continue
+		}
+		if r.Service == "" || r.Ticket == "" {
+			continue
+		}
+		if b.closed || b.ticketsPath == "" || b.ticketsUnavailable {
+			return errSealTicketsUnavailable
+		}
+		digest := sealTicketDigest(r.Service, r.Ticket)
+		if day, pending := b.unpersistedTickets[digest]; pending {
+			if err := b.appendTicketFn()(b.ticketsPath, day, digest); err != nil {
+				log.Printf("seal ticket persist failed before reveal removal for %s: %v", r.Service, err)
+				return errSealTicketsUnavailable
+			}
+			delete(b.unpersistedTickets, digest)
+		}
+	}
 	return nil
 }
 
@@ -1003,8 +1068,8 @@ func (h *Handler) addReveal(reveal SealReveal, svcKey, keyVal string, digest [32
 	if b.revealsPath == "" || b.revealsUnavailable {
 		return errors.New("reveals need the reveals file on disk, which is unavailable")
 	}
-	if b.ticketsPath == "" || b.ticketsUnavailable || b.closed {
-		return errSealTicketsUnavailable
+	if err := b.ensureTicketsTrustedLocked(); err != nil {
+		return err
 	}
 	cur := h.snap.Load()
 	svc, ok := cur.config.Services[reveal.Service]
@@ -1021,11 +1086,15 @@ func (h *Handler) addReveal(reveal SealReveal, svcKey, keyVal string, digest [32
 		if errors.Is(err, errSealStateFull) {
 			return errRevealInboxFull
 		}
+		if errors.Is(err, errSealTicketsUnavailable) {
+			return errSealTicketsUnavailable
+		}
 		return errors.New("the reveal could not be saved")
 	}
 	if err := b.commitTicketLocked(digest, day); err != nil {
-		if restoreErr := b.setReveals(prev); restoreErr != nil {
+		if restoreErr := b.writeRevealsLocked(prev); restoreErr != nil {
 			b.markTicketSeenLocked(digest, day)
+			b.recordUnpersistedTicketLocked(digest, day)
 			log.Printf("seal reveal rollback failed for %s: %v", reveal.Service, restoreErr)
 			return err
 		}
@@ -1045,9 +1114,9 @@ func (h *Handler) reserveSealTicket(digest [32]byte) (release func(), status int
 	b := &h.seal
 	for {
 		b.mu.Lock()
-		if b.ticketsPath == "" || b.ticketsUnavailable || b.closed {
+		if err := b.ensureTicketsTrustedLocked(); err != nil {
 			b.mu.Unlock()
-			return nil, http.StatusServiceUnavailable, errSealTicketsUnavailable.Error(), "tickets-unavailable"
+			return nil, http.StatusServiceUnavailable, err.Error(), "tickets-unavailable"
 		}
 		if _, used := b.seenTickets[digest]; used {
 			b.mu.Unlock()
@@ -1087,17 +1156,52 @@ func (h *Handler) commitSealTicket(digest [32]byte, day string) error {
 	return b.commitTicketLocked(digest, day)
 }
 
-// commitTicketLocked appends digest to the tickets log and marks it seen.
+// appendTicketFn returns the ticket-log append function (or test hook).
 // Callers hold b.mu.
-func (b *sealBook) commitTicketLocked(digest [32]byte, day string) error {
+func (b *sealBook) appendTicketFn() func(path, day string, digest [32]byte) error {
+	if b.appendTicket != nil {
+		return b.appendTicket
+	}
+	return appendSealTicket
+}
+
+// recordUnpersistedTicketLocked marks digest as present in b.reveals but not
+// yet durably appended to b.ticketsPath. Callers hold b.mu.
+func (b *sealBook) recordUnpersistedTicketLocked(digest [32]byte, day string) {
+	if b.unpersistedTickets == nil {
+		b.unpersistedTickets = map[[32]byte]string{}
+	}
+	b.unpersistedTickets[digest] = day
+}
+
+// ensureTicketsTrustedLocked checks that the ticket log is available and tries
+// to append any unpersisted reveal ticket digests. While any digest remains
+// unpersisted, the ticket subsystem stays untrusted (503). Callers hold b.mu.
+func (b *sealBook) ensureTicketsTrustedLocked() error {
 	if b.closed || b.ticketsPath == "" || b.ticketsUnavailable {
 		return errSealTicketsUnavailable
 	}
-	appendFn := appendSealTicket
-	if b.appendTicket != nil {
-		appendFn = b.appendTicket
+	if len(b.unpersistedTickets) == 0 {
+		return nil
 	}
-	if err := appendFn(b.ticketsPath, day, digest); err != nil {
+	appendFn := b.appendTicketFn()
+	for digest, day := range b.unpersistedTickets {
+		if err := appendFn(b.ticketsPath, day, digest); err != nil {
+			log.Printf("seal ticket repair failed: %v", err)
+			return errSealTicketsUnavailable
+		}
+		delete(b.unpersistedTickets, digest)
+	}
+	return nil
+}
+
+// commitTicketLocked appends digest to the tickets log and marks it seen.
+// Callers hold b.mu.
+func (b *sealBook) commitTicketLocked(digest [32]byte, day string) error {
+	if err := b.ensureTicketsTrustedLocked(); err != nil {
+		return err
+	}
+	if err := b.appendTicketFn()(b.ticketsPath, day, digest); err != nil {
 		return errSealTicketsUnavailable
 	}
 	b.markTicketSeenLocked(digest, day)
@@ -1349,6 +1453,9 @@ func (h *Handler) SealRevealDone(service, id string) error {
 	}
 	next, _ := unexpired(slices.Delete(slices.Clone(b.reveals), i, i+1), h.now())
 	if err := b.setReveals(next); err != nil {
+		if errors.Is(err, errSealTicketsUnavailable) {
+			return errSealTicketsUnavailable
+		}
 		return errors.New("the reveals file could not be saved")
 	}
 	return nil

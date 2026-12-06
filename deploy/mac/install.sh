@@ -413,16 +413,28 @@ if [ -n "$WANT_WEB" ]; then
 		if [ -z "$PROBE_HOST" ]; then
 			PROBE=$(mktemp "$WEB/Caddyfile.probe.XXXXXX") &&
 				PROBE_SITE=$(mktemp "$WEB/probe-site.XXXXXX") &&
-				PROBE_EMPTY=$(mktemp "$WEB/probe-empty.XXXXXX") || return 1
+				PROBE_EMPTY=$(mktemp "$WEB/probe-empty.XXXXXX") || {
+					echo "ERROR: failed to create temporary files for Caddy import probe; install.sh changed nothing" >&2
+					return 2
+				}
 			# A host only this run knows, so nothing else in Caddy's config matches.
-			probe_suffix=$(printf '%s' "${PROBE_SITE##*.}" | tr 'A-Z' 'a-z') || return 1
-			[ -n "$probe_suffix" ] || return 1
+			probe_suffix=$(printf '%s' "${PROBE_SITE##*.}" | tr 'A-Z' 'a-z') || {
+				echo "ERROR: failed to generate probe host suffix for Caddy import probe; install.sh changed nothing" >&2
+				return 2
+			}
+			[ -n "$probe_suffix" ] || {
+				echo "ERROR: generated empty probe host suffix for Caddy import probe; install.sh changed nothing" >&2
+				return 2
+			}
 			PROBE_HOST="probe-$probe_suffix.invalid"
 		fi
 		printf 'https://%s {\n\trespond probe\n}\n' "$PROBE_HOST" >"$PROBE_SITE" &&
 			printf 'import "%s"%s\nimport "%s"\n' "$PROBE_EMPTY" "$1" "$PROBE_SITE" >"$PROBE" &&
 			chown "root:$WEB_NAME" "$PROBE" "$PROBE_SITE" "$PROBE_EMPTY" &&
-			chmod 640 "$PROBE" "$PROBE_SITE" "$PROBE_EMPTY" || return 1
+			chmod 640 "$PROBE" "$PROBE_SITE" "$PROBE_EMPTY" || {
+				echo "ERROR: failed to prepare Caddy import probe files; install.sh changed nothing" >&2
+				return 2
+			}
 		sudo -u "$WEB_NAME" env HOME="$WEB/data" "$WEB_BIN" adapt --config "$PROBE" --adapter caddyfile 2>/dev/null |
 			grep -qF "\"host\":[\"$PROBE_HOST\"]"
 	}
@@ -442,8 +454,12 @@ if [ -n "$WANT_WEB" ]; then
 		case "$NL$KEEP" in *"$NL$site$TAB$args$NL"*) continue ;; esac
 		# A regular file (not a link) owned by root, directly in $WEB.
 		if [ -n "$(find "$WEB/$site" -prune -type f -user 0 2>/dev/null)" ]; then
-			if ! ends_on_line "$args"; then
+			rc=0
+			ends_on_line "$args" || rc=$?
+			if [ "$rc" -eq 1 ]; then
 				echo "ERROR: Caddy did not confirm that this import ends on its line, so install.sh changed nothing; put it on one line in $WEB/Caddyfile and run the install again: import $arg$args" >&2
+				exit 1
+			elif [ "$rc" -ne 0 ]; then
 				exit 1
 			fi
 			KEEP=$KEEP$site$TAB$args$NL

@@ -362,6 +362,13 @@ func (h *Handler) fileRequest(w http.ResponseWriter, r *http.Request, snap *snap
 	req.Fingerprint = strings.ToLower(req.Fingerprint)
 	filed, err := h.requests.File(req, snap.config.AccessList, from, now)
 	if err != nil {
+		if code := requests.ErrorCode(err); code != "" {
+			rec.Status, rec.Note = http.StatusBadRequest, err.Error()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error(), "code": code})
+			return
+		}
 		fail(http.StatusBadRequest, err.Error())
 		return
 	}

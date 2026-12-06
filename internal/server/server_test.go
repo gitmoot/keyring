@@ -678,6 +678,18 @@ func TestAccessRequestsAreFiledNotGranted(t *testing.T) {
 			t.Errorf("%s: %d, want 400", name, w.Code)
 		}
 	}
+	// Existing role with fingerprint returns stable JSON code alongside human text.
+	if w := post(caller, `{"role":"phobos","fingerprint":"`+fp+`","services":["api"]}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("existing role with fingerprint: %d %s", w.Code, w.Body.String())
+	} else {
+		var got struct {
+			Error string `json:"error"`
+			Code  string `json:"code"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || got.Code != requests.ErrorCodeAgentExists || !strings.Contains(got.Error, "agent phobos") {
+			t.Fatalf("existing role refusal = %q, err=%v", w.Body.String(), err)
+		}
+	}
 	w := post(caller, body)
 	if w.Code != http.StatusAccepted || !strings.Contains(w.Body.String(), `"id"`) {
 		t.Fatalf("file: %d %s", w.Code, w.Body.String())
