@@ -404,7 +404,7 @@ func checkMoves(cfg *policy.Config, keys, moves, add map[string]string) error {
 	names := map[string]bool{}
 	held := map[string]bool{}  // bases with a name
 	taken := map[string]bool{} // bases with a name that stays
-	visitKeyNames(cfg, keys, func(base string) bool { return wantBases[base] }, func(n, base string, _ bool) {
+	visitKeyNames(cfg, keys, func(base string) bool { return wantBases[base] }, func(n, base, _ string, _ bool) {
 		names[n] = true
 		held[base] = true
 		if _, moved := moves[n]; !moved {

@@ -50,11 +50,11 @@ func TestCheckAcceptsOnlyWellFormedRequests(t *testing.T) {
 			t.Errorf("%s: accepted", name)
 		}
 	}
-	if err := Check(Request{Role: "phobos", Fingerprint: fpA, Services: []string{"api"}}, access()); err == nil || !strings.Contains(err.Error(), "agent phobos exists with a different token fingerprint; a request cannot change its token") {
-		t.Errorf("existing agent with different fingerprint = %v", err)
+	if err := Check(Request{Role: "phobos", Fingerprint: fpA, Services: []string{"api"}}, access()); err == nil || ErrorCode(err) != ErrorCodeAgentExists || !strings.Contains(err.Error(), "agent phobos exists with a different token fingerprint; a request cannot change its token") {
+		t.Errorf("existing agent with different fingerprint = %v (code %q)", err, ErrorCode(err))
 	}
-	if err := Check(Request{Role: "phobos", Fingerprint: fpB, Services: []string{"api"}}, access()); err == nil || !strings.Contains(err.Error(), "agent phobos already exists; a request cannot change its token") {
-		t.Errorf("existing agent with same fingerprint = %v", err)
+	if err := Check(Request{Role: "phobos", Fingerprint: fpB, Services: []string{"api"}}, access()); err == nil || ErrorCode(err) != ErrorCodeAgentExists || !strings.Contains(err.Error(), "agent phobos already exists; a request cannot change its token") {
+		t.Errorf("existing agent with same fingerprint = %v (code %q)", err, ErrorCode(err))
 	}
 }
 

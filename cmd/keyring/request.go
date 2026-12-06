@@ -75,7 +75,14 @@ func fileRequest(upstream, role string, services, projects []string, newService 
 	answer, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode != http.StatusAccepted {
 		msg := strings.TrimSpace(string(answer))
-		if tokensDir != "" && resp.StatusCode == http.StatusBadRequest && strings.Contains(msg, "a request cannot change its token") {
+		var refusal struct {
+			Error string `json:"error"`
+			Code  string `json:"code"`
+		}
+		if json.Unmarshal(answer, &refusal) == nil && refusal.Error != "" {
+			msg = refusal.Error
+		}
+		if tokensDir != "" && resp.StatusCode == http.StatusBadRequest && refusal.Code == requests.ErrorCodeAgentExists {
 			return fmt.Errorf("keyring answered %d: %s; drop --new to request more services with its current token", resp.StatusCode, msg)
 		}
 		return fmt.Errorf("keyring answered %d: %s", resp.StatusCode, msg)

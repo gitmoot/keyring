@@ -10,20 +10,34 @@ import (
 
 func TestFileRequestRefusalPrintsNoRequestIDAndAddsCLIHint(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, "Bad Request: agent phobos exists with a different token fingerprint; a request cannot change its token", http.StatusBadRequest)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"agent phobos exists with a different token fingerprint; a request cannot change its token","code":"agent_exists"}`))
 	}))
 	defer srv.Close()
 
 	var stdout, stderr bytes.Buffer
 	err := fileRequest(srv.URL, "phobos", []string{"api"}, nil, nil, "need api", t.TempDir(), &stdout, &stderr)
-	if err == nil || !strings.Contains(err.Error(), "drop --new to request more services with its current token") {
-		t.Fatalf("err = %v, want drop --new CLI hint", err)
+	if err == nil || !strings.Contains(err.Error(), "agent phobos exists with a different token fingerprint") || !strings.Contains(err.Error(), "drop --new to request more services with its current token") {
+		t.Fatalf("err = %v, want human text + drop --new CLI hint", err)
 	}
 	if stdout.Len() != 0 {
 		t.Fatalf("refused request printed to stdout: %q", stdout.String())
 	}
 	if !strings.Contains(stderr.String(), "restart the relay") {
 		t.Fatalf("refused request after creating token omitted restart notice on stderr: %q", stderr.String())
+	}
+
+	// An unrelated 400 echoing the prose without code="agent_exists" must not trigger the CLI hint.
+	plainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "Bad Request: note says a request cannot change its token", http.StatusBadRequest)
+	}))
+	defer plainSrv.Close()
+	stdout.Reset()
+	stderr.Reset()
+	err = fileRequest(plainSrv.URL, "phobos", []string{"api"}, nil, nil, "need api", t.TempDir(), &stdout, &stderr)
+	if err == nil || strings.Contains(err.Error(), "drop --new") {
+		t.Fatalf("unrelated 400 without agent_exists code showed --new hint: %v", err)
 	}
 }
 
