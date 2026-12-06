@@ -212,7 +212,7 @@ func (b *Backend) addSeal(w http.ResponseWriter, r *http.Request, sid string) {
 	var refusal string
 	err = b.Proxy.SealFence(func() error {
 		keys, err := store.Update(b.StorePath, func(keys map[string]string) error {
-			if err := sealKeyClaim(f.Key, full, value)(keys); err != nil {
+			if err := sealKeyClaim(keys, f.Key, full, value); err != nil {
 				return err
 			}
 			if err := b.Proxy.CheckStoredKeyChange(next, keys); err != nil {
@@ -257,17 +257,15 @@ func (b *Backend) addSeal(w http.ResponseWriter, r *http.Request, sid string) {
 // would generate its keys under.
 var errSealKeyTaken = errors.New("the seal key's name is taken")
 
-// sealKeyClaim is the store change that creates a seal service's first key
-// full under key: refused with errSealKeyTaken when any value is stored
-// under key, bare or under any part.
-func sealKeyClaim(key, full, value string) func(map[string]string) error {
-	return func(keys map[string]string) error {
-		if keyStored(keys, key) {
-			return errSealKeyTaken
-		}
-		keys[full] = value
-		return nil
+// sealKeyClaim creates a seal service's first key full under key in keys:
+// refused with errSealKeyTaken when any value is stored under key, bare or
+// under any part.
+func sealKeyClaim(keys map[string]string, key, full, value string) error {
+	if keyStored(keys, key) {
+		return errSealKeyTaken
 	}
+	keys[full] = value
+	return nil
 }
 
 // sealService is the seal service name, or false after a 404.
@@ -343,7 +341,7 @@ func (b *Backend) rotateSeal(w http.ResponseWriter, r *http.Request, sid string)
 	// second.
 	var status int
 	var refusal string
-	_, err = CommitStore(b.Proxy, b.StorePath, StoreChange{
+	err = CommitStore(b.Proxy, b.StorePath, StoreChange{
 		Order: valueOrder(meta),
 		Edit: func(cfg *policy.Config, keys map[string]string) error {
 			if in := cfg.Services[name]; in.Auth != policy.AuthAESGCMSeal || in.Key != svc.Key {

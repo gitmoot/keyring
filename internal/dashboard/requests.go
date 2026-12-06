@@ -89,28 +89,29 @@ func keyFits(access policy.AccessList, notifyToken string, keys map[string]strin
 	return access.CheckKeySharing(svc.Name, svc.Service(name), notifyToken) == nil
 }
 
-// proposedKeyChoices is the chooser of the proposed service svc; empty when
-// a service of that name exists by now (approval would refuse any key).
-func proposedKeyChoices(access policy.AccessList, notifyToken string, keys map[string]string, svc *requests.NewService) []string {
+// proposedKeyChoices is the chooser of the proposed service svc; taken is
+// true (and choices empty) when a service of that name exists by now
+// (approval would refuse any key).
+func proposedKeyChoices(access policy.AccessList, notifyToken string, keys map[string]string, svc *requests.NewService) (choices []string, taken bool) {
 	if _, taken := access.Services[svc.Name]; taken {
-		return nil
+		return nil, true
 	}
-	var out []string
 	for _, name := range slices.Sorted(maps.Keys(keys)) {
 		if keyFits(access, notifyToken, keys, svc, name) {
-			out = append(out, name)
+			choices = append(choices, name)
 		}
 	}
-	return out
+	return choices, false
 }
 
 // proposedKey is the key the owner picked for the proposed service svc: a
 // stored key that fits it, or the name of a new key to add later that no
 // stored key or other service uses.
 func (b *Backend) proposedKey(r *http.Request, svc *requests.NewService, keys map[string]string, access policy.AccessList) (name string, waiting bool, msg string) {
+	notifyToken := b.Proxy.Config().NotifyTokenKey()
 	choice := r.PostFormValue("key")
 	if choice != newKeyChoice {
-		if !keyFits(access, b.notifyToken(), keys, svc, choice) {
+		if !keyFits(access, notifyToken, keys, svc, choice) {
 			return "", false, "pick the key the new service sends, or a name for a key you add later."
 		}
 		return choice, false, ""
@@ -125,7 +126,7 @@ func (b *Backend) proposedKey(r *http.Request, svc *requests.NewService, keys ma
 	for stored := range keys {
 		if base, _ := store.SplitPart(stored); base == name {
 			exists = true
-			fits = fits || keyFits(access, b.notifyToken(), keys, svc, stored)
+			fits = fits || keyFits(access, notifyToken, keys, svc, stored)
 		}
 	}
 	switch {
@@ -142,14 +143,6 @@ func (b *Backend) proposedKey(r *http.Request, svc *requests.NewService, keys ma
 		}
 	}
 	return name, true, ""
-}
-
-// notifyToken is the notice token's store key, "" without notify.
-func (b *Backend) notifyToken() string {
-	if n := b.rules().Notify; n != nil {
-		return n.TokenKey
-	}
-	return ""
 }
 
 // suggestedKey is the name offered for a proposed service's key; a key name

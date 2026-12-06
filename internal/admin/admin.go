@@ -538,8 +538,8 @@ details>summary{cursor:pointer;font-weight:600;list-style:none;padding:4px 0;mar
 .lbl{font-size:14px;color:var(--mute);margin:0 0 6px}
 .seg{display:flex;background:var(--chip);border-radius:10px;padding:3px;margin-bottom:12px}
 .seg label{flex:1;margin:0;text-align:center;min-width:0;position:relative}.seg input{position:absolute;inset:0;width:100%;height:100%;min-height:0;margin:0;opacity:0;pointer-events:none}.seg span{display:block;padding:9px 4px;border-radius:8px;color:var(--mute);font-size:15px;white-space:nowrap}.seg input:checked+span{background:var(--card);color:var(--text);font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.08)}.seg input:focus-visible+span{outline:2px solid var(--brand)}
-.methods{display:none;flex-wrap:wrap;gap:4px 16px}form:has(input[value=custom]:checked) .methods{display:flex}.methods .check{margin-bottom:8px;font-size:14px}
-.sealops{display:flex;flex-wrap:wrap;gap:4px 16px}.sealops .check{margin-bottom:8px;font-size:14px}
+.methods,.sealops{display:flex;flex-wrap:wrap;gap:4px 16px}.methods .check,.sealops .check{margin-bottom:8px;font-size:14px}
+.methods{display:none}form:has(input[value=custom]:checked) .methods{display:flex}
 .agenthead{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px}.agenthead .name{font-weight:700;font-size:17px;text-decoration:none;margin-right:auto}
 .grants{list-style:none;margin:0 0 4px;padding:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:8px}
 .grant{display:flex;flex-direction:column;gap:1px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;text-decoration:none}

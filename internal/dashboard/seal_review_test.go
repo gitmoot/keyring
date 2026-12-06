@@ -266,12 +266,12 @@ func TestSealServiceHeadShowsNoReveals(t *testing.T) {
 func TestSealKeyClaim(t *testing.T) {
 	for _, taken := range []string{"NAMES", "NAMES.1", "NAMES.x"} {
 		keys := map[string]string{taken: "v"}
-		if err := sealKeyClaim("NAMES", "NAMES.1", "k")(keys); !errors.Is(err, errSealKeyTaken) || keys[taken] != "v" || len(keys) != 1 {
+		if err := sealKeyClaim(keys, "NAMES", "NAMES.1", "k"); !errors.Is(err, errSealKeyTaken) || keys[taken] != "v" || len(keys) != 1 {
 			t.Fatalf("%s stored: %v %v", taken, err, keys)
 		}
 	}
 	keys := map[string]string{"NAMESX.1": "v", "OTHER": "w"}
-	if err := sealKeyClaim("NAMES", "NAMES.1", "k")(keys); err != nil || keys["NAMES.1"] != "k" || len(keys) != 3 {
+	if err := sealKeyClaim(keys, "NAMES", "NAMES.1", "k"); err != nil || keys["NAMES.1"] != "k" || len(keys) != 3 {
 		t.Fatalf("free name: %v %v", err, keys)
 	}
 }

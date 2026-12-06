@@ -246,7 +246,7 @@ func TestSealGrantEditorRequireTicketAndEncryptCap(t *testing.T) {
 	page := e.request("GET", "/access/phobos/names", nil).Body.String()
 	for _, want := range []string{
 		`name="seal_require_ticket" value="yes" checked`,
-		`Require a single-use ticket on every call`,
+		`Require a single-use ticket on encrypt, match and reveal`,
 		`name="max_encrypts" inputmode="numeric" value="15"`,
 	} {
 		if !strings.Contains(page, want) {

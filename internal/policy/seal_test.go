@@ -72,23 +72,23 @@ func TestValidateSealService(t *testing.T) {
 		}, "only when seal_ops lists encrypt, match or reveal"},
 		"require ticket on another service": {func(c *Config) {
 			c.Roles["phobos"].Access["openrouter"] = Access{Paths: []string{"/"}, SealRequireTicket: true}
-		}, "apply only to aes-gcm-seal services"},
+		}, "seal fields apply only to a single aes-gcm-seal service"},
 		"encrypt cap on another service": {func(c *Config) {
 			c.Roles["phobos"].Access["openrouter"] = Access{Paths: []string{"/"}, SealMaxEncryptsPerDay: 5}
-		}, "apply only to aes-gcm-seal services"},
+		}, "seal fields apply only to a single aes-gcm-seal service"},
 		"require ticket on a project grant": {func(c *Config) {
 			r := c.Roles["phobos"]
 			r.Projects = map[string]Access{"crm": {Paths: []string{"/"}, SealRequireTicket: true}}
 			c.Roles["phobos"] = r
-		}, "seal"},
+		}, "seal fields apply only to a single aes-gcm-seal service"},
 		"seal fields on another service": {func(c *Config) {
 			c.Roles["phobos"].Access["openrouter"] = Access{Paths: []string{"/"}, SealOps: []string{"encrypt"}}
-		}, "apply only to aes-gcm-seal services"},
+		}, "seal fields apply only to a single aes-gcm-seal service"},
 		"seal fields on a project grant": {func(c *Config) {
 			r := c.Roles["phobos"]
 			r.Projects = map[string]Access{"crm": {Paths: []string{"/"}, SealOps: []string{"encrypt"}}}
 			c.Roles["phobos"] = r
-		}, "seal"},
+		}, "seal fields apply only to a single aes-gcm-seal service"},
 		"shared key": {func(c *Config) {
 			c.Services["other"] = Service{Base: "https://other.example", Key: "NAMES.1", Auth: AuthBearer}
 		}, "a seal key cannot be shared"},

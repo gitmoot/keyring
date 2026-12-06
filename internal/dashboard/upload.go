@@ -166,7 +166,7 @@ func (b *Backend) uploadKey(w http.ResponseWriter, r *http.Request, sid string) 
 	var status int
 	var refusal string
 	refuse := func(code int, msg string) error { status, refusal = code, msg; return errRefused }
-	_, err = CommitStore(b.Proxy, b.StorePath, StoreChange{Edit: func(cfg *policy.Config, keys map[string]string) error {
+	err = CommitStore(b.Proxy, b.StorePath, StoreChange{Edit: func(cfg *policy.Config, keys map[string]string) error {
 		_, exists = keys[name]
 		// A seal key is never replaced, Replace ticked or not: a value
 		// under name holding one (bare or numbered, named by a service or

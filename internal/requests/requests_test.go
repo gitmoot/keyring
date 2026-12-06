@@ -50,6 +50,9 @@ func TestCheckAcceptsOnlyWellFormedRequests(t *testing.T) {
 			t.Errorf("%s: accepted", name)
 		}
 	}
+	if err := Check(Request{Role: "phobos", Fingerprint: fpA, Services: []string{"api"}}, access()); err == nil || !strings.Contains(err.Error(), "agent phobos exists: drop --new to request more services with its current token") {
+		t.Errorf("existing agent with --new = %v", err)
+	}
 }
 
 func TestFileDedupesBoundsAndTakes(t *testing.T) {

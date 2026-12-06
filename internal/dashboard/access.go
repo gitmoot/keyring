@@ -294,8 +294,9 @@ func (b *Backend) accessPage(w http.ResponseWriter, r *http.Request, sid string)
 			}
 		}
 		suggest[p.ID] = suggestedKey(p.NewService.Name)
-		keyMenu[p.ID] = proposedKeyChoices(cfg.AccessList, cfg.NotifyTokenKey(), keys, p.NewService)
-		if _, ok := cfg.Services[p.NewService.Name]; ok {
+		choices, isTaken := proposedKeyChoices(cfg.AccessList, cfg.NotifyTokenKey(), keys, p.NewService)
+		keyMenu[p.ID] = choices
+		if isTaken {
 			taken[p.ID] = true
 		}
 	}

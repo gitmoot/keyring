@@ -52,16 +52,15 @@ func fileRequest(upstream, role string, services, projects []string, newService 
 	if note != "" {
 		body["note"] = note
 	}
+	var sha string
+	var created bool
 	if tokensDir != "" {
-		sha, created, err := roleToken(tokensDir, role)
+		var err error
+		sha, created, err = roleToken(tokensDir, role)
 		if err != nil {
 			return err
 		}
 		body["fingerprint"] = sha
-		fmt.Fprintf(stdout, "token fingerprint (the dashboard shows it on the request): %s\n", sha)
-		if created {
-			fmt.Fprintf(stdout, "made %s; restart the relay so it uses it\n", filepath.Join(tokensDir, role+".token"))
-		}
 	}
 	raw, _ := json.Marshal(body)
 	client := &http.Client{Timeout: 20 * time.Second}
@@ -75,7 +74,15 @@ func fileRequest(upstream, role string, services, projects []string, newService 
 		return fmt.Errorf("keyring answered %d: %s", resp.StatusCode, strings.TrimSpace(string(answer)))
 	}
 	var out struct{ ID string }
-	_ = json.Unmarshal(answer, &out)
+	if err := json.Unmarshal(answer, &out); err != nil || out.ID == "" {
+		return fmt.Errorf("keyring answered %d without a request id: %s", resp.StatusCode, strings.TrimSpace(string(answer)))
+	}
+	if tokensDir != "" {
+		fmt.Fprintf(stdout, "token fingerprint (the dashboard shows it on the request): %s\n", sha)
+		if created {
+			fmt.Fprintf(stdout, "made %s; restart the relay so it uses it\n", filepath.Join(tokensDir, role+".token"))
+		}
+	}
 	asked := append([]string(nil), services...)
 	for _, p := range projects {
 		asked = append(asked, "project "+p)

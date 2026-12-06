@@ -365,15 +365,10 @@ if [ -n "$WANT_WEB" ]; then
 '
 	TAB='	'
 	# This run's files go however the run ends; another run's are left.
-	CAND= PROBE= PROBE_SITE= PROBE_EMPTY=
+	CAND= PROBE= PROBE_SITE= PROBE_EMPTY= PROBE_HOST=
 	trap 'for f in "$CAND" "$PROBE" "$PROBE_SITE" "$PROBE_EMPTY"; do [ -z "$f" ] || rm -f -- "$f"; done' EXIT
 	trap 'exit 1' HUP INT TERM
 	CAND=$(mktemp "$WEB/Caddyfile.candidate.XXXXXX")
-	PROBE=$(mktemp "$WEB/Caddyfile.probe.XXXXXX")
-	PROBE_SITE=$(mktemp "$WEB/probe-site.XXXXXX")
-	PROBE_EMPTY=$(mktemp "$WEB/probe-empty.XXXXXX")
-	# A host only this run knows, so nothing else in Caddy's config matches.
-	PROBE_HOST=probe-$(printf '%s' "${PROBE_SITE##*.}" | tr 'A-Z' 'a-z').invalid
 	SITES=
 	if [ -f "$WEB/Caddyfile" ]; then
 		# Each import line, active or disabled, as the quoted path, a tab
@@ -415,6 +410,13 @@ if [ -n "$WANT_WEB" ]; then
 	# that site's host must come out as a host matcher.
 	ends_on_line() {
 		case $1 in *[\"\\\`]* | *"<<"*) ;; *) return 0 ;; esac
+		if [ -z "$PROBE_HOST" ]; then
+			PROBE=$(mktemp "$WEB/Caddyfile.probe.XXXXXX") &&
+				PROBE_SITE=$(mktemp "$WEB/probe-site.XXXXXX") &&
+				PROBE_EMPTY=$(mktemp "$WEB/probe-empty.XXXXXX") || return 1
+			# A host only this run knows, so nothing else in Caddy's config matches.
+			PROBE_HOST=probe-$(printf '%s' "${PROBE_SITE##*.}" | tr 'A-Z' 'a-z').invalid
+		fi
 		printf 'https://%s {\n\trespond probe\n}\n' "$PROBE_HOST" >"$PROBE_SITE" &&
 			printf 'import "%s"%s\nimport "%s"\n' "$PROBE_EMPTY" "$1" "$PROBE_SITE" >"$PROBE" &&
 			chown "root:$WEB_NAME" "$PROBE" "$PROBE_SITE" "$PROBE_EMPTY" &&

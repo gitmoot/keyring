@@ -21,6 +21,7 @@ jobs:
       - run: go test -race ./... -count=1
       - name: Installer import lines against the pinned keyring-caddy
         run: |
+          set -o pipefail
           (cd deploy/caddy && CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/keyring-caddy" .)
           KEYRING_TEST_CADDY="$RUNNER_TEMP/keyring-caddy" go test ./cmd/keyring -run '^TestInstallImportLinesRealCaddy$' -count=1 -v | tee "$RUNNER_TEMP/real-caddy.log"
           grep -q -- '--- PASS: TestInstallImportLinesRealCaddy' "$RUNNER_TEMP/real-caddy.log"

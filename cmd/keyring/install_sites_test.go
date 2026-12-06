@@ -304,8 +304,16 @@ func TestInstallKeepsOtherCaddySites(t *testing.T) {
 		t.Fatalf("candidates after the run: %q, want only %q", left, foreign)
 	}
 
-	// A temporary file that cannot be made stops the install and leaves
-	// none of this run's other temporary files behind.
+	// Probe files are created lazily: a plain import never allocates them, so
+	// probe mktemp failure does not stop an upgrade with plain imports.
+	writeFile(t, filepath.Join(web, "Caddyfile"), imp(llm)+"\n")
+	if out, err = runCaddyfileBlockAfter(t, web, "ok", `mktemp() { case $1 in */Caddyfile.probe.*|*/probe-site.*|*/probe-empty.*) return 1 ;; esac; command mktemp "$@"; }`); err != nil {
+		t.Fatalf("plain import depended on probe allocation: %v\n%s", err, out)
+	}
+
+	// When an import needs Caddy's probe, a probe file that cannot be made
+	// stops the install and leaves none of this run's temporary files behind.
+	writeFile(t, filepath.Join(web, "Caddyfile"), imp(llm)+" \"arg\"\n")
 	for _, failing := range []string{"Caddyfile.probe", "probe-site", "probe-empty"} {
 		out, err = runCaddyfileBlockAfter(t, web, "ok", `mktemp() { case $1 in */`+failing+`.*) return 1 ;; esac; command mktemp "$@"; }`)
 		if err == nil {

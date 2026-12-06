@@ -187,7 +187,7 @@ func Check(r Request, access policy.AccessList) error {
 	_, exists := access.Roles[r.Role]
 	switch {
 	case exists && r.Fingerprint != "":
-		return fmt.Errorf("agent %s exists: a request cannot change its token", r.Role)
+		return fmt.Errorf("agent %s exists: drop --new to request more services with its current token", r.Role)
 	case !exists && !fingerprint.MatchString(r.Fingerprint):
 		return fmt.Errorf("new agent %s needs its token's sha256 (64 lowercase hex characters, from keyring new-token)", r.Role)
 	}

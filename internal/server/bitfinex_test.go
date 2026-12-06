@@ -431,7 +431,7 @@ func TestBitfinexSignerRefusesWithdraw(t *testing.T) {
 		withdraw := svc
 		withdraw.TestPath = rest
 		test.Services["api"] = withdraw
-		if _, err := h.TestKey(context.Background(), &test, h.snap.Load().keys, "api", nil); err != errBitfinexWithdraw {
+		if _, err := h.TestKey(context.Background(), TestView{config: &test, keys: h.snap.Load().keys}, "api"); err != errBitfinexWithdraw {
 			t.Errorf("key test %s: %v", rest, err)
 		}
 	}
@@ -920,7 +920,7 @@ func TestBitfinexKeyNotSentByOtherServices(t *testing.T) {
 	for name, key := range map[string]string{"plain": bfxValue, "extra": "own-token", "oauth": "refresh-token", "pool": bfxValue} {
 		k := maps.Clone(keys)
 		k[cfg.Services[name].Key] = key
-		if _, err := h.TestKey(context.Background(), cfg, k, name, nil); !errors.Is(err, policy.ErrBitfinexKeyRefused) {
+		if _, err := h.TestKey(context.Background(), TestView{config: cfg, keys: k}, name); !errors.Is(err, policy.ErrBitfinexKeyRefused) {
 			t.Errorf("key test %s: %v", name, err)
 		}
 	}
@@ -930,21 +930,21 @@ func TestBitfinexKeyNotSentByOtherServices(t *testing.T) {
 	rotated := maps.Clone(keys)
 	rotated["BFX"], rotated["COPY"], rotated["COPY2"] = "bfx-new-key:bfx-new-secret", "bfx-new-key:bfx-new-secret", "bfx-new-key:bfx-new-secret"
 	for _, name := range []string{"plain", "extra"} {
-		if _, err := h.TestKey(context.Background(), cfg, rotated, name, nil); !errors.Is(err, policy.ErrBitfinexKeyRefused) {
+		if _, err := h.TestKey(context.Background(), TestView{config: cfg, keys: rotated}, name); !errors.Is(err, policy.ErrBitfinexKeyRefused) {
 			t.Errorf("key test %s on the rotated store: %v", name, err)
 		}
 	}
 	// The other way round: the Bitfinex key alone replaced on disk, before
 	// a reload, leaves the value the proxy still signs with under COPY, which
 	// no bitfinex-hmac service names on disk. The values the proxy signs
-	// with now (ConfigInForce) are refused too.
-	_, live := h.ConfigInForce()
-	if !live[bfxValue] || len(live) != 1 {
-		t.Fatalf("live Bitfinex values: %d, want the one in force", len(live))
-	}
+	// with now (TestView) are refused too.
 	stale := maps.Clone(keys)
 	stale["BFX"] = "bfx-new-key:bfx-new-secret"
-	if _, err := h.TestKey(context.Background(), cfg, stale, "plain", live); !errors.Is(err, policy.ErrBitfinexKeyRefused) {
+	view := h.TestView(stale)
+	if !view.live[bfxValue] || len(view.live) != 1 {
+		t.Fatalf("live Bitfinex values: %d, want the one in force", len(view.live))
+	}
+	if _, err := h.TestKey(context.Background(), view, "plain"); !errors.Is(err, policy.ErrBitfinexKeyRefused) {
 		t.Errorf("key test of an alias of the live value after a rotation on disk: %v", err)
 	}
 	// It is judged on the settings read with that store, never the ones in
@@ -963,13 +963,13 @@ func TestBitfinexKeyNotSentByOtherServices(t *testing.T) {
 	renamedKeys["BFX2"] = renamedKeys["BFX"]
 	delete(renamedKeys, "BFX")
 	h.Swap(&renamed, renamedKeys)
-	if _, err := h.TestKey(context.Background(), cfg, keys, "plain", nil); !errors.Is(err, policy.ErrBitfinexKeyRefused) {
+	if _, err := h.TestKey(context.Background(), TestView{config: cfg, keys: keys}, "plain"); !errors.Is(err, policy.ErrBitfinexKeyRefused) {
 		t.Errorf("key test on the pair read before the rename: %v", err)
 	}
-	if _, err := h.TestKey(context.Background(), &renamed, renamedKeys, "plain", nil); !errors.Is(err, policy.ErrBitfinexKeyRefused) {
+	if _, err := h.TestKey(context.Background(), TestView{config: &renamed, keys: renamedKeys}, "plain"); !errors.Is(err, policy.ErrBitfinexKeyRefused) {
 		t.Errorf("key test on the pair after the rename: %v", err)
 	}
-	if _, err := h.TestKey(context.Background(), cfg, keys, "gone", nil); err == nil {
+	if _, err := h.TestKey(context.Background(), TestView{config: cfg, keys: keys}, "gone"); err == nil {
 		t.Error("key test of a service the settings do not have")
 	}
 	if rec.count() != 0 {
@@ -1004,16 +1004,15 @@ func TestBitfinexKeyNotNoticeToken(t *testing.T) {
 		t.Fatalf("sign: %d %s", w.Code, w.Body)
 	}
 	var refused *policy.StoredKeyError
-	if err := SendNotice(context.Background(), cfg, keys, nil, "keyring: test"); !errors.As(err, &refused) || !refused.Notice {
+	if err := SendNotice(context.Background(), TestView{config: cfg, keys: keys}, "keyring: test"); !errors.As(err, &refused) || !refused.Notice {
 		t.Fatalf("SendNotice = %v", err)
 	}
 	// The Bitfinex key alone replaced on disk before a reload: no
 	// bitfinex-hmac service names the token's value there any more, but the
 	// proxy still signs with it (live), so the notice is refused all the same.
-	_, live := h.ConfigInForce()
 	stale := maps.Clone(keys)
 	stale["BFX"] = "bfx-new-key:bfx-new-secret"
-	if err := SendNotice(context.Background(), cfg, stale, live, "keyring: test"); !errors.As(err, &refused) || !refused.Notice {
+	if err := SendNotice(context.Background(), h.TestView(stale), "keyring: test"); !errors.As(err, &refused) || !refused.Notice {
 		t.Fatalf("SendNotice with the live value as token after a rotation on disk = %v", err)
 	}
 	h.notifyBitcoin(cfg, keys, "phobos", "btc-main", "keyring: mainnet signature")

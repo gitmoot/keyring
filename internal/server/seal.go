@@ -444,7 +444,7 @@ func (h *Handler) serveSeal(w http.ResponseWriter, r *http.Request, service stri
 		reply(http.StatusOK, map[string]bool{"match": matched})
 	case policy.SealReveal:
 		if err := h.addReveal(SealReveal{Role: role, Service: service, Ticket: c.ticket, AAD: c.aad, KeyID: c.keyID,
-			CT: base64.StdEncoding.EncodeToString(c.ct), Nonce: base64.StdEncoding.EncodeToString(c.nonce)}, ticketDigest, day, h.now()); err != nil {
+			CT: base64.StdEncoding.EncodeToString(c.ct), Nonce: base64.StdEncoding.EncodeToString(c.nonce)}, svc.Key, snap.keys[rec.Key], ticketDigest, day, h.now()); err != nil {
 			refund()
 			fail(http.StatusServiceUnavailable, err.Error(), sealNote(op, c, c.keyID, "unsaved"))
 			return
@@ -523,6 +523,9 @@ type sealBook struct {
 	// inbox is set once the owner's dashboard shows the reveals
 	// (ServeSealInbox); without it reveal is refused.
 	inbox atomic.Bool
+	// Optional test hooks for injecting state write / ticket append failures.
+	writeState   func(path string, v any) error
+	appendTicket func(path, day string, digest [32]byte) error
 }
 
 // ServeSealInbox says the owner's dashboard shows this keyring's reveals.
@@ -658,6 +661,9 @@ func (h *Handler) DropSealReveals(service string) error {
 func (b *sealBook) write(path string, v any) error {
 	if b.closed {
 		return errSealClosed
+	}
+	if b.writeState != nil {
+		return b.writeState(path, v)
 	}
 	return writeSealState(path, v)
 }
@@ -955,10 +961,12 @@ var errRevealInboxFull = errors.New("reveal inbox full: the owner marks reveals 
 var errSealServiceRemoved = errors.New("service removed")
 
 // addReveal keeps reveal for the owner and records its ticket, both saved
-// before the caller hears it was. The service is checked under the reveals'
-// lock against the running access, so a reveal is never kept for a service
-// that DropSealReveals already cleared.
-func (h *Handler) addReveal(reveal SealReveal, digest [32]byte, day string, now time.Time) error {
+// before the caller hears it was. The service's identity (name, kind, key
+// base and the key value that opened the ciphertext) is checked under the
+// reveals' lock against the running access, so a reveal is never kept for
+// a service that DropSealReveals cleared or that was replaced under the
+// same name.
+func (h *Handler) addReveal(reveal SealReveal, svcKey, keyVal string, digest [32]byte, day string, now time.Time) error {
 	var id [16]byte
 	if _, err := rand.Read(id[:]); err != nil {
 		return errors.New("the reveal could not be saved")
@@ -973,7 +981,10 @@ func (h *Handler) addReveal(reveal SealReveal, digest [32]byte, day string, now 
 	if b.ticketsPath == "" || b.ticketsUnavailable || b.closed {
 		return errSealTicketsUnavailable
 	}
-	if svc, ok := h.snap.Load().config.Services[reveal.Service]; !ok || svc.Auth != policy.AuthAESGCMSeal {
+	cur := h.snap.Load()
+	svc, ok := cur.config.Services[reveal.Service]
+	curKeyName, hasKey := cur.seal[reveal.Service].names[reveal.KeyID]
+	if !ok || svc.Auth != policy.AuthAESGCMSeal || svc.Key != svcKey || !hasKey || cur.keys[curKeyName] != keyVal {
 		return errSealServiceRemoved
 	}
 	kept, _ := unexpired(b.reveals, now)
@@ -988,7 +999,10 @@ func (h *Handler) addReveal(reveal SealReveal, digest [32]byte, day string, now 
 		return errors.New("the reveal could not be saved")
 	}
 	if err := b.commitTicketLocked(digest, day); err != nil {
-		_ = b.setReveals(prev)
+		if restoreErr := b.setReveals(prev); restoreErr != nil {
+			b.markTicketSeenLocked(digest, day)
+			return restoreErr
+		}
 		return err
 	}
 	return nil
@@ -1053,9 +1067,20 @@ func (b *sealBook) commitTicketLocked(digest [32]byte, day string) error {
 	if b.closed || b.ticketsPath == "" || b.ticketsUnavailable {
 		return errSealTicketsUnavailable
 	}
-	if err := appendSealTicket(b.ticketsPath, day, digest); err != nil {
+	appendFn := appendSealTicket
+	if b.appendTicket != nil {
+		appendFn = b.appendTicket
+	}
+	if err := appendFn(b.ticketsPath, day, digest); err != nil {
 		return errSealTicketsUnavailable
 	}
+	b.markTicketSeenLocked(digest, day)
+	return nil
+}
+
+// markTicketSeenLocked records digest as consumed in memory and wakes any
+// goroutines waiting on its pending reservation. Callers hold b.mu.
+func (b *sealBook) markTicketSeenLocked(digest [32]byte, day string) {
 	if b.seenTickets == nil {
 		b.seenTickets = map[[32]byte]string{}
 	}
@@ -1064,7 +1089,6 @@ func (b *sealBook) commitTicketLocked(digest [32]byte, day string) error {
 		delete(b.pendingTickets, digest)
 		close(ch)
 	}
-	return nil
 }
 
 // loadSealTickets reads the append-only seen-tickets log at path and checks
