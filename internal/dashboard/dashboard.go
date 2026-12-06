@@ -215,35 +215,17 @@ func valueOrder(meta map[string]KeyMeta) map[string][]string {
 // rules are the running rules: a SIGHUP may have changed allow_sources since
 // the start, and a dashboard change must not roll that back.
 func (b *Backend) rules() policy.Rules {
-	r := b.Proxy.Config().Rules
-	if r.Consent != nil {
-		c := *r.Consent
-		r.Consent = &c
-	}
-	return r
+	return b.Proxy.Config().Rules
 }
 
-// ownRules is a copy of the running rules a change may validate: Validate
-// stores parsed forms in the consent settings, so the copy has its own;
-// the running ones are read by consent requests without b.Mu.
-func (b *Backend) ownRules() policy.Rules {
-	rules := b.rules()
-	if rules.Consent != nil {
-		consent := *rules.Consent
-		rules.Consent = &consent
-	}
-	return rules
-}
-
-// diskConfig is the settings a reload would load: the running rules (their
-// own copy, ownRules) and the access file on disk, validated.
+// diskConfig is the settings a reload would load: the running rules and the
+// access file on disk, validated.
 func (b *Backend) diskConfig() (*policy.Config, error) {
 	access, err := policy.LoadAccess(b.rules().AccessFile)
 	if err != nil {
 		return nil, err
 	}
-	rules := b.ownRules()
-	cfg := &policy.Config{Rules: rules, AccessList: access}
+	cfg := &policy.Config{Rules: b.rules(), AccessList: access}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -563,10 +545,20 @@ func (b *Backend) rowsOf(keys map[string]string) ([]keyRow, error) {
 	usage := b.Proxy.Usage()
 	has := keyNamesOf(cfg, keys, "")
 	// One row per key: MODAL.id and MODAL.secret are the parts of MODAL.
-	parts, bases := groupParts(has, meta)
+	byBase := map[string]map[string]bool{}
+	var bases []string
+	for full, ok := range has {
+		base, _ := store.SplitPart(full)
+		if byBase[base] == nil {
+			byBase[base] = map[string]bool{}
+			bases = append(bases, base)
+		}
+		byBase[base][full] = ok
+	}
+	slices.Sort(bases)
 	rows := make([]keyRow, 0, len(bases))
 	for _, name := range bases {
-		row := keyRow{Name: name, HasValue: has[name], Parts: parts[name], baseStored: has[name], Label: meta[name].label("")}
+		row := keyRow{Name: name, HasValue: has[name], Parts: partsFor(byBase[name], meta[name]), baseStored: has[name], Label: meta[name].label("")}
 		row.AnyValue = row.HasValue
 		named := false // a named value is stored (MODAL.id)
 		for _, p := range row.Parts {
@@ -659,58 +651,66 @@ func (b *Backend) rowsOf(keys map[string]string) ([]keyRow, error) {
 	return rows, nil
 }
 
-// keyNamesOf is every name the keys table shows, of key base alone unless
-// base is "": each stored name (true) and each name a service sends that
-// has no value (false).
-func keyNamesOf(cfg *policy.Config, keys map[string]string, base string) map[string]bool {
-	of := func(name string) bool {
-		b, _ := store.SplitPart(name)
-		return base == "" || b == base
-	}
-	has := map[string]bool{}
+// visitKeyNames calls fn for every stored key name (stored=true) and every
+// service-referenced key name not already stored (stored=false) whose base
+// satisfies keep (or all bases when keep is nil).
+func visitKeyNames(cfg *policy.Config, keys map[string]string, keep func(base string) bool, fn func(name, base string, stored bool)) {
 	for name := range keys {
-		if of(name) {
-			has[name] = true
+		base, _ := store.SplitPart(name)
+		if keep == nil || keep(base) {
+			fn(name, base, true)
 		}
 	}
 	for _, svc := range cfg.Services {
 		for _, kn := range svc.KeyNames() {
-			if !has[kn] && of(kn) {
-				has[kn] = false
+			if _, stored := keys[kn]; stored {
+				continue
+			}
+			base, _ := store.SplitPart(kn)
+			if keep == nil || keep(base) {
+				fn(kn, base, false)
 			}
 		}
 	}
+}
+
+// keyNamesOf is every name the keys table shows, of key base alone unless
+// base is "": each stored name (true) and each name a service sends that
+// has no value (false).
+func keyNamesOf(cfg *policy.Config, keys map[string]string, base string) map[string]bool {
+	var keep func(string) bool
+	if base != "" {
+		keep = func(b string) bool { return b == base }
+	}
+	has := map[string]bool{}
+	visitKeyNames(cfg, keys, keep, func(name, _ string, stored bool) {
+		if !has[name] {
+			has[name] = stored
+		}
+	})
 	return has
 }
 
-// groupParts gives each key the names in has that are its parts (MODAL.id
-// and MODAL.secret are the parts of MODAL), in its list order from meta,
-// and the sorted unique base key names.
-func groupParts(has map[string]bool, meta map[string]KeyMeta) (map[string][]keyPart, []string) {
-	parts := map[string][]keyPart{}
-	var bases []string
+// partsFor turns one base key's names in has into its parts (MODAL.id and
+// MODAL.secret are the parts of MODAL), in its list order from m.
+func partsFor(has map[string]bool, m KeyMeta) []keyPart {
+	var parts []keyPart
 	for _, full := range slices.Sorted(maps.Keys(has)) {
-		base, part := store.SplitPart(full)
-		bases = append(bases, base)
-		if part != "" {
-			parts[base] = append(parts[base], keyPart{Name: part, Full: full, HasValue: has[full]})
+		if _, part := store.SplitPart(full); part != "" {
+			parts = append(parts, keyPart{Name: part, Full: full, HasValue: has[full]})
 		}
 	}
-	bases = compact(bases)
-	for base, p := range parts {
-		orderParts(p, meta[base])
-	}
-	return parts, bases
+	orderParts(parts, m)
+	return parts
 }
 
 // keyParts is what rowsOf gives key name's row as Parts, by the same rules
-// (keyNamesOf, groupParts) without the rest of the row: its values stored
+// (keyNamesOf, partsFor) without the rest of the row: its values stored
 // under a part and those a service names, in its list order m, and whether
 // a value is stored under the bare name.
 func keyParts(cfg *policy.Config, keys map[string]string, name string, m KeyMeta) (parts []keyPart, baseStored bool) {
 	has := keyNamesOf(cfg, keys, name)
-	grouped, _ := groupParts(has, map[string]KeyMeta{name: m})
-	return grouped[name], has[name]
+	return partsFor(has, m), has[name]
 }
 
 // poolsKey reports whether a key_pool service sends the values of key.

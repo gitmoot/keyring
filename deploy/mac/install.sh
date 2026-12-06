@@ -415,7 +415,9 @@ if [ -n "$WANT_WEB" ]; then
 				PROBE_SITE=$(mktemp "$WEB/probe-site.XXXXXX") &&
 				PROBE_EMPTY=$(mktemp "$WEB/probe-empty.XXXXXX") || return 1
 			# A host only this run knows, so nothing else in Caddy's config matches.
-			PROBE_HOST=probe-$(printf '%s' "${PROBE_SITE##*.}" | tr 'A-Z' 'a-z').invalid
+			probe_suffix=$(printf '%s' "${PROBE_SITE##*.}" | tr 'A-Z' 'a-z') || return 1
+			[ -n "$probe_suffix" ] || return 1
+			PROBE_HOST="probe-$probe_suffix.invalid"
 		fi
 		printf 'https://%s {\n\trespond probe\n}\n' "$PROBE_HOST" >"$PROBE_SITE" &&
 			printf 'import "%s"%s\nimport "%s"\n' "$PROBE_EMPTY" "$1" "$PROBE_SITE" >"$PROBE" &&

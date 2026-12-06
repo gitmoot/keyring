@@ -404,25 +404,13 @@ func checkMoves(cfg *policy.Config, keys, moves, add map[string]string) error {
 	names := map[string]bool{}
 	held := map[string]bool{}  // bases with a name
 	taken := map[string]bool{} // bases with a name that stays
-	record := func(n string) {
-		base, _ := store.SplitPart(n)
-		if !wantBases[base] {
-			return
-		}
+	visitKeyNames(cfg, keys, func(base string) bool { return wantBases[base] }, func(n, base string, _ bool) {
 		names[n] = true
 		held[base] = true
 		if _, moved := moves[n]; !moved {
 			taken[base] = true
 		}
-	}
-	for n := range keys {
-		record(n)
-	}
-	for _, svc := range cfg.Services {
-		for _, kn := range svc.KeyNames() {
-			record(kn)
-		}
-	}
+	})
 	for from, to := range moves {
 		fromBase, part := store.SplitPart(from)
 		if !names[from] && (part != "" || !held[fromBase]) {

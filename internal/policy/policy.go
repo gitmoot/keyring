@@ -1234,10 +1234,6 @@ func ConvertNamedValuePools(access *AccessList) (map[string]string, error) {
 // SaveAccess validates access against rules, then replaces the access file
 // atomically. An invalid access list is never written.
 func SaveAccess(rules Rules, access AccessList) (*Config, error) {
-	if rules.Consent != nil {
-		c := *rules.Consent
-		rules.Consent = &c
-	}
 	cfg := &Config{Rules: rules, AccessList: access}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -1309,7 +1305,9 @@ func (c *Config) Validate() error {
 			}
 		}
 	}
-	if k := c.Consent; k != nil {
+	if c.Consent != nil {
+		k := *c.Consent
+		c.Consent = &k
 		if err := k.validate(c, listen); err != nil {
 			return err
 		}

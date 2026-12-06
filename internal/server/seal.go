@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -417,6 +418,7 @@ func (h *Handler) serveSeal(w http.ResponseWriter, r *http.Request, service stri
 	currentID := idx.ids[0]
 	current := idx.names[currentID]
 	var plain []byte
+	var openKeyVal string
 	defer func() { clear(plain) }()
 	if op != policy.SealEncrypt {
 		name, known := idx.names[c.keyID]
@@ -425,7 +427,8 @@ func (h *Handler) serveSeal(w http.ResponseWriter, r *http.Request, service stri
 			return
 		}
 		rec.Key = name
-		if plain, err = seal.Open(snap.keys[name], service, c.aad, c.ct, c.nonce); err != nil {
+		openKeyVal = snap.keys[name]
+		if plain, err = seal.Open(openKeyVal, service, c.aad, c.ct, c.nonce); err != nil {
 			fail(http.StatusUnprocessableEntity, "cannot open", sealNote(op, c, c.keyID, "cannot-open"))
 			return
 		}
@@ -444,7 +447,7 @@ func (h *Handler) serveSeal(w http.ResponseWriter, r *http.Request, service stri
 		reply(http.StatusOK, map[string]bool{"match": matched})
 	case policy.SealReveal:
 		if err := h.addReveal(SealReveal{Role: role, Service: service, Ticket: c.ticket, AAD: c.aad, KeyID: c.keyID,
-			CT: base64.StdEncoding.EncodeToString(c.ct), Nonce: base64.StdEncoding.EncodeToString(c.nonce)}, svc.Key, snap.keys[rec.Key], ticketDigest, day, h.now()); err != nil {
+			CT: base64.StdEncoding.EncodeToString(c.ct), Nonce: base64.StdEncoding.EncodeToString(c.nonce)}, svc.Key, openKeyVal, ticketDigest, day, h.now()); err != nil {
 			refund()
 			fail(http.StatusServiceUnavailable, err.Error(), sealNote(op, c, c.keyID, "unsaved"))
 			return
@@ -747,6 +750,28 @@ func (h *Handler) OpenSeal(base string) error {
 			b.seenTickets = all
 		}
 	}
+	if !b.revealsUnavailable && !b.ticketsUnavailable {
+		for _, rev := range b.reveals {
+			if rev.Service == "" || rev.Ticket == "" {
+				continue
+			}
+			digest := sealTicketDigest(rev.Service, rev.Ticket)
+			if _, ok := b.seenTickets[digest]; ok {
+				continue
+			}
+			day := h.now().UTC().Format(time.DateOnly)
+			if !rev.Time.IsZero() {
+				day = rev.Time.UTC().Format(time.DateOnly)
+			}
+			if b.seenTickets == nil {
+				b.seenTickets = map[[32]byte]string{}
+			}
+			b.seenTickets[digest] = day
+			if !b.closed {
+				_ = appendSealTicket(b.ticketsPath, day, digest)
+			}
+		}
+	}
 	if b.stop == nil && !b.closed {
 		b.stop = make(chan struct{})
 		go h.pruneSealEvery(b.stop, sealPruneEvery)
@@ -1001,7 +1026,8 @@ func (h *Handler) addReveal(reveal SealReveal, svcKey, keyVal string, digest [32
 	if err := b.commitTicketLocked(digest, day); err != nil {
 		if restoreErr := b.setReveals(prev); restoreErr != nil {
 			b.markTicketSeenLocked(digest, day)
-			return restoreErr
+			log.Printf("seal reveal rollback failed for %s: %v", reveal.Service, restoreErr)
+			return err
 		}
 		return err
 	}

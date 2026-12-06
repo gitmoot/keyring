@@ -254,7 +254,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			}
 			newService = &proposal
 		}
-		err = fileRequest(*upstream, *role, services, projects, newService, *note, *newTokens, stdout)
+		err = fileRequest(*upstream, *role, services, projects, newService, *note, *newTokens, stdout, stderr)
 	case "services":
 		if fs.NArg() != 0 {
 			fmt.Fprintln(stderr, "keyring services: takes only flags")

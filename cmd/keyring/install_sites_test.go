@@ -330,6 +330,32 @@ func TestInstallKeepsOtherCaddySites(t *testing.T) {
 	}
 }
 
+func TestInstallProbeHostFailureStops(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	web := filepath.Join(t.TempDir(), "keyring web")
+	if err := os.MkdirAll(web, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	site := filepath.Join(web, "site.caddy")
+	writeFile(t, site, "https://site.example.com {\n}\n")
+	orig := "import \"" + site + "\" \"quoted\"\n"
+	writeFile(t, filepath.Join(web, "Caddyfile"), orig)
+	out, err := runCaddyfileBlockAfter(t, web, "ok", "tr() { return 7; }")
+	if err == nil {
+		t.Fatalf("failing tr in probe host generation did not stop install:\n%s", out)
+	}
+	if after, _ := os.ReadFile(filepath.Join(web, "Caddyfile")); string(after) != orig {
+		t.Fatalf("Caddyfile changed after probe host failure:\n%s", after)
+	}
+	for _, pattern := range []string{"Caddyfile.candidate.*", "Caddyfile.probe.*", "probe-site.*", "probe-empty.*"} {
+		if left, _ := filepath.Glob(filepath.Join(web, pattern)); len(left) != 0 {
+			t.Fatalf("probe host failure left temp files: %v", left)
+		}
+	}
+}
+
 // With the real keyring-caddy ($KEYRING_TEST_CADDY), an import line Caddy
 // reads as ending on its line is kept byte for byte, and one whose quote or
 // heredoc Caddy carries onto the next line stops the install unchanged.

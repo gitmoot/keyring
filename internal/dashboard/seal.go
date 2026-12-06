@@ -173,7 +173,7 @@ func (b *Backend) addSeal(w http.ResponseWriter, r *http.Request, sid string) {
 		return
 	}
 	next.Services[f.Service] = policy.Service{Key: f.Key, Auth: policy.AuthAESGCMSeal, Project: f.Project}
-	cfg := &policy.Config{Rules: b.ownRules(), AccessList: next}
+	cfg := &policy.Config{Rules: b.rules(), AccessList: next}
 	if err := cfg.Validate(); err != nil {
 		again(http.StatusBadRequest, err.Error())
 		return
@@ -224,7 +224,7 @@ func (b *Backend) addSeal(w http.ResponseWriter, r *http.Request, sid string) {
 		if err != nil {
 			return err
 		}
-		saved, err := policy.SaveAccess(b.ownRules(), next)
+		saved, err := policy.SaveAccess(b.rules(), next)
 		if err != nil {
 			if delErr := store.Delete(b.StorePath, full); delErr != nil {
 				err = errors.Join(err, fmt.Errorf("removing the new seal key failed too: %w", delErr))
