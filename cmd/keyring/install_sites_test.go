@@ -304,8 +304,16 @@ func TestInstallKeepsOtherCaddySites(t *testing.T) {
 		t.Fatalf("candidates after the run: %q, want only %q", left, foreign)
 	}
 
-	// A temporary file that cannot be made stops the install and leaves
-	// none of this run's other temporary files behind.
+	// Probe files are created lazily: a plain import never allocates them, so
+	// probe mktemp failure does not stop an upgrade with plain imports.
+	writeFile(t, filepath.Join(web, "Caddyfile"), imp(llm)+"\n")
+	if out, err = runCaddyfileBlockAfter(t, web, "ok", `mktemp() { case $1 in */Caddyfile.probe.*|*/probe-site.*|*/probe-empty.*) return 1 ;; esac; command mktemp "$@"; }`); err != nil {
+		t.Fatalf("plain import depended on probe allocation: %v\n%s", err, out)
+	}
+
+	// When an import needs Caddy's probe, a probe file that cannot be made
+	// stops the install and leaves none of this run's temporary files behind.
+	writeFile(t, filepath.Join(web, "Caddyfile"), imp(llm)+" \"arg\"\n")
 	for _, failing := range []string{"Caddyfile.probe", "probe-site", "probe-empty"} {
 		out, err = runCaddyfileBlockAfter(t, web, "ok", `mktemp() { case $1 in */`+failing+`.*) return 1 ;; esac; command mktemp "$@"; }`)
 		if err == nil {
@@ -318,6 +326,32 @@ func TestInstallKeepsOtherCaddySites(t *testing.T) {
 					t.Fatalf("mktemp %s failing left %s", failing, f)
 				}
 			}
+		}
+	}
+}
+
+func TestInstallProbeHostFailureStops(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	web := filepath.Join(t.TempDir(), "keyring web")
+	if err := os.MkdirAll(web, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	site := filepath.Join(web, "site.caddy")
+	writeFile(t, site, "https://site.example.com {\n}\n")
+	orig := "import \"" + site + "\" \"quoted\"\n"
+	writeFile(t, filepath.Join(web, "Caddyfile"), orig)
+	out, err := runCaddyfileBlockAfter(t, web, "ok", "tr() { return 7; }")
+	if err == nil {
+		t.Fatalf("failing tr in probe host generation did not stop install:\n%s", out)
+	}
+	if after, _ := os.ReadFile(filepath.Join(web, "Caddyfile")); string(after) != orig {
+		t.Fatalf("Caddyfile changed after probe host failure:\n%s", after)
+	}
+	for _, pattern := range []string{"Caddyfile.candidate.*", "Caddyfile.probe.*", "probe-site.*", "probe-empty.*"} {
+		if left, _ := filepath.Glob(filepath.Join(web, pattern)); len(left) != 0 {
+			t.Fatalf("probe host failure left temp files: %v", left)
 		}
 	}
 }

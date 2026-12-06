@@ -1305,7 +1305,9 @@ func (c *Config) Validate() error {
 			}
 		}
 	}
-	if k := c.Consent; k != nil {
+	if c.Consent != nil {
+		k := *c.Consent
+		c.Consent = &k
 		if err := k.validate(c, listen); err != nil {
 			return err
 		}
@@ -1414,7 +1416,7 @@ func (c *Config) Validate() error {
 					return fmt.Errorf("role %s, service %s: %w", name, svcName, err)
 				}
 			} else if access.hasSealFields() {
-				return fmt.Errorf("role %s, service %s: seal_ops and the seal caps apply only to aes-gcm-seal services", name, svcName)
+				return fmt.Errorf("role %s, service %s: seal fields apply only to a single aes-gcm-seal service", name, svcName)
 			}
 		}
 		for project, access := range role.Projects {
@@ -1431,7 +1433,7 @@ func (c *Config) Validate() error {
 				return fmt.Errorf("role %s, project %s: bitcoin limits apply only to a single bitcoin-psbt-sign service", name, project)
 			}
 			if access.hasSealFields() {
-				return fmt.Errorf("role %s, project %s: seal_ops and the seal caps apply only to a single aes-gcm-seal service", name, project)
+				return fmt.Errorf("role %s, project %s: seal fields apply only to a single aes-gcm-seal service", name, project)
 			}
 		}
 	}
@@ -2028,15 +2030,14 @@ func checkKeySharing(services map[string]Service, notifyToken string) error {
 		}
 		// The APIKEY:SECRET only signs (a bitfinex-hmac service takes no
 		// other key): a service of another kind naming it (its key, an
-		// extra header, a client secret, or a pool over its values) would
-		// send the secret as it is (#235). The same value stored under
-		// another name is StoredKeyUses' to find.
-		base, _ := store.SplitPart(bitfinex.Key)
+		// extra header, or a client secret; pools are already rejected by
+		// the pool pass above) would send the secret as it is (#235). The
+		// same value stored under another name is StoredKeyUses' to find.
 		for name, svc := range services {
 			if svc.Auth == AuthBitfinex {
 				continue
 			}
-			if slices.Contains(svc.KeyNames(), bitfinex.Key) || svc.KeyPool && svc.Key == base {
+			if slices.Contains(svc.KeyNames(), bitfinex.Key) {
 				return fmt.Errorf("service %s: %s is the key of bitfinex-hmac service %s; only bitfinex-hmac services may use it", name, bitfinex.Key, bitfinexName)
 			}
 		}

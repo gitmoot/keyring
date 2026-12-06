@@ -85,6 +85,7 @@ First failure: {{.FirstFailure.UTC.Format "2006-01-02T15:04:05Z"}}; last failure
 
 {{define "newkey"}}{{template "top" .}}
 <div class="head"><h1>Add a key</h1></div>
+<p class="hint">Need a generated key for private text? <a href="#seal">Create a seal service</a> below.</p>
 <div class="card">
 {{with .Error}}<p class="error">{{.}}</p>{{end}}
 <form method="post" action="/keys"><input type="hidden" name="csrf" value="{{.CSRF}}">
@@ -318,7 +319,7 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 <form method="post" action="/access/{{.Form.Role}}/{{.Form.Service}}"><input type="hidden" name="csrf" value="{{.CSRF}}">
 <label class="switch"><input type="checkbox" name="on" value="yes"{{if .Form.On}} checked{{end}}> <span>{{.Form.Role}} may use {{.Form.Service}}</span></label>
 {{if .Seal}}<p class="lbl">Seal ops</p>
-<div class="sealops">{{$f := .Form}}{{range .SealOps}}<label class="check"><input type="checkbox" name="seal_op" value="{{.}}"{{if $f.HasSeal .}} checked{{end}}> {{.}}</label>{{end}}<label class="check"><input type="checkbox" name="seal_require_ticket" value="yes"{{if .Form.RequireTicket}} checked{{end}}> Require a single-use ticket on every call</label></div>
+<div class="sealops">{{$f := .Form}}{{range .SealOps}}<label class="check"><input type="checkbox" name="seal_op" value="{{.}}"{{if $f.HasSeal .}} checked{{end}}> {{.}}</label>{{end}}<label class="check"><input type="checkbox" name="seal_require_ticket" value="yes"{{if .Form.RequireTicket}} checked{{end}}> Require a single-use ticket on encrypt, match and reveal</label></div>
 <div class="two"><label>Encrypts per day (UTC)<input name="max_encrypts" inputmode="numeric" value="{{.Form.MaxEncrypts}}" placeholder="optional, with encrypt"></label>
 <label>Matches per day (UTC)<input name="max_matches" inputmode="numeric" value="{{.Form.MaxMatches}}" placeholder="needed with match"></label></div>
 <label>Reveals per day (UTC)<input name="max_reveals" inputmode="numeric" value="{{.Form.MaxReveals}}" placeholder="1 to {{.SealMaxReveals}}, needed with reveal"></label>

@@ -40,7 +40,7 @@ func testKeyValue(ctx context.Context, h *Handler, service, value string) (int, 
 		keys = map[string]string{}
 	}
 	keys[snap.config.Services[service].Key] = value
-	return h.TestKey(ctx, snap.config, keys, service, nil)
+	return h.TestKey(ctx, TestView{config: snap.config, keys: keys}, service)
 }
 
 type seen struct {

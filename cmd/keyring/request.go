@@ -26,7 +26,7 @@ import (
 // the role's token is made there if it is missing, and only its SHA-256 is
 // sent: the token never leaves this machine. The owner approves the request
 // in the dashboard, and picks a proposed service's key there.
-func fileRequest(upstream, role string, services, projects []string, newService *requests.NewService, note, tokensDir string, stdout io.Writer) error {
+func fileRequest(upstream, role string, services, projects []string, newService *requests.NewService, note, tokensDir string, stdout, stderr io.Writer) error {
 	u, err := relay.CheckUpstream(upstream)
 	if err != nil {
 		return err
@@ -52,16 +52,18 @@ func fileRequest(upstream, role string, services, projects []string, newService 
 	if note != "" {
 		body["note"] = note
 	}
+	var sha string
+	var created bool
 	if tokensDir != "" {
-		sha, created, err := roleToken(tokensDir, role)
+		var err error
+		sha, created, err = roleToken(tokensDir, role)
 		if err != nil {
 			return err
 		}
-		body["fingerprint"] = sha
-		fmt.Fprintf(stdout, "token fingerprint (the dashboard shows it on the request): %s\n", sha)
 		if created {
-			fmt.Fprintf(stdout, "made %s; restart the relay so it uses it\n", filepath.Join(tokensDir, role+".token"))
+			fmt.Fprintf(stderr, "made %s; restart the relay so it uses it\n", filepath.Join(tokensDir, role+".token"))
 		}
+		body["fingerprint"] = sha
 	}
 	raw, _ := json.Marshal(body)
 	client := &http.Client{Timeout: 20 * time.Second}
@@ -72,10 +74,22 @@ func fileRequest(upstream, role string, services, projects []string, newService 
 	defer resp.Body.Close()
 	answer, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode != http.StatusAccepted {
-		return fmt.Errorf("keyring answered %d: %s", resp.StatusCode, strings.TrimSpace(string(answer)))
+		msg := strings.TrimSpace(string(answer))
+		if tokensDir != "" && resp.StatusCode == http.StatusBadRequest && strings.Contains(msg, "a request cannot change its token") {
+			return fmt.Errorf("keyring answered %d: %s; drop --new to request more services with its current token", resp.StatusCode, msg)
+		}
+		return fmt.Errorf("keyring answered %d: %s", resp.StatusCode, msg)
 	}
 	var out struct{ ID string }
-	_ = json.Unmarshal(answer, &out)
+	if err := json.Unmarshal(answer, &out); err != nil || out.ID == "" {
+		return fmt.Errorf("keyring answered %d without a request id: %s", resp.StatusCode, strings.TrimSpace(string(answer)))
+	}
+	if tokensDir != "" {
+		fmt.Fprintf(stdout, "token fingerprint (the dashboard shows it on the request): %s\n", sha)
+		if !created {
+			fmt.Fprintf(stdout, "using %s; restart the relay so it uses it\n", filepath.Join(tokensDir, role+".token"))
+		}
+	}
 	asked := append([]string(nil), services...)
 	for _, p := range projects {
 		asked = append(asked, "project "+p)

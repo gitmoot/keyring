@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
@@ -343,6 +345,87 @@ func TestSealTicketAppendFailure(t *testing.T) {
 	}
 	if w := sealPost(h, "reveal", map[string]string{"ct": s.CT, "nonce": s.Nonce, "key_id": s.KeyID, "aad": "a", "purpose": "rights_request", "ticket": "FAIL-3"}); w.Code != 200 {
 		t.Fatalf("FAIL-3 after recovery: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestSealAddRevealDoubleFailureMarksTicketConsumed(t *testing.T) {
+	k1, _ := seal.Generate()
+	keys := map[string]string{"NAMES.1": k1, "API_KEY": "sk"}
+	cfg := sealConfig(t, sealAll)
+	h, _, dir := sealHandler(t, cfg, keys)
+	s := sealEncrypt(t, h, "Ada", "a")
+
+	var logs bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(origOut) })
+
+	restoreErr := errors.New("injected inbox restore failure")
+	var revealWrites int
+	h.seal.writeState = func(path string, v any) error {
+		if path == h.seal.revealsPath {
+			revealWrites++
+			if revealWrites == 2 {
+				return restoreErr
+			}
+		}
+		return writeSealState(path, v)
+	}
+	h.seal.appendTicket = func(path, day string, digest [32]byte) error {
+		return errors.New("injected ticket append failure")
+	}
+
+	// Reveal saves to inbox, ticket append fails, inbox restore fails:
+	// must return the stable public 503 error (not the raw restore error), log the
+	// restore error for the operator, and mark the ticket consumed because the reveal stayed durable.
+	w := sealPost(h, "reveal", map[string]string{
+		"ct": s.CT, "nonce": s.Nonce, "key_id": s.KeyID, "aad": "a",
+		"purpose": "rights_request", "ticket": "DOUBLE-FAIL-1",
+	})
+	if w.Code != 503 || !strings.Contains(w.Body.String(), errSealTicketsUnavailable.Error()) {
+		t.Fatalf("double failure = %d %s, want 503 with %q", w.Code, w.Body, errSealTicketsUnavailable.Error())
+	}
+	if strings.Contains(w.Body.String(), restoreErr.Error()) {
+		t.Fatalf("double failure leaked raw rollback error to agent: %s", w.Body)
+	}
+	if !strings.Contains(logs.String(), restoreErr.Error()) {
+		t.Fatalf("double failure did not log rollback error for operator: %q", logs.String())
+	}
+	if got := sealReveals(t, h, "names"); len(got) != 1 || got[0].Ticket != "DOUBLE-FAIL-1" {
+		t.Fatalf("reveal should remain durable: %+v", got)
+	}
+
+	// Clear hooks and retry with the same ticket: must be refused (409) so a second reveal is never added.
+	h.seal.writeState = nil
+	h.seal.appendTicket = nil
+	w = sealPost(h, "reveal", map[string]string{
+		"ct": s.CT, "nonce": s.Nonce, "key_id": s.KeyID, "aad": "a",
+		"purpose": "rights_request", "ticket": "DOUBLE-FAIL-1",
+	})
+	if w.Code != 409 || !strings.Contains(w.Body.String(), "ticket already used") {
+		t.Fatalf("retry after double failure = %d %s, want 409 ticket already used", w.Code, w.Body)
+	}
+	if got := sealReveals(t, h, "names"); len(got) != 1 {
+		t.Fatalf("retry added duplicate reveal: %+v", got)
+	}
+
+	// Close and reopen: the retained reveal in the inbox must still mark the ticket consumed.
+	h.CloseSeal()
+	h2 := New(cfg, keys, &bytes.Buffer{})
+	if err := h2.OpenSeal(filepath.Join(dir, "keys.json")); err != nil {
+		t.Fatalf("reopen seal: %v", err)
+	}
+	t.Cleanup(h2.CloseSeal)
+	h2.ServeSealInbox()
+	w = sealPost(h2, "reveal", map[string]string{
+		"ct": s.CT, "nonce": s.Nonce, "key_id": s.KeyID, "aad": "a",
+		"purpose": "rights_request", "ticket": "DOUBLE-FAIL-1",
+	})
+	if w.Code != 409 || !strings.Contains(w.Body.String(), "ticket already used") {
+		t.Fatalf("retry after reopen = %d %s, want 409 ticket already used", w.Code, w.Body)
+	}
+	if got := sealReveals(t, h2, "names"); len(got) != 1 {
+		t.Fatalf("retry after reopen added duplicate reveal: %+v", got)
 	}
 }
 

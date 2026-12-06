@@ -271,7 +271,7 @@ func (b *Backend) moveValues(moves, add map[string]string, notes func(meta map[s
 				return errSealEdit
 			}
 		}
-		if err := checkMoves(keyNamesOf(cfg, keys, ""), keys, moves, add); err != nil {
+		if err := checkMoves(cfg, keys, moves, add); err != nil {
 			return err
 		}
 		stored, put = map[string]string{}, maps.Clone(add)
@@ -377,38 +377,50 @@ func (e moveRefused) Error() string { return "change refused: " + e.code }
 
 // checkMoves checks moves (old name -> new name) and the names add gives
 // against names (keyNamesOf: every name stored or sent by a service) and
-// keys, the store read inside the fence. Every moved name is still its
-// key's (a key's bare name may be moved without being stored while its key
-// has a name), and no new name is taken: neither the name itself nor, for a
-// key renamed, any name of its new key, bare or part. Names the change
-// moves away do not count as taken.
-func checkMoves(names map[string]bool, keys, moves, add map[string]string) error {
+// checkMoves checks moves and add against cfg and keys, the store read
+// inside the fence. Every moved name is still its key's (a key's bare name
+// may be moved without being stored while its key has a name), and no new
+// name is taken: neither the name itself nor, for a key renamed, any name
+// of its new key, bare or part. Names the change moves away do not count
+// as taken.
+func checkMoves(cfg *policy.Config, keys, moves, add map[string]string) error {
+	for to := range add {
+		if _, ok := keys[to]; ok {
+			if _, away := moves[to]; !away {
+				return moveRefused{"value-taken"}
+			}
+		}
+	}
+	if len(moves) == 0 {
+		return nil
+	}
+	wantBases := make(map[string]bool, len(moves)*2)
+	for from, to := range moves {
+		fromBase, _ := store.SplitPart(from)
+		toBase, _ := store.SplitPart(to)
+		wantBases[fromBase] = true
+		wantBases[toBase] = true
+	}
+	names := map[string]bool{}
 	held := map[string]bool{}  // bases with a name
 	taken := map[string]bool{} // bases with a name that stays
-	for n := range names {
-		base, _ := store.SplitPart(n)
+	visitKeyNames(cfg, keys, func(base string) bool { return wantBases[base] }, func(n, base string, _ bool) {
+		names[n] = true
 		held[base] = true
 		if _, moved := moves[n]; !moved {
 			taken[base] = true
 		}
-	}
+	})
 	for from, to := range moves {
 		fromBase, part := store.SplitPart(from)
-		if _, ok := names[from]; !ok && (part != "" || !held[fromBase]) {
+		if !names[from] && (part != "" || !held[fromBase]) {
 			return moveRefused{"value-unknown"}
 		}
 		toBase, _ := store.SplitPart(to)
 		if toBase != fromBase && taken[toBase] {
 			return moveRefused{"name-taken"}
 		}
-		if _, ok := names[to]; ok {
-			if _, away := moves[to]; !away {
-				return moveRefused{"value-taken"}
-			}
-		}
-	}
-	for to := range add {
-		if _, ok := keys[to]; ok {
+		if names[to] {
 			if _, away := moves[to]; !away {
 				return moveRefused{"value-taken"}
 			}
@@ -762,7 +774,7 @@ func (b *Backend) removeValue(w http.ResponseWriter, r *http.Request, sid string
 	)
 	refuse := func(code string) error { refusal = code; return errRefused }
 	// Once the value is gone, no seal call still answers with it.
-	_, err := CommitStore(b.Proxy, b.StorePath, StoreChange{Edit: func(cfg *policy.Config, keys map[string]string) error {
+	err := CommitStore(b.Proxy, b.StorePath, StoreChange{Edit: func(cfg *policy.Config, keys map[string]string) error {
 		var baseStored bool
 		parts, baseStored = keyParts(cfg, keys, name, meta[name])
 		isSeal := sealHeld(keys, name) || cfg.SealKeyOf(name) != ""

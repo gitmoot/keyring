@@ -74,7 +74,7 @@ key's slot before it gets its nonce and keeps it until Bitfinex's answer headers
 come back (or the send failed), so Bitfinex always sees a key's nonces in increasing
 order, even when many agents call at once. This holds for every service that holds
 the same `APIKEY:SECRET` and for the key test. Calls with different API keys do not
-wait for each other. A call is never retried. A call that ends while it waits for the
+wait for each other. A call whose outcome is unknown is never retried (see above). A call that ends while it waits for the
 slot (the agent hung up or timed out) takes no nonce and sends nothing; the proxy
 answers 503 `the call ended while waiting for the key's previous Bitfinex call;
 nothing was sent`, and so does the key test.

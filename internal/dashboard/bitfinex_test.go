@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -194,64 +193,26 @@ func midRename(e *env, from, to string) func() {
 
 // duringRename runs send while midRename holds the change lock: send must
 // wait for the lock, as it reads settings and store together under it. The
-// rename is put in force only once send's goroutine is seen parked on the
-// lock in settingsAndStore (changeLockWaiter), so it has read nothing yet,
-// however the goroutines are scheduled. A send that finishes, or waits for
-// the lock elsewhere, read without it.
+// rename is put in force only once send's goroutine reaches
+// settingsAndStore (via beforeSettingsAndStore), so it has read nothing
+// yet, however the goroutines are scheduled. A send that finishes before
+// reaching settingsAndStore read without the lock.
 func duringRename(e *env, from, to string, send func() *httptest.ResponseRecorder) *httptest.ResponseRecorder {
 	e.t.Helper()
+	reached := make(chan struct{})
+	e.backend.beforeSettingsAndStore = func() { reached <- struct{}{} }
+	defer func() { e.backend.beforeSettingsAndStore = nil }()
 	finish := midRename(e, from, to)
 	done := make(chan *httptest.ResponseRecorder, 1)
 	go func() { done <- send() }()
-	for {
-		if waiter := changeLockWaiter(); waiter == "(*Backend).settingsAndStore" {
-			break
-		} else if waiter != "" {
-			finish()
-			e.t.Fatalf("waited for the change lock in %s, after reading without it", waiter)
-		}
-		select {
-		case w := <-done:
-			finish()
-			e.t.Fatalf("finished during the rename: %d %s %s", w.Code, w.Header().Get("Location"), w.Body)
-		default:
-			runtime.Gosched()
-		}
+	select {
+	case <-reached:
+	case w := <-done:
+		finish()
+		e.t.Fatalf("finished during the rename without taking settingsAndStore: %d %s %s", w.Code, w.Header().Get("Location"), w.Body)
 	}
 	finish()
 	return <-done
-}
-
-// changeLockWaiter is the dashboard function (such as
-// "(*Backend).settingsAndStore") in which a goroutine is parked in
-// sync.Mutex.Lock, from the stacks of runtime.Stack; "" when none is. Only
-// the goroutine duringRename starts runs dashboard code meanwhile, and the
-// lock it can wait for is the change lock midRename holds.
-func changeLockWaiter() string {
-	buf := make([]byte, 64<<10)
-	for {
-		n := runtime.Stack(buf, true)
-		if n < len(buf) {
-			buf = buf[:n]
-			break
-		}
-		buf = make([]byte, 2*len(buf))
-	}
-	const pkg = "github.com/gitmoot/keyring/internal/dashboard."
-	for _, g := range strings.Split(string(buf), "\n\n") {
-		if !strings.Contains(g, " [sync.Mutex.Lock") {
-			continue
-		}
-		for _, line := range strings.Split(g, "\n") {
-			if fn, ok := strings.CutPrefix(line, pkg); ok {
-				if i := strings.LastIndex(fn, "("); i > 0 {
-					fn = fn[:i]
-				}
-				return fn
-			}
-		}
-	}
-	return ""
 }
 
 // A key test is judged on the settings and the store read together: with

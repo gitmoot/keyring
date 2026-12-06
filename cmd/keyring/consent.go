@@ -42,7 +42,7 @@ func (k storeKeys) Set(name, value string) error {
 func (k storeKeys) SetAll(values map[string]string) error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	_, err := dashboardpkg.CommitStore(k.proxy, k.path, dashboardpkg.StoreChange{Edit: func(cfg *policy.Config, keys map[string]string) error {
+	err := dashboardpkg.CommitStore(k.proxy, k.path, dashboardpkg.StoreChange{Edit: func(cfg *policy.Config, keys map[string]string) error {
 		for name, value := range values {
 			if !store.ValidName(name) {
 				return fmt.Errorf("invalid key name %q: use letters, digits and _", name)
@@ -64,7 +64,7 @@ func (k storeKeys) SetAll(values map[string]string) error {
 func (k storeKeys) Delete(name string) error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	_, err := dashboardpkg.CommitStore(k.proxy, k.path, dashboardpkg.StoreChange{Edit: func(_ *policy.Config, keys map[string]string) error {
+	err := dashboardpkg.CommitStore(k.proxy, k.path, dashboardpkg.StoreChange{Edit: func(_ *policy.Config, keys map[string]string) error {
 		if _, ok := keys[name]; !ok {
 			return fmt.Errorf("no key named %q", name)
 		}
@@ -81,7 +81,7 @@ func (k storeKeys) Delete(name string) error {
 func (k storeKeys) DeleteAll(names []string) error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	_, err := dashboardpkg.CommitStore(k.proxy, k.path, dashboardpkg.StoreChange{Edit: func(_ *policy.Config, keys map[string]string) error {
+	err := dashboardpkg.CommitStore(k.proxy, k.path, dashboardpkg.StoreChange{Edit: func(_ *policy.Config, keys map[string]string) error {
 		for _, name := range names {
 			delete(keys, name)
 		}

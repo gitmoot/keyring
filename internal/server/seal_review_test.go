@@ -470,7 +470,7 @@ func TestSealRevealRefusedOnceServiceRemoved(t *testing.T) {
 	gone.Services = map[string]policy.Service{"api": cfg.Services["api"]}
 	h.Swap(&gone, keys)
 	now := time.Now()
-	err := h.addReveal(SealReveal{Role: "phobos", Service: "names", Ticket: "t"}, sealTicketDigest("names", "t"), now.UTC().Format(time.DateOnly), now)
+	err := h.addReveal(SealReveal{Role: "phobos", Service: "names", Ticket: "t", KeyID: seal.KeyID("NAMES.1", k1)}, "NAMES", k1, sealTicketDigest("names", "t"), now.UTC().Format(time.DateOnly), now)
 	if !errors.Is(err, errSealServiceRemoved) || len(h.seal.reveals) != 0 {
 		t.Fatalf("reveal for a removed service = %v, kept %d", err, len(h.seal.reveals))
 	}
@@ -492,6 +492,55 @@ func TestSealRevealRefusedOnceServiceRemoved(t *testing.T) {
 	h.Swap(cfg, keys)
 	if orphans := h.SealOrphanReveals(); len(orphans) != 0 {
 		t.Fatalf("a live seal service's reveal listed as orphan: %+v", orphans)
+	}
+}
+
+// A same-name seal service replacement (different key base or different key
+// material) must be refused at reveal enqueue, not accepted just because the
+// service name and auth kind still match.
+func TestSealRevealRefusedOnSameNameReplacement(t *testing.T) {
+	k1, _ := seal.Generate()
+	k2, _ := seal.Generate()
+	cfg := sealConfig(t, sealAll)
+	keys := map[string]string{"NAMES.1": k1, "API_KEY": "sk"}
+	h, _, _ := sealHandler(t, cfg, keys)
+	s := sealEncrypt(t, h, "Ada", "a")
+
+	// Case 1: same service name, same auth kind, replaced with a new key base.
+	replaced := *cfg
+	replaced.Services = map[string]policy.Service{
+		"api":   cfg.Services["api"],
+		"names": {Key: "NAMES_V2", Auth: policy.AuthAESGCMSeal},
+	}
+	h.Swap(&replaced, map[string]string{"NAMES_V2.1": k2, "API_KEY": "sk"})
+
+	now := time.Now()
+	err := h.addReveal(
+		SealReveal{Role: "phobos", Service: "names", Ticket: "t-replace-1", AAD: "a", KeyID: s.KeyID, CT: s.CT, Nonce: s.Nonce},
+		"NAMES", k1, sealTicketDigest("names", "t-replace-1"), now.UTC().Format(time.DateOnly), now,
+	)
+	if !errors.Is(err, errSealServiceRemoved) || len(h.seal.reveals) != 0 {
+		t.Fatalf("same-name replacement (new key base) = %v, kept %d", err, len(h.seal.reveals))
+	}
+
+	// Case 2: same service name and key base, but key value replaced.
+	h.Swap(cfg, map[string]string{"NAMES.1": k2, "API_KEY": "sk"})
+	err = h.addReveal(
+		SealReveal{Role: "phobos", Service: "names", Ticket: "t-replace-2", AAD: "a", KeyID: s.KeyID, CT: s.CT, Nonce: s.Nonce},
+		"NAMES", k1, sealTicketDigest("names", "t-replace-2"), now.UTC().Format(time.DateOnly), now,
+	)
+	if !errors.Is(err, errSealServiceRemoved) || len(h.seal.reveals) != 0 {
+		t.Fatalf("same-name replacement (new key value) = %v, kept %d", err, len(h.seal.reveals))
+	}
+
+	// Case 3: original service and key restored -> enqueue succeeds.
+	h.Swap(cfg, keys)
+	err = h.addReveal(
+		SealReveal{Role: "phobos", Service: "names", Ticket: "t-replace-ok", AAD: "a", KeyID: s.KeyID, CT: s.CT, Nonce: s.Nonce},
+		"NAMES", k1, sealTicketDigest("names", "t-replace-ok"), now.UTC().Format(time.DateOnly), now,
+	)
+	if err != nil || len(h.seal.reveals) != 1 {
+		t.Fatalf("matching service identity = %v, kept %d", err, len(h.seal.reveals))
 	}
 }
 

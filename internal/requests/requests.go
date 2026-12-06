@@ -184,10 +184,13 @@ func Check(r Request, access policy.AccessList) error {
 	if len(r.Note) > maxNote {
 		return fmt.Errorf("note longer than %d characters", maxNote)
 	}
-	_, exists := access.Roles[r.Role]
+	existing, exists := access.Roles[r.Role]
 	switch {
 	case exists && r.Fingerprint != "":
-		return fmt.Errorf("agent %s exists: a request cannot change its token", r.Role)
+		if existing.TokenSHA256 == r.Fingerprint {
+			return fmt.Errorf("agent %s already exists; a request cannot change its token", r.Role)
+		}
+		return fmt.Errorf("agent %s exists with a different token fingerprint; a request cannot change its token", r.Role)
 	case !exists && !fingerprint.MatchString(r.Fingerprint):
 		return fmt.Errorf("new agent %s needs its token's sha256 (64 lowercase hex characters, from keyring new-token)", r.Role)
 	}

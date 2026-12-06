@@ -53,6 +53,9 @@ type Backend struct {
 	Now   func() time.Time
 	// Version is the running release, shown in the sidebar.
 	Version string
+	// beforeSettingsAndStore is an optional test hook called right before
+	// settingsAndStore acquires Mu.
+	beforeSettingsAndStore func()
 }
 
 // navProject is one project in the sidebar.
@@ -211,29 +214,18 @@ func valueOrder(meta map[string]KeyMeta) map[string][]string {
 
 // rules are the running rules: a SIGHUP may have changed allow_sources since
 // the start, and a dashboard change must not roll that back.
-func (b *Backend) rules() policy.Rules { return b.Proxy.Config().Rules }
-
-// ownRules is a copy of the running rules a change may validate: Validate
-// stores parsed forms in the consent settings, so the copy has its own;
-// the running ones are read by consent requests without b.Mu.
-func (b *Backend) ownRules() policy.Rules {
-	rules := b.rules()
-	if rules.Consent != nil {
-		consent := *rules.Consent
-		rules.Consent = &consent
-	}
-	return rules
+func (b *Backend) rules() policy.Rules {
+	return b.Proxy.Config().Rules
 }
 
-// diskConfig is the settings a reload would load: the running rules (their
-// own copy, ownRules) and the access file on disk, validated.
+// diskConfig is the settings a reload would load: the running rules and the
+// access file on disk, validated.
 func (b *Backend) diskConfig() (*policy.Config, error) {
 	access, err := policy.LoadAccess(b.rules().AccessFile)
 	if err != nil {
 		return nil, err
 	}
-	rules := b.ownRules()
-	cfg := &policy.Config{Rules: rules, AccessList: access}
+	cfg := &policy.Config{Rules: b.rules(), AccessList: access}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -482,15 +474,13 @@ var errRefused = errors.New("change refused")
 // the map written, inside proxy's seal fence. The change is decided on the
 // map the write reads, never on an earlier read: a value another writer
 // stored meanwhile is kept and put in force, and once CommitStore returns
-// no seal call answers with a value the change removed or replaced. It
-// returns the map published. Every key change of the dashboard and of
-// consent links that is one store write goes through it; one that saves
-// the access file too (moveValues, addSeal) runs its writes, rollback and
-// one publication in its own seal fence. Never call it inside another
-// SealFence.
-func CommitStore(proxy *server.Handler, path string, c StoreChange) (map[string]string, error) {
-	var published map[string]string
-	err := proxy.SealFence(func() error {
+// no seal call answers with a value the change removed or replaced. Every
+// key change of the dashboard and of consent links that is one store write
+// goes through it; one that saves the access file too (moveValues, addSeal)
+// runs its writes, rollback and one publication in its own seal fence.
+// Never call it inside another SealFence.
+func CommitStore(proxy *server.Handler, path string, c StoreChange) error {
+	return proxy.SealFence(func() error {
 		cfg := proxy.Config()
 		keys, err := store.Update(path, func(keys map[string]string) error { return c.Edit(cfg, keys) })
 		if err != nil {
@@ -501,10 +491,8 @@ func CommitStore(proxy *server.Handler, path string, c StoreChange) (map[string]
 		} else {
 			proxy.Swap(cfg, keys)
 		}
-		published = keys
 		return nil
 	})
-	return published, err
 }
 
 // writeMeta writes the key notes at path, replacing the file atomically.
@@ -557,16 +545,20 @@ func (b *Backend) rowsOf(keys map[string]string) ([]keyRow, error) {
 	usage := b.Proxy.Usage()
 	has := keyNamesOf(cfg, keys, "")
 	// One row per key: MODAL.id and MODAL.secret are the parts of MODAL.
-	parts := groupParts(has, meta)
+	byBase := map[string]map[string]bool{}
 	var bases []string
-	for _, name := range slices.Sorted(maps.Keys(has)) {
-		base, _ := store.SplitPart(name)
-		bases = append(bases, base)
+	for full, ok := range has {
+		base, _ := store.SplitPart(full)
+		if byBase[base] == nil {
+			byBase[base] = map[string]bool{}
+			bases = append(bases, base)
+		}
+		byBase[base][full] = ok
 	}
-	bases = compact(bases)
+	slices.Sort(bases)
 	rows := make([]keyRow, 0, len(bases))
 	for _, name := range bases {
-		row := keyRow{Name: name, HasValue: has[name], Parts: parts[name], baseStored: has[name], Label: meta[name].label("")}
+		row := keyRow{Name: name, HasValue: has[name], Parts: partsFor(byBase[name], meta[name]), baseStored: has[name], Label: meta[name].label("")}
 		row.AnyValue = row.HasValue
 		named := false // a named value is stored (MODAL.id)
 		for _, p := range row.Parts {
@@ -659,52 +651,66 @@ func (b *Backend) rowsOf(keys map[string]string) ([]keyRow, error) {
 	return rows, nil
 }
 
-// keyNamesOf is every name the keys table shows, of key base alone unless
-// base is "": each stored name (true) and each name a service sends that
-// has no value (false).
-func keyNamesOf(cfg *policy.Config, keys map[string]string, base string) map[string]bool {
-	of := func(name string) bool {
-		b, _ := store.SplitPart(name)
-		return base == "" || b == base
-	}
-	has := map[string]bool{}
+// visitKeyNames calls fn for every stored key name (stored=true) and every
+// service-referenced key name not already stored (stored=false) whose base
+// satisfies keep (or all bases when keep is nil).
+func visitKeyNames(cfg *policy.Config, keys map[string]string, keep func(base string) bool, fn func(name, base string, stored bool)) {
 	for name := range keys {
-		if of(name) {
-			has[name] = true
+		base, _ := store.SplitPart(name)
+		if keep == nil || keep(base) {
+			fn(name, base, true)
 		}
 	}
 	for _, svc := range cfg.Services {
 		for _, kn := range svc.KeyNames() {
-			if !has[kn] && of(kn) {
-				has[kn] = false
+			if _, stored := keys[kn]; stored {
+				continue
+			}
+			base, _ := store.SplitPart(kn)
+			if keep == nil || keep(base) {
+				fn(kn, base, false)
 			}
 		}
 	}
+}
+
+// keyNamesOf is every name the keys table shows, of key base alone unless
+// base is "": each stored name (true) and each name a service sends that
+// has no value (false).
+func keyNamesOf(cfg *policy.Config, keys map[string]string, base string) map[string]bool {
+	var keep func(string) bool
+	if base != "" {
+		keep = func(b string) bool { return b == base }
+	}
+	has := map[string]bool{}
+	visitKeyNames(cfg, keys, keep, func(name, _ string, stored bool) {
+		if !has[name] {
+			has[name] = stored
+		}
+	})
 	return has
 }
 
-// groupParts gives each key the names in has that are its parts (MODAL.id
-// and MODAL.secret are the parts of MODAL), in its list order from meta.
-func groupParts(has map[string]bool, meta map[string]KeyMeta) map[string][]keyPart {
-	parts := map[string][]keyPart{}
+// partsFor turns one base key's names in has into its parts (MODAL.id and
+// MODAL.secret are the parts of MODAL), in its list order from m.
+func partsFor(has map[string]bool, m KeyMeta) []keyPart {
+	var parts []keyPart
 	for _, full := range slices.Sorted(maps.Keys(has)) {
-		if base, part := store.SplitPart(full); part != "" {
-			parts[base] = append(parts[base], keyPart{Name: part, Full: full, HasValue: has[full]})
+		if _, part := store.SplitPart(full); part != "" {
+			parts = append(parts, keyPart{Name: part, Full: full, HasValue: has[full]})
 		}
 	}
-	for base, p := range parts {
-		orderParts(p, meta[base])
-	}
+	orderParts(parts, m)
 	return parts
 }
 
 // keyParts is what rowsOf gives key name's row as Parts, by the same rules
-// (keyNamesOf, groupParts) without the rest of the row: its values stored
+// (keyNamesOf, partsFor) without the rest of the row: its values stored
 // under a part and those a service names, in its list order m, and whether
 // a value is stored under the bare name.
 func keyParts(cfg *policy.Config, keys map[string]string, name string, m KeyMeta) (parts []keyPart, baseStored bool) {
 	has := keyNamesOf(cfg, keys, name)
-	return groupParts(has, map[string]KeyMeta{name: m})[name], has[name]
+	return partsFor(has, m), has[name]
 }
 
 // poolsKey reports whether a key_pool service sends the values of key.
@@ -1331,7 +1337,7 @@ func (b *Backend) addKey(w http.ResponseWriter, r *http.Request, sid string) {
 	}
 	var status int
 	var refusal string
-	_, err = CommitStore(b.Proxy, b.StorePath, StoreChange{
+	err = CommitStore(b.Proxy, b.StorePath, StoreChange{
 		Order: valueOrder(meta),
 		Edit: func(cfg *policy.Config, keys map[string]string) error {
 			if keyStored(keys, name) {
@@ -1940,14 +1946,17 @@ func (b *Backend) testService(cfg *policy.Config, name string) string {
 // well as the store's own. The lock is let go before it returns, so the
 // slow call that sends with the pair holds up no change; that call uses
 // this read alone, never a later read of either.
-func (b *Backend) settingsAndStore() (cfg *policy.Config, keys map[string]string, live map[string]bool, err error) {
+func (b *Backend) settingsAndStore() (server.TestView, error) {
+	if b.beforeSettingsAndStore != nil {
+		b.beforeSettingsAndStore()
+	}
 	b.Mu.Lock()
 	defer b.Mu.Unlock()
-	if keys, err = store.Load(b.StorePath); err != nil {
-		return nil, nil, nil, err
+	keys, err := store.Load(b.StorePath)
+	if err != nil {
+		return server.TestView{}, err
 	}
-	cfg, live = b.Proxy.ConfigInForce()
-	return cfg, keys, live, nil
+	return b.Proxy.TestView(keys), nil
 }
 
 // testKey tests a key with the first service that uses it. The service, the
@@ -1956,11 +1965,12 @@ func (b *Backend) settingsAndStore() (cfg *policy.Config, keys map[string]string
 // services that named it then, and on the values the proxy signs with now.
 func (b *Backend) testKey(w http.ResponseWriter, r *http.Request, sid string) {
 	name := r.PathValue("name")
-	cfg, keys, live, err := b.settingsAndStore()
+	view, err := b.settingsAndStore()
 	if err != nil {
 		b.fail(w, sid, err)
 		return
 	}
+	cfg, keys := view.Config(), view.Keys()
 	sname := b.testService(cfg, name)
 	if sname == "" {
 		http.Redirect(w, r, "/keys/"+name+"?error=no-test", http.StatusSeeOther)
@@ -2003,7 +2013,7 @@ func (b *Backend) testKey(w http.ResponseWriter, r *http.Request, sid string) {
 			}
 			sent[kn] = v
 		}
-		status, testErr = b.Proxy.TestKey(ctx, cfg, keys, sname, live)
+		status, testErr = b.Proxy.TestKey(ctx, view, sname)
 	}
 	m := KeyMeta{CheckedAt: b.Now().UTC()}
 	switch {
@@ -2095,7 +2105,7 @@ func (b *Backend) replaceKey(w http.ResponseWriter, r *http.Request, sid string)
 	refuse := func(q url.Values) error { back = q; return errRefused }
 	// Live at once with the running config, as upload does: nothing can fail
 	// after the value is stored, so the store and the keyring agree (#128).
-	_, err := CommitStore(b.Proxy, b.StorePath, StoreChange{Edit: func(cfg *policy.Config, keys map[string]string) error {
+	err := CommitStore(b.Proxy, b.StorePath, StoreChange{Edit: func(cfg *policy.Config, keys map[string]string) error {
 		parts, _ := keyParts(cfg, keys, name, KeyMeta{})
 		target = name
 		if part != "" || len(parts) > 0 {
@@ -2323,7 +2333,7 @@ func (b *Backend) deleteKey(w http.ResponseWriter, r *http.Request, sid string) 
 		// Once the values are gone, no seal call still answers with them.
 		// One store write: if it fails, no value is deleted and the proxy
 		// keeps what the store still holds.
-		_, err := CommitStore(b.Proxy, b.StorePath, StoreChange{Edit: func(cfg *policy.Config, keys map[string]string) error {
+		err := CommitStore(b.Proxy, b.StorePath, StoreChange{Edit: func(cfg *policy.Config, keys map[string]string) error {
 			if !confirmedSeal && (cfg.SealKeyOf(name) != "" || sealHeld(keys, name)) {
 				return errRefused
 			}
@@ -2337,7 +2347,10 @@ func (b *Backend) deleteKey(w http.ResponseWriter, r *http.Request, sid string) 
 			}
 			for kn := range keys {
 				if ofKey(kn) {
-					return fmt.Errorf("%s was stored meanwhile; nothing was deleted", kn)
+					if len(removed) > 0 {
+						return fmt.Errorf("%s was stored meanwhile; services were removed, but no stored values were deleted", kn)
+					}
+					return fmt.Errorf("%s was stored meanwhile; no stored values were deleted", kn)
 				}
 			}
 			return nil

@@ -46,11 +46,12 @@ func noticeChannelNames() []string {
 // and on the values the proxy signs with now.
 func (b *Backend) testNotice(w http.ResponseWriter, r *http.Request, sid string) {
 	name := r.PathValue("name")
-	cfg, keys, live, err := b.settingsAndStore()
+	view, err := b.settingsAndStore()
 	if err != nil {
 		b.fail(w, sid, err)
 		return
 	}
+	cfg := view.Config()
 	svc, ok := cfg.Services[name]
 	if !ok || svc.Auth != policy.AuthBitcoinPSBTSign {
 		b.notFound(w, sid)
@@ -65,7 +66,7 @@ func (b *Backend) testNotice(w http.ResponseWriter, r *http.Request, sid string)
 		b.renderService(w, sid, http.StatusConflict, f, "", "", "No signature notice channel is set in the rules file.")
 		return
 	}
-	err = server.SendNotice(r.Context(), cfg, keys, live, "keyring: test signature notice from the dashboard ("+name+")")
+	err = server.SendNotice(r.Context(), view, "keyring: test signature notice from the dashboard ("+name+")")
 	fields := map[string]any{"channel": cfg.Notify.Channel, "service": name, "sent": err == nil}
 	if err != nil {
 		fields["error"] = err.Error()

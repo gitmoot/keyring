@@ -202,14 +202,33 @@ func (h *Handler) clientFor(svc policy.Service) *http.Client {
 // Config returns the settings in use.
 func (h *Handler) Config() *policy.Config { return h.snap.Load().config }
 
-// ConfigInForce returns the settings in use and the APIKEY:SECRET values
-// the proxy signs Bitfinex calls with now (policy.AccessList.BitfinexValues
-// of the keys in use), from one snapshot. A caller that sends values from a
-// store read, which may be ahead of the proxy's, refuses these as well as
-// the store's own (TestKey, SendNotice).
-func (h *Handler) ConfigInForce() (*policy.Config, map[string]bool) {
+// TestView binds the settings in force, a store read taken alongside them,
+// and the APIKEY:SECRET values the proxy signs Bitfinex calls with from the
+// same snapshot, so TestKey and SendNotice always judge refusals against
+// all three together.
+type TestView struct {
+	config *policy.Config
+	keys   map[string]string
+	live   map[string]bool
+}
+
+// Config returns the settings bound to v.
+func (v TestView) Config() *policy.Config { return v.config }
+
+// Keys returns the stored values bound to v.
+func (v TestView) Keys() map[string]string { return v.keys }
+
+// TestView captures the settings in use and the APIKEY:SECRET values the
+// proxy signs Bitfinex calls with now from one snapshot, bound to keys (the
+// store read taken alongside it). Pass the returned view to TestKey or
+// SendNotice.
+func (h *Handler) TestView(keys map[string]string) TestView {
 	snap := h.snap.Load()
-	return snap.config, snap.config.BitfinexValues(snap.keys)
+	return TestView{
+		config: snap.config,
+		keys:   keys,
+		live:   snap.config.BitfinexValues(snap.keys),
+	}
 }
 
 // CheckStoredKeyChange refuses settings next with stored values keys when,
@@ -973,7 +992,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// and sends the one call, the key's calls in turn. It refuses a call
 		// it gives up on before taking a nonce, and never retries one whose
 		// outcome is unknown.
-		resp, err = h.sendBitfinex(r.Context(), svc, bfxKey, bfxChecked, header.Clone(), bfxBody)
+		resp, err = h.sendBitfinex(r.Context(), svc, bfxKey, bfxChecked, header, bfxBody)
 		var refusal *bitfinexRefusal
 		if errors.As(err, &refusal) {
 			h.refund(roleName, service, access.DailyRequests, day)
@@ -1219,27 +1238,27 @@ func outboundURL(svc policy.Service, rest string) *url.URL {
 	return target
 }
 
-// TestKey sends the test request of the service named service in cfg with
-// keys, the settings and stored values the caller read together, and
+// TestKey sends the test request of the service named service in view and
 // returns the status code. The service, the key sent (keys[svc.Key]), the
 // values it names and the values it may not send (refusedValues) all come
-// from cfg and keys, never from the settings in force now: a key renamed
-// since the caller's read cannot pair the new names with the old store. The
-// values it may not send are judged on that store, even when it is ahead of
-// the proxy's (keyring set before a reload), and include live, the
-// APIKEY:SECRET values the proxy signs Bitfinex calls with now
-// (ConfigInForce): after a rotation on disk only, a value the proxy still
-// signs with can sit in keys under another name that no bitfinex-hmac
-// service of cfg names. It never returns the reply body, which could echo
-// the key. For an oauth2 service, the key is the refresh token: the test
-// mints an access token with it and the client secret in keys.
-func (h *Handler) TestKey(ctx context.Context, cfg *policy.Config, keys map[string]string, service string, live map[string]bool) (int, error) {
+// from view, never from the settings in force now: a key renamed since the
+// caller's read cannot pair the new names with the old store. The values it
+// may not send are judged on view's store, even when it is ahead of the
+// proxy's (keyring set before a reload), and include the live Bitfinex
+// signing values captured in view (Handler.TestView): after a rotation on
+// disk only, a value the proxy still signs with can sit in keys under
+// another name that no bitfinex-hmac service of cfg names. It never returns
+// the reply body, which could echo the key. For an oauth2 service, the key
+// is the refresh token: the test mints an access token with it and the
+// client secret in keys.
+func (h *Handler) TestKey(ctx context.Context, view TestView, service string) (int, error) {
+	cfg, keys := view.config, view.keys
 	svc, ok := cfg.Services[service]
 	if !ok {
 		return 0, fmt.Errorf("no service %s", service)
 	}
 	bitfinex := cfg.BitfinexValues(keys)
-	for v := range live {
+	for v := range view.live {
 		if bitfinex == nil {
 			bitfinex = map[string]bool{}
 		}
