@@ -407,13 +407,15 @@ func TestServicesListingPoolHealthGrantedOnly(t *testing.T) {
 		"CLAUDE_KEYS.3": "sk-3",
 		"CLAUDE_KEYS.4": "sk-4",
 	}, &bytes.Buffer{})
-	h.SetValueOrder(map[string][]string{"CLAUDE_KEYS": {"1", "2", "3", "4"}})
-	h.SetValueLabels(map[string]string{
-		"CLAUDE_KEYS.1": "dead-key",
-		"CLAUDE_KEYS.2": "primary",
-		"CLAUDE_KEYS.3": "busy-key",
-		"CLAUDE_KEYS.4": "spare",
-	})
+	h.SetValueMeta(
+		map[string][]string{"CLAUDE_KEYS": {"1", "2", "3", "4"}},
+		map[string]string{
+			"CLAUDE_KEYS.1": "dead-key",
+			"CLAUDE_KEYS.2": "primary",
+			"CLAUDE_KEYS.3": "busy-key",
+			"CLAUDE_KEYS.4": "spare",
+		},
+	)
 	target, _ := url.Parse(up.URL)
 	h.client.Transport = upstreamAt{target}
 	clock := &testClock{t: time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)}
@@ -425,7 +427,7 @@ func TestServicesListingPoolHealthGrantedOnly(t *testing.T) {
 	}
 	// Mark .3 as cooling (429 Retry-After: 90) directly via poolFailed to test busy state.
 	snap := h.snap.Load()
-	h.poolFailed("CLAUDE_KEYS.3", snap.gens["CLAUDE_KEYS.3"], 429, verdict{true, false, 90 * time.Second, "429 rate limit"}, clock.now())
+	h.poolFailed("claude-api", "CLAUDE_KEYS.3", snap.gens["CLAUDE_KEYS.3"], 429, verdict{true, false, 90 * time.Second, "429 rate limit"}, clock.now())
 
 	// Granted role gets full pool health in pool order.
 	granted := list(t, h, "", testToken)
@@ -518,5 +520,121 @@ func TestServicesListingSharedPoolSendability(t *testing.T) {
 	qry := byName["qry-svc"].Pool
 	if len(qry) != 2 || qry[0].Name != "SHARED_KEYS.1" || qry[0].State != "ready" || qry[0].Reason != "" || qry[1].State != "ready" {
 		t.Fatalf("qry-svc pool = %+v", qry)
+	}
+}
+
+// #248 review: when a visible service and a client-owned (hidden) service share
+// a key pool, calling only the hidden service keeps scheduler state shared but
+// must not disclose calls_today, refusals_today, or last_used on the observer's
+// visible service entry.
+func TestServicesListingSharedPoolHidesOtherServiceActivity(t *testing.T) {
+	const observerToken = "observer-token-0123456789abcdef"
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Header.Get("X-Api-Key") {
+		case "sk-1":
+			w.WriteHeader(http.StatusUnauthorized)
+		case "sk-2":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer up.Close()
+
+	cfg := &policy.Config{
+		Rules: policy.Rules{Listen: "127.0.0.1:7701", AllowSources: []string{caller}, AuditLog: "audit.log"},
+		AccessList: policy.AccessList{
+			Projects: map[string]policy.Project{
+				"acme": {ClientOwned: true},
+			},
+			Services: map[string]policy.Service{
+				"public-api": {Base: "https://api.example.com", Key: "SHARED_KEYS", Auth: policy.AuthHeader, Header: "X-Api-Key", KeyPool: true},
+				"hidden-api": {Base: "https://api.example.com", Key: "SHARED_KEYS", Auth: policy.AuthHeader, Header: "X-Api-Key", KeyPool: true, Project: "acme"},
+			},
+			Roles: map[string]policy.Role{
+				"phobos":   {TokenSHA256: tokenHash(testToken), Access: map[string]policy.Access{"hidden-api": allowAll}},
+				"observer": {TokenSHA256: tokenHash(observerToken), Access: map[string]policy.Access{"public-api": allowAll}},
+			},
+		},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	h := New(cfg, map[string]string{
+		"SHARED_KEYS.1": "sk-1",
+		"SHARED_KEYS.2": "sk-2",
+	}, &bytes.Buffer{})
+	h.SetValueMeta(map[string][]string{"SHARED_KEYS": {"1", "2"}}, nil)
+	target, _ := url.Parse(up.URL)
+	h.client.Transport = upstreamAt{target}
+	clock := &testClock{t: time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)}
+	h.now = clock.now
+
+	// Call only the hidden service: .1 is refused (401), .2 succeeds (200).
+	if w := call(h, "POST", "/hidden-api/v1/run", testToken, nil); w.Code != http.StatusOK {
+		t.Fatalf("hidden-api call = %d %s", w.Code, w.Body)
+	}
+
+	// Observer sees public-api with shared scheduler states, but zero activity.
+	obs := list(t, h, "", observerToken)
+	if len(obs.Services) != 1 || obs.Services[0].Name != "public-api" {
+		t.Fatalf("observer services = %+v", obs.Services)
+	}
+	pubPool := obs.Services[0].Pool
+	if len(pubPool) != 2 {
+		t.Fatalf("public-api pool = %+v", pubPool)
+	}
+	if pubPool[0].Name != "SHARED_KEYS.1" || pubPool[0].State != "failing" || pubPool[0].CallsToday != 0 || pubPool[0].RefusalsToday != 0 || pubPool[0].LastUsed != "" {
+		t.Fatalf("observer member 0 = %+v, want failing with 0 calls, 0 refusals, empty last_used", pubPool[0])
+	}
+	if pubPool[1].Name != "SHARED_KEYS.2" || pubPool[1].State != "working" || pubPool[1].CallsToday != 0 || pubPool[1].RefusalsToday != 0 || pubPool[1].LastUsed != "" {
+		t.Fatalf("observer member 1 = %+v, want working with 0 calls, 0 refusals, empty last_used", pubPool[1])
+	}
+
+	// Caller granted hidden-api still sees hidden-api's own activity.
+	ph := list(t, h, "", testToken)
+	var hidPool []PoolMember
+	for _, s := range ph.Services {
+		if s.Name == "hidden-api" {
+			hidPool = s.Pool
+		}
+	}
+	if len(hidPool) != 2 || hidPool[0].RefusalsToday != 1 || hidPool[1].CallsToday != 1 || hidPool[1].LastUsed != "2026-12-08T12:00:00Z" {
+		t.Fatalf("hidden-api pool = %+v", hidPool)
+	}
+}
+
+// #248 review: scoped IPv6 origins must keep the escaped %25 zone delimiter so
+// url.Parse accepts the published origin.
+func TestServicesListingScopedIPv6Origin(t *testing.T) {
+	const raw = "https://[fe80::1%25eth0]:443/api"
+	const want = "https://[fe80::1%25eth0]:443"
+
+	cfg := &policy.Config{
+		Rules: policy.Rules{Listen: "127.0.0.1:7701", AllowSources: []string{caller}, AuditLog: "audit.log"},
+		AccessList: policy.AccessList{
+			Services: map[string]policy.Service{
+				"ipv6-svc": {Base: raw, Key: "K", Auth: policy.AuthBearer},
+			},
+			Roles: map[string]policy.Role{
+				"phobos": {TokenSHA256: tokenHash(testToken), Access: map[string]policy.Access{"ipv6-svc": allowAll}},
+			},
+		},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	h := New(cfg, map[string]string{"K": "secret"}, &bytes.Buffer{})
+	got := list(t, h, "", testToken)
+	if len(got.Services) != 1 || got.Services[0].Settings == nil {
+		t.Fatalf("services = %+v", got.Services)
+	}
+	origin := got.Services[0].Settings.Origin
+	if origin != want {
+		t.Fatalf("origin = %q, want %q", origin, want)
+	}
+	if _, err := url.Parse(origin); err != nil {
+		t.Fatalf("url.Parse(%q) failed: %v", origin, err)
 	}
 }

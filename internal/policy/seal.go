@@ -162,29 +162,6 @@ func sealPart(part string) bool {
 	return true
 }
 
-// keyValues are the values of key base as a key pool sees them: its named
-// values in list order, or the plain one.
-func keyValues(base string, keys map[string]string, order []string) []string {
-	var parts []string
-	for name, value := range keys {
-		if b, part := store.SplitPart(name); b == base && part != "" && value != "" {
-			parts = append(parts, part)
-		}
-	}
-	if len(parts) == 0 {
-		if keys[base] != "" {
-			return []string{base}
-		}
-		return nil
-	}
-	store.OrderParts(parts, order)
-	out := make([]string, len(parts))
-	for i, part := range parts {
-		out[i] = base + "." + part
-	}
-	return out
-}
-
 // SealKeyOf names the seal service whose key name (any of its values, or
 // the key itself) belongs to, or "".
 func (a AccessList) SealKeyOf(name string) string {
