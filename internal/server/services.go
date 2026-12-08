@@ -40,8 +40,8 @@ type ServiceEntry struct {
 	// Call is the path to call after the relay's /<role>, when granted. A
 	// tunnel has none: its WebSocket upgrade does not pass the relay.
 	Call string `json:"call,omitempty"`
-	// Settings holds the non-secret configuration of the service, shown for
-	// every listed service.
+	// Settings holds the non-secret configuration of the service, shown to
+	// a caller with a role token for every service it sees listed.
 	Settings *ServiceSettings `json:"settings,omitempty"`
 	// Pool holds per-value health for a granted key-pool service, in pool
 	// order. Never shown for non-granted services.
@@ -168,9 +168,11 @@ func (h *Handler) listServices(w http.ResponseWriter, r *http.Request, snap *sna
 			Auth:     svc.Auth,
 			Kind:     serviceKind(svc),
 			Project:  svc.Project,
-			Settings: serviceSettings(svc, snap.keys),
 		}
 		if role != nil {
+			// Settings go to agents only (owner, 2026-12-08): a caller
+			// without a role token is not an agent yet.
+			e.Settings = serviceSettings(svc, snap.keys)
 			if acc, ok := cfg.AccessFor(*role, name); ok && !acc.Expired(now) && cfg.ProjectStopped(svc, now) == "" {
 				e.Granted, e.Methods, e.Paths, e.Call = true, acc.EffectiveMethods(), slices.Clone(acc.Paths), serviceCall(name, svc)
 				if svc.KeyPool {

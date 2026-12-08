@@ -300,6 +300,15 @@ func TestServicesListingIncludesSettingsAndNeverLeaksSecrets(t *testing.T) {
 		if _, ok := byName["private-svc"]; ok {
 			t.Fatalf("%s: client-owned service must remain hidden", tc.label)
 		}
+		if tc.token == "" {
+			// A caller without a role token is not an agent: names only.
+			for _, s := range l.Services {
+				if s.Settings != nil {
+					t.Fatalf("anonymous: %s has settings %+v", s.Name, s.Settings)
+				}
+			}
+			continue
+		}
 		c := byName["custom-api"]
 		if c.Settings == nil {
 			t.Fatalf("%s: custom-api missing settings", tc.label)
@@ -423,8 +432,11 @@ func TestServicesListingPoolHealthGrantedOnly(t *testing.T) {
 		if err := json.Unmarshal(w.Body.Bytes(), &l); err != nil {
 			t.Fatal(err)
 		}
-		if len(l.Services) != 1 || l.Services[0].Pool != nil || l.Services[0].Settings == nil || l.Services[0].Settings.KeyValues != 4 {
+		if len(l.Services) != 1 || l.Services[0].Pool != nil {
 			t.Fatalf("%s: entry = %+v", tc.label, l.Services)
+		}
+		if s := l.Services[0].Settings; (tc.token != "") != (s != nil && s.KeyValues == 4) {
+			t.Fatalf("%s: settings = %+v", tc.label, s)
 		}
 	}
 }
