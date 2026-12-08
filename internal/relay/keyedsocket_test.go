@@ -322,8 +322,9 @@ func TestKeyedWebSocketRefusals(t *testing.T) {
 				break
 			}
 		}
-		if strings.Contains(string(seen), northflankKey) {
-			t.Fatal("key reached the caller")
+		// Review of PR 256: not even the key's first part reaches the caller.
+		if strings.Contains(string(seen), northflankKey[:8]) {
+			t.Fatalf("the key's start reached the caller: %q", seen)
 		}
 		deadline := time.Now().Add(5 * time.Second)
 		for !strings.Contains(audit.String(), "sent the key back") && time.Now().Before(deadline) {

@@ -262,13 +262,7 @@ func (rl *Relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	for name, values := range resp.Header {
-		skip := false
-		for _, h := range hopByHop {
-			if strings.EqualFold(name, h) {
-				skip = true
-			}
-		}
-		if skip {
+		if hopByHopHeader(name) {
 			continue
 		}
 		for _, v := range values {

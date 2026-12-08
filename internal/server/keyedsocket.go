@@ -92,8 +92,10 @@ type wsFrame struct {
 
 // readWSFrame reads one frame: masked (client to server) or not (server to
 // client) as masked says, no extension bits, control frames short and whole,
-// known opcodes only, the payload at most limit bytes.
-func readWSFrame(r *bufio.Reader, masked bool, limit int64) (wsFrame, error) {
+// known opcodes only, the payload at most limit bytes. allow, if set, judges
+// the frame's kind before its payload is read. The tunnel and the keyed
+// WebSocket share it.
+func readWSFrame(r *bufio.Reader, masked bool, limit int64, allow func(fin bool, op byte) error) (wsFrame, error) {
 	var h [2]byte
 	if _, err := io.ReadFull(r, h[:]); err != nil {
 		return wsFrame{}, err
@@ -127,6 +129,11 @@ func readWSFrame(r *bufio.Reader, masked bool, limit int64) (wsFrame, error) {
 		return wsFrame{}, protocolError(closeProtocol)
 	case control && f.op != opClose && f.op != opPing && f.op != opPong:
 		return wsFrame{}, protocolError(closeProtocol)
+	}
+	if allow != nil {
+		if err := allow(f.fin, f.op); err != nil {
+			return wsFrame{}, err
+		}
 	}
 	var mask [4]byte
 	if masked {
@@ -193,7 +200,7 @@ func keyFirstMessage(from *bufio.Reader, to io.Writer, path, key string, up *ato
 	var msg []byte
 	started := false
 	for {
-		f, err := readWSFrame(from, true, keyedFirstMessageLimit)
+		f, err := readWSFrame(from, true, keyedFirstMessageLimit, nil)
 		if err != nil {
 			var pe protocolError
 			if errors.As(err, &pe) {
@@ -346,7 +353,9 @@ func (h *Handler) openKeyedSocket(w http.ResponseWriter, r *http.Request, svc po
 		done <- socketEnd{closeNormal, ""}
 	}()
 	// Service to caller, frame by frame, each checked for the key (with the
-	// end of the previous one, for a key split across frames).
+	// end of the previous one, for a key split across frames). A frame is
+	// passed on before the next arrives, so one that ends in the start of
+	// the key closes the WebSocket too (keyEcho).
 	go func() {
 		ur := bufio.NewReader(upstream)
 		longest := 0
@@ -355,7 +364,7 @@ func (h *Handler) openKeyedSocket(w http.ResponseWriter, r *http.Request, svc po
 		}
 		var tail []byte
 		for {
-			f, err := readWSFrame(ur, false, keyedFrameLimit)
+			f, err := readWSFrame(ur, false, keyedFrameLimit, nil)
 			if err != nil {
 				var pe protocolError
 				if errors.As(err, &pe) {
@@ -366,11 +375,9 @@ func (h *Handler) openKeyedSocket(w http.ResponseWriter, r *http.Request, svc po
 				return
 			}
 			seen := append(tail, f.payload...)
-			for _, form := range forms {
-				if bytes.Contains(seen, form) {
-					done <- socketEnd{closePolicy, "the service sent the key back"}
-					return
-				}
+			if keyEcho(seen, forms) {
+				done <- socketEnd{closePolicy, "the service sent the key back"}
+				return
 			}
 			if keep := longest - 1; keep > 0 && len(seen) > keep {
 				tail = append(tail[:0], seen[len(seen)-keep:]...)
@@ -417,4 +424,26 @@ wait:
 	if end.reason != "" {
 		rec.Note += ": " + end.reason
 	}
+}
+
+// keyPrefixShown is the most of a key's start a frame may end with: a key
+// split across frames is caught in the frame that ends with its first
+// keyPrefixShown bytes (fewer for a short key), so at most that much less
+// one byte ever reaches the caller, never all but the last byte.
+const keyPrefixShown = 8
+
+// keyEcho reports whether seen holds a form of the key, or ends with the
+// start of one that is long enough to matter.
+func keyEcho(seen []byte, forms [][]byte) bool {
+	for _, form := range forms {
+		if bytes.Contains(seen, form) {
+			return true
+		}
+		for k := min(len(form)-1, len(seen)); k >= min(keyPrefixShown, max(1, len(form)/4)); k-- {
+			if bytes.HasSuffix(seen, form[:k]) {
+				return true
+			}
+		}
+	}
+	return false
 }

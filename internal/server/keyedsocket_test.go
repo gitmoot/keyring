@@ -47,3 +47,24 @@ func TestSetKeyAt(t *testing.T) {
 		}
 	}
 }
+
+// Review of PR 256: a frame is passed on before the next one arrives, so a
+// frame that ends in the start of the key counts as sending it back once
+// that start is long enough to matter; a frame that does not is passed.
+func TestKeyEchoCatchesTheStartOfASplitKey(t *testing.T) {
+	const key = "nf-api-token-0123456789abcdef-0123" // 34 bytes: the 8-byte limit applies
+	forms := secretForms(key)
+	for seen, want := range map[string]bool{
+		"stdout: all fine":                    false,
+		"error: token " + key + " rejected":   true,
+		"error: token " + key[:len(key)-1]:    true,
+		"error: token " + key[:8]:             true,
+		"error: token " + key[:7]:             false,
+		"nf-":                                 false,
+		"error: token " + key[:12] + " later": false,
+	} {
+		if got := keyEcho([]byte(seen), forms); got != want {
+			t.Errorf("%q: %v, want %v", seen, got, want)
+		}
+	}
+}
