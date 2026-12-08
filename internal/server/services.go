@@ -2,7 +2,9 @@ package server
 
 import (
 	"encoding/json"
+	"maps"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -18,8 +20,10 @@ import (
 // to roles with access to them.
 const ServicesPath = "/_keyring/services"
 
-// ServiceEntry is one service as an agent sees it. It never holds a key, a
-// key name or any setting that names one.
+// ServiceEntry is one service as an agent sees it. It includes the service's
+// non-secret settings (never any key value, header value, OAuth secret,
+// signing/seal key material, or notice token) and, when granted to a pooled
+// service, per-value pool health.
 type ServiceEntry struct {
 	Name     string `json:"name"`
 	Provider string `json:"provider,omitempty"`
@@ -36,6 +40,49 @@ type ServiceEntry struct {
 	// Call is the path to call after the relay's /<role>, when granted. A
 	// tunnel has none: its WebSocket upgrade does not pass the relay.
 	Call string `json:"call,omitempty"`
+	// Settings holds the non-secret configuration of the service, shown to
+	// a caller with a role token for every service it sees listed.
+	Settings *ServiceSettings `json:"settings,omitempty"`
+	// Pool holds per-value health for a granted key-pool service, in pool
+	// order. Never shown for non-granted services.
+	Pool []PoolMember `json:"pool,omitempty"`
+}
+
+// ServiceSettings is the non-secret configuration of a listed service.
+type ServiceSettings struct {
+	Origin       string          `json:"origin,omitempty"`
+	Auth         string          `json:"auth,omitempty"`
+	Header       string          `json:"header,omitempty"`
+	Param        string          `json:"param,omitempty"`
+	Scheme       string          `json:"scheme,omitempty"`
+	Key          string          `json:"key,omitempty"`
+	KeyPool      bool            `json:"key_pool,omitempty"`
+	KeyValues    int             `json:"key_values,omitempty"`
+	HasTest      bool            `json:"has_test,omitempty"`
+	FixedHeaders []string        `json:"fixed_headers,omitempty"`
+	ExtraHeaders []string        `json:"extra_headers,omitempty"`
+	ForwardRole  bool            `json:"forward_role,omitempty"`
+	TLSPin       bool            `json:"tls_pin,omitempty"`
+	OAuth2       *OAuth2Settings `json:"oauth2,omitempty"`
+}
+
+// OAuth2Settings holds the public OAuth2 client settings of a service (never
+// the client secret or refresh token, and never any path/query on token_url).
+type OAuth2Settings struct {
+	TokenOrigin string `json:"token_origin,omitempty"`
+	ClientID    string `json:"client_id,omitempty"`
+}
+
+// PoolMember is one pooled value's health as a granted agent sees it.
+type PoolMember struct {
+	Name          string `json:"name"`
+	Label         string `json:"label,omitempty"`
+	State         string `json:"state"`
+	Until         string `json:"until,omitempty"`
+	Reason        string `json:"reason,omitempty"`
+	CallsToday    int    `json:"calls_today"`
+	RefusalsToday int    `json:"refusals_today"`
+	LastUsed      string `json:"last_used,omitempty"`
 }
 
 // askHint is how an agent asks the owner for a service it may not use.
@@ -110,14 +157,37 @@ func (h *Handler) listServices(w http.ResponseWriter, r *http.Request, snap *sna
 	}
 	search := r.URL.Query().Get("search")
 	cfg := snap.config
+	var usage map[string]keyUsageSummary
 	entries := []ServiceEntry{}
 	for _, name := range cfg.SearchServices(role, search, now) {
 		svc := cfg.Services[name]
-		e := ServiceEntry{Name: name, Provider: svc.Provider(), Auth: svc.Auth, Kind: serviceKind(svc), Project: svc.Project}
+		e := ServiceEntry{
+			Name:     name,
+			Provider: svc.Provider(),
+			Auth:     svc.Auth,
+			Kind:     serviceKind(svc),
+			Project:  svc.Project,
+		}
 		if role != nil {
+			// Settings go to agents only (owner, 2026-12-08): a caller
+			// without a role token is not an agent yet.
+			var members []string
+			keyValues := 0
 			if acc, ok := cfg.AccessFor(*role, name); ok && !acc.Expired(now) && cfg.ProjectStopped(svc, now) == "" {
 				e.Granted, e.Methods, e.Paths, e.Call = true, acc.EffectiveMethods(), slices.Clone(acc.Paths), serviceCall(name, svc)
+				if svc.KeyPool {
+					members = policy.PoolMembers(svc, snap.keys, snap.order[svc.Key])
+					keyValues = len(members)
+					if usage == nil {
+						usage = h.poolUsageByKey(now)
+					}
+					e.Pool = h.servicePoolHealth(svc, members, snap, now, usage)
+				}
 			}
+			if !e.Granted || !svc.KeyPool {
+				keyValues = len(policy.KeyValues(svc, snap.keys, nil))
+			}
+			e.Settings = serviceSettings(svc, keyValues)
 		}
 		entries = append(entries, e)
 	}
@@ -139,4 +209,95 @@ func truncate(s string, n int) string {
 		return s[:n]
 	}
 	return s
+}
+
+// urlOrigin returns scheme://host (including port if present), stripping any
+// userinfo, path, query, or fragment so embedded URL credentials cannot leak.
+func urlOrigin(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
+}
+
+func serviceSettings(svc policy.Service, keyValues int) *ServiceSettings {
+	st := &ServiceSettings{
+		Origin:      urlOrigin(svc.Base),
+		Auth:        svc.Auth,
+		Header:      svc.Header,
+		Param:       svc.Param,
+		Scheme:      svc.Scheme,
+		Key:         svc.Key,
+		KeyPool:     svc.KeyPool,
+		KeyValues:   keyValues,
+		HasTest:     svc.TestPath != "",
+		ForwardRole: svc.ForwardRole,
+		TLSPin:      svc.TLSPinSHA256 != "",
+	}
+	if len(svc.FixedHeaders) > 0 {
+		st.FixedHeaders = slices.Sorted(maps.Keys(svc.FixedHeaders))
+	}
+	if len(svc.ExtraHeaders) > 0 {
+		st.ExtraHeaders = slices.Sorted(maps.Keys(svc.ExtraHeaders))
+	}
+	if svc.OAuth2 != nil {
+		tokenOrigin := urlOrigin(svc.OAuth2.TokenURL)
+		if tokenOrigin != "" || svc.OAuth2.ClientID != "" {
+			st.OAuth2 = &OAuth2Settings{
+				TokenOrigin: tokenOrigin,
+				ClientID:    svc.OAuth2.ClientID,
+			}
+		}
+	}
+	return st
+}
+
+func (h *Handler) servicePoolHealth(svc policy.Service, members []string, snap *snapshot, now time.Time, usage map[string]keyUsageSummary) []PoolMember {
+	if len(members) == 0 {
+		return nil
+	}
+	out := make([]PoolMember, 0, len(members))
+	for _, member := range members {
+		m := PoolMember{
+			Name:  member,
+			Label: snap.labels[member],
+		}
+		if u, ok := usage[member]; ok {
+			m.CallsToday = u.callsToday
+			if !u.lastUsed.IsZero() {
+				m.LastUsed = u.lastUsed.UTC().Format(time.RFC3339)
+			}
+		}
+		if unsendableKey(svc, snap.keys[member], snap.keys) != "" {
+			m.State = "failing"
+			m.Reason = "cannot be sent by this service"
+			out = append(out, m)
+			continue
+		}
+		st := h.poolKeyRuntimeStatus(member, snap.gens[member], now)
+		m.RefusalsToday = st.FailuresToday
+		switch st.State {
+		case "working":
+			m.State = "working"
+		case "cooling":
+			m.State = "busy"
+			if !st.Until.IsZero() {
+				m.Until = st.Until.UTC().Format(time.RFC3339)
+			}
+		case "failing":
+			m.State = "failing"
+			m.Reason = st.Reason
+			if !st.Until.IsZero() {
+				m.Until = st.Until.UTC().Format(time.RFC3339)
+			}
+		default:
+			m.State = "ready"
+		}
+		out = append(out, m)
+	}
+	return out
 }

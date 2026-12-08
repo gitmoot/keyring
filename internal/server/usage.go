@@ -125,6 +125,35 @@ func (h *Handler) Usage() []Usage {
 	return out
 }
 
+// keyUsageSummary is today's call count and latest use time for one store key.
+type keyUsageSummary struct {
+	callsToday int
+	lastUsed   time.Time
+}
+
+// poolUsageByKey aggregates today's calls and latest use time per store key
+// name in one pass over the usage table, without cloning history or sorting.
+func (h *Handler) poolUsageByKey(now time.Time) map[string]keyUsageSummary {
+	today := now.UTC().Format("2006-01-02")
+	h.usage.mu.Lock()
+	defer h.usage.mu.Unlock()
+	out := make(map[string]keyUsageSummary, len(h.usage.rows))
+	for _, u := range h.usage.rows {
+		if u.Key == "" {
+			continue
+		}
+		s := out[u.Key]
+		if u.Day == today {
+			s.callsToday += u.Calls
+		}
+		if u.LastUsed.After(s.lastUsed) {
+			s.lastUsed = u.LastUsed
+		}
+		out[u.Key] = s
+	}
+	return out
+}
+
 // RestoreUsage loads a saved table, for example after a restart.
 func (h *Handler) RestoreUsage(rows []Usage) {
 	h.usage.mu.Lock()

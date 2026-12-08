@@ -517,3 +517,190 @@ func TestKeyPoolGenericProvider(t *testing.T) {
 		t.Fatalf("generic 429: %+v", st)
 	}
 }
+
+const geminiBase = "https://generativelanguage.googleapis.com"
+
+type fakeGemini struct {
+	mu     sync.Mutex
+	answer map[string]func(w http.ResponseWriter)
+	seen   []string
+}
+
+func (f *fakeGemini) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	key := r.URL.Query().Get("key")
+	_, _ = io.ReadAll(r.Body)
+	f.mu.Lock()
+	f.seen = append(f.seen, key)
+	a := f.answer[key]
+	f.mu.Unlock()
+	if a == nil {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}`)
+		return
+	}
+	a(w)
+}
+
+func geminiPoolHandler(t *testing.T, up *httptest.Server, keys map[string]string) (*Handler, *bytes.Buffer, *testClock) {
+	t.Helper()
+	svc := policy.Service{Base: geminiBase, Key: "GEMINI_KEY", Auth: policy.AuthQuery, Param: "key", KeyPool: true}
+	cfg := &policy.Config{
+		Rules: policy.Rules{Listen: "127.0.0.1:7701", AllowSources: []string{caller}, AuditLog: "audit.log"},
+		AccessList: policy.AccessList{
+			Services: map[string]policy.Service{"gemini": svc},
+			Roles:    map[string]policy.Role{"phobos": {TokenSHA256: tokenHash(testToken), Access: map[string]policy.Access{"gemini": allowAll}}},
+		},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	audit := &bytes.Buffer{}
+	h := New(cfg, keys, audit)
+	h.SetValueOrder(map[string][]string{"GEMINI_KEY": {"1", "2"}})
+	target, _ := url.Parse(up.URL)
+	h.client.Transport = upstreamAt{target}
+	clock := &testClock{t: time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)}
+	h.now = clock.now
+	return h, audit, clock
+}
+
+// #248: Gemini reports an invalid API key as HTTP 400 (status INVALID_ARGUMENT
+// with details reason API_KEY_INVALID, or message containing "API key not
+// valid"). The pool sets that value aside for an hour and retries with the
+// next value.
+func TestGeminiInvalidKeyPoolFailover(t *testing.T) {
+	realInvalidKeyBody := `{
+  "error": {
+    "code": 400,
+    "message": "API key not valid. Please pass a valid API key.",
+    "status": "INVALID_ARGUMENT",
+    "details": [
+      {
+        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+        "reason": "API_KEY_INVALID",
+        "domain": "googleapis.com",
+        "metadata": {"service": "generativelanguage.googleapis.com"}
+      }
+    ]
+  }
+}`
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"real Gemini invalid-key body", realInvalidKeyBody},
+		{"reason API_KEY_INVALID only", `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"bad key","details":[{"reason":"API_KEY_INVALID"}]}}`},
+		{"message fallback without details", `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"API key not valid. Please pass a valid API key."}}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakeGemini{answer: map[string]func(http.ResponseWriter){
+				"AIza-bad-key-1": status(400, map[string]string{"Content-Type": "application/json"}, tc.body),
+			}}
+			up := httptest.NewServer(fake)
+			defer up.Close()
+			h, audit, clock := geminiPoolHandler(t, up, map[string]string{
+				"GEMINI_KEY.1": "AIza-bad-key-1",
+				"GEMINI_KEY.2": "AIza-good-key-2",
+			})
+			w := call(h, "POST", "/gemini/v1beta/models/gemini-2.5-flash:generateContent", testToken, nil)
+			if w.Code != http.StatusOK {
+				t.Fatalf("answer %d %s: want 200 from second key", w.Code, w.Body)
+			}
+			if strings.Join(fake.seen, ",") != "AIza-bad-key-1,AIza-good-key-2" {
+				t.Fatalf("seen keys = %v, want [AIza-bad-key-1 AIza-good-key-2]", fake.seen)
+			}
+			if rec := lastAuditRecord(t, audit); rec.Key != "GEMINI_KEY.2" || rec.Attempts != 2 || rec.Status != 200 {
+				t.Fatalf("audit = %+v", rec)
+			}
+			st := h.PoolKeyStatus("GEMINI_KEY.1")
+			if st.State != "failing" || !st.Until.Equal(clock.now().Add(time.Hour)) || st.FailuresToday != 1 {
+				t.Fatalf("GEMINI_KEY.1 status = %+v, want failing for 1h with 1 failure", st)
+			}
+			// Subsequent call skips the set-aside key.
+			call(h, "POST", "/gemini/v1beta/models/gemini-2.5-flash:generateContent", testToken, nil)
+			if len(fake.seen) != 3 || fake.seen[2] != "AIza-good-key-2" {
+				t.Fatalf("second call sent %v", fake.seen)
+			}
+		})
+	}
+}
+
+// #248: other 400 errors from Gemini (malformed request, bad model payload,
+// including one echoing "API key not valid" inside a field name) pass through
+// untouched without trying the next value or setting the key aside.
+func TestGeminiOther400PassesThrough(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"unknown field", `{"error":{"code":400,"message":"Invalid JSON payload received. Unknown name \"foo\"","status":"INVALID_ARGUMENT"}}`},
+		{"field name echoing invalid-key phrase", `{"error":{"code":400,"message":"Invalid JSON payload received. Unknown name \"API key not valid\": Cannot find field.","status":"INVALID_ARGUMENT"}}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakeGemini{answer: map[string]func(http.ResponseWriter){
+				"AIza-key-1": status(400, map[string]string{"Content-Type": "application/json"}, tc.body),
+			}}
+			up := httptest.NewServer(fake)
+			defer up.Close()
+			h, audit, _ := geminiPoolHandler(t, up, map[string]string{
+				"GEMINI_KEY.1": "AIza-key-1",
+				"GEMINI_KEY.2": "AIza-key-2",
+			})
+			w := call(h, "POST", "/gemini/v1beta/models/gemini-2.5-flash:generateContent", testToken, nil)
+			if w.Code != http.StatusBadRequest || w.Body.String() != tc.body {
+				t.Fatalf("answer = %d %s, want 400 with exact body", w.Code, w.Body)
+			}
+			if len(fake.seen) != 1 || fake.seen[0] != "AIza-key-1" {
+				t.Fatalf("seen = %v, want only first key tried", fake.seen)
+			}
+			if rec := lastAuditRecord(t, audit); rec.Attempts != 1 || rec.Status != 400 {
+				t.Fatalf("audit = %+v", rec)
+			}
+			if st := h.PoolKeyStatus("GEMINI_KEY.1"); st.State != "" || st.FailuresToday != 0 {
+				t.Fatalf("GEMINI_KEY.1 status = %+v, want not set aside", st)
+			}
+		})
+	}
+}
+
+// #248 review: mixed-case Gemini hostnames still trigger invalid-key failover.
+func TestGeminiMixedCaseHostPoolFailover(t *testing.T) {
+	badBody := `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"API key not valid. Please pass a valid API key.","details":[{"reason":"API_KEY_INVALID"}]}}`
+	fake := &fakeGemini{answer: map[string]func(http.ResponseWriter){
+		"AIza-bad-1": status(400, map[string]string{"Content-Type": "application/json"}, badBody),
+	}}
+	up := httptest.NewServer(fake)
+	defer up.Close()
+
+	cfg := &policy.Config{
+		Rules: policy.Rules{Listen: "127.0.0.1:7701", AllowSources: []string{caller}, AuditLog: "audit.log"},
+		AccessList: policy.AccessList{
+			Services: map[string]policy.Service{
+				"gemini": {Base: "https://GenerativeLanguage.GOOGLEAPIS.COM", Key: "GEMINI_KEY", Auth: policy.AuthQuery, Param: "key", KeyPool: true},
+			},
+			Roles: map[string]policy.Role{
+				"phobos": {TokenSHA256: tokenHash(testToken), Access: map[string]policy.Access{"gemini": allowAll}},
+			},
+		},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	h := New(cfg, map[string]string{
+		"GEMINI_KEY.1": "AIza-bad-1",
+		"GEMINI_KEY.2": "AIza-good-2",
+	}, &bytes.Buffer{})
+	h.SetValueOrder(map[string][]string{"GEMINI_KEY": {"1", "2"}})
+	target, _ := url.Parse(up.URL)
+	h.client.Transport = upstreamAt{target}
+
+	w := call(h, "POST", "/gemini/v1beta/models/gemini-2.5-flash:generateContent", testToken, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("answer %d %s: want 200 after failover", w.Code, w.Body)
+	}
+	if strings.Join(fake.seen, ",") != "AIza-bad-1,AIza-good-2" {
+		t.Fatalf("seen = %v, want [AIza-bad-1 AIza-good-2]", fake.seen)
+	}
+}

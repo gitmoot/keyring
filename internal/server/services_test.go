@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -153,5 +156,367 @@ func TestCatalogExpiredGrantsDefaultsAndTunnels(t *testing.T) {
 	}
 	if c := serviceCall("t", policy.Service{Auth: policy.AuthEgressProxy}); c != "" {
 		t.Fatalf("tunnel call hint %q: a WebSocket upgrade does not pass the relay", c)
+	}
+}
+
+// #248: settings are visible for every listed service (granted, non-granted,
+// anonymous), and real secrets in every secret-bearing place never appear in
+// the JSON answer.
+func TestServicesListingIncludesSettingsAndNeverLeaksSecrets(t *testing.T) {
+	const (
+		otherToken       = "observer-token-0123456789abcdef"
+		secretMain       = "SECRET_PRIMARY_KEY_VALUE_9991"
+		secretExtra      = "SECRET_EXTRA_HEADER_VALUE_9992"
+		secretFixed      = "SECRET_FIXED_HEADER_VALUE_9993"
+		secretPool1      = "SECRET_POOL_VALUE_ONE_9994"
+		secretPool2      = "SECRET_POOL_VALUE_TWO_9995"
+		secretOAuth      = "SECRET_OAUTH_REFRESH_9996"
+		secretClient     = "SECRET_OAUTH_CLIENT_9997"
+		secretNotice     = "SECRET_NOTICE_TOKEN_9998"
+		secretScheme     = "SECRET_SCHEME_KEY_9999"
+		secretBasePath   = "SECRET_BASE_PATH_9901"
+		secretTestPath   = "SECRET_TEST_PATH_9902"
+		secretTestQuery  = "SECRET_TEST_QUERY_9903"
+		secretTokenPath  = "SECRET_TOKEN_PATH_9904"
+		secretBaseUser   = "SECRET_BASE_USERINFO_9905"
+		secretBaseQuery  = "SECRET_BASE_QUERY_9906"
+		secretTokenQuery = "SECRET_TOKEN_QUERY_9907"
+	)
+	pin := strings.Repeat("a", 64)
+	cfg := &policy.Config{
+		Rules: policy.Rules{
+			Listen:       "127.0.0.1:7701",
+			AllowSources: []string{caller},
+			AuditLog:     "audit.log",
+			Notify: &policy.Notify{
+				Channel:  policy.NotifyGram,
+				URL:      "http://127.0.0.1:7799/notify",
+				TokenKey: "NOTICE_TOKEN",
+			},
+		},
+		AccessList: policy.AccessList{
+			Services: map[string]policy.Service{
+				"custom-api": {
+					Base:         "https://api.example.com:8443/v1/" + secretBasePath,
+					Key:          "MAIN_KEY.1",
+					Auth:         policy.AuthHeader,
+					Header:       "X-Api-Key",
+					ExtraHeaders: map[string]string{"X-Second-Secret": "EXTRA_SECRET_KEY"},
+					FixedHeaders: map[string]string{"X-Fixed-Const": secretFixed},
+					TestMethod:   "HEAD",
+					TestPath:     "/ping/" + secretTestPath + "?token=" + secretTestQuery,
+					ForwardRole:  true,
+					TLSPinSHA256: pin,
+				},
+				"gemini": {
+					Base:     "https://generativelanguage.googleapis.com",
+					Key:      "GEMINI_KEY",
+					Auth:     policy.AuthQuery,
+					Param:    "key",
+					KeyPool:  true,
+					TestPath: "/v1beta/models?key=" + secretTestQuery,
+				},
+				"higgs": {
+					Base:   "https://api.higgs.example",
+					Key:    "HIGGS_KEY",
+					Auth:   policy.AuthBearer,
+					Scheme: "Key",
+				},
+				"oauth-svc": {
+					Base: "https://api.oauth.example",
+					Key:  "OAUTH_REFRESH",
+					Auth: policy.AuthOAuth2,
+					OAuth2: &policy.OAuth2{
+						TokenURL:        "https://auth.oauth.example/token/" + secretTokenPath,
+						ClientID:        "public-client-id",
+						ClientSecretKey: "OAUTH_CLIENT_SECRET",
+					},
+				},
+				"private-svc": {
+					Base:    "https://private.example.com",
+					Key:     "PRIV_KEY",
+					Auth:    policy.AuthBearer,
+					Project: "client-x",
+				},
+			},
+			Projects: map[string]policy.Project{"client-x": {ClientOwned: true}},
+			Roles: map[string]policy.Role{
+				"phobos": {
+					TokenSHA256: tokenHash(testToken),
+					Access: map[string]policy.Access{
+						"custom-api": allowAll,
+						"gemini":     allowAll,
+						"oauth-svc":  allowAll,
+					},
+				},
+				"observer": {
+					TokenSHA256: tokenHash(otherToken),
+					Access:      map[string]policy.Access{},
+				},
+			},
+		},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	keys := map[string]string{
+		"MAIN_KEY.1":          secretMain,
+		"EXTRA_SECRET_KEY":    secretExtra,
+		"GEMINI_KEY.1":        secretPool1,
+		"GEMINI_KEY.2":        secretPool2,
+		"HIGGS_KEY":           secretScheme,
+		"OAUTH_REFRESH":       secretOAuth,
+		"OAUTH_CLIENT_SECRET": secretClient,
+		"NOTICE_TOKEN":        secretNotice,
+		"PRIV_KEY":            "SECRET_PRIVATE_KEY_0000",
+	}
+	h := New(cfg, keys, &bytes.Buffer{})
+
+	secrets := []string{
+		secretMain, secretExtra, secretFixed, secretPool1, secretPool2,
+		secretOAuth, secretClient, secretNotice, secretScheme, "SECRET_PRIVATE_KEY_0000",
+		"EXTRA_SECRET_KEY", "OAUTH_CLIENT_SECRET", "NOTICE_TOKEN",
+		secretBasePath, secretTestPath, secretTestQuery, secretTokenPath,
+	}
+
+	for _, tc := range []struct {
+		label string
+		token string
+	}{
+		{"granted role", testToken},
+		{"non-granted role", otherToken},
+		{"anonymous", ""},
+	} {
+		w := call(h, "GET", ServicesPath, tc.token, nil)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s: GET %s: %d %s", tc.label, ServicesPath, w.Code, w.Body)
+		}
+		raw := w.Body.String()
+		for _, sec := range secrets {
+			if strings.Contains(raw, sec) {
+				t.Fatalf("%s: secret %q leaked in %s", tc.label, sec, raw)
+			}
+		}
+		var l listing
+		if err := json.Unmarshal(w.Body.Bytes(), &l); err != nil {
+			t.Fatalf("%s: unmarshal: %v", tc.label, err)
+		}
+		byName := map[string]ServiceEntry{}
+		for _, s := range l.Services {
+			byName[s.Name] = s
+		}
+		if _, ok := byName["private-svc"]; ok {
+			t.Fatalf("%s: client-owned service must remain hidden", tc.label)
+		}
+		if tc.token == "" {
+			// A caller without a role token is not an agent: names only.
+			for _, s := range l.Services {
+				if s.Settings != nil {
+					t.Fatalf("anonymous: %s has settings %+v", s.Name, s.Settings)
+				}
+			}
+			continue
+		}
+		c := byName["custom-api"]
+		if c.Settings == nil {
+			t.Fatalf("%s: custom-api missing settings", tc.label)
+		}
+		if c.Settings.Origin != "https://api.example.com:8443" ||
+			c.Settings.Auth != policy.AuthHeader ||
+			c.Settings.Header != "X-Api-Key" ||
+			c.Settings.Key != "MAIN_KEY.1" ||
+			c.Settings.KeyValues != 1 ||
+			!c.Settings.HasTest ||
+			!slices.Equal(c.Settings.FixedHeaders, []string{"X-Fixed-Const"}) ||
+			!slices.Equal(c.Settings.ExtraHeaders, []string{"X-Second-Secret"}) ||
+			!c.Settings.ForwardRole ||
+			!c.Settings.TLSPin {
+			t.Fatalf("%s: custom-api settings = %+v", tc.label, c.Settings)
+		}
+		g := byName["gemini"]
+		if g.Settings == nil || g.Settings.Origin != "https://generativelanguage.googleapis.com" || g.Settings.Param != "key" || !g.Settings.KeyPool || g.Settings.KeyValues != 2 || !g.Settings.HasTest {
+			t.Fatalf("%s: gemini settings = %+v", tc.label, g.Settings)
+		}
+		hg := byName["higgs"]
+		if hg.Settings == nil || hg.Settings.Scheme != "Key" || hg.Settings.KeyValues != 1 || hg.Settings.HasTest {
+			t.Fatalf("%s: higgs settings = %+v", tc.label, hg.Settings)
+		}
+		oa := byName["oauth-svc"]
+		if oa.Settings == nil || oa.Settings.OAuth2 == nil ||
+			oa.Settings.OAuth2.TokenOrigin != "https://auth.oauth.example" ||
+			oa.Settings.OAuth2.ClientID != "public-client-id" {
+			t.Fatalf("%s: oauth-svc settings = %+v", tc.label, oa.Settings)
+		}
+	}
+
+	// Direct defense-in-depth check: even if an unvalidated service carries
+	// userinfo or query parameters on base or token_url, serviceSettings strips
+	// everything outside scheme://host(:port).
+	rawSvc := policy.Service{
+		Base:     "https://user:" + secretBaseUser + "@api.example.com:8443/" + secretBasePath + "?k=" + secretBaseQuery,
+		TestPath: "/" + secretTestPath + "?k=" + secretTestQuery,
+		OAuth2: &policy.OAuth2{
+			TokenURL: "https://u:" + secretBaseUser + "@auth.oauth.example:9443/" + secretTokenPath + "?k=" + secretTokenQuery,
+			ClientID: "public-client-id",
+		},
+	}
+	st := serviceSettings(rawSvc, 1)
+	b, err := json.Marshal(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sec := range []string{secretBaseUser, secretBasePath, secretBaseQuery, secretTestPath, secretTestQuery, secretTokenPath, secretTokenQuery} {
+		if strings.Contains(string(b), sec) {
+			t.Fatalf("serviceSettings leaked URL sentinel %q in %s", sec, b)
+		}
+	}
+	if st.Origin != "https://api.example.com:8443" || !st.HasTest || st.OAuth2 == nil || st.OAuth2.TokenOrigin != "https://auth.oauth.example:9443" {
+		t.Fatalf("serviceSettings = %+v", st)
+	}
+}
+
+// #248: pool health is returned for granted pooled services (reusing
+// Handler.PoolKeyStatus) and omitted for non-granted and anonymous callers.
+func TestServicesListingPoolHealthGrantedOnly(t *testing.T) {
+	const observerToken = "observer-token-0123456789abcdef"
+	fake := &fakeAnthropic{answer: map[string]func(http.ResponseWriter){
+		"sk-1": status(401, nil, `{"error":{"message":"invalid"}}`),
+		"sk-3": status(429, map[string]string{"Retry-After": "90"}, `{"error":{"message":"rate limited"}}`),
+	}}
+	up := httptest.NewServer(fake)
+	defer up.Close()
+
+	cfg := &policy.Config{
+		Rules: policy.Rules{Listen: "127.0.0.1:7701", AllowSources: []string{caller}, AuditLog: "audit.log"},
+		AccessList: policy.AccessList{
+			Services: map[string]policy.Service{
+				"claude-api": {Base: anthropicBase, Key: "CLAUDE_KEYS", Auth: policy.AuthHeader, Header: "x-api-key", KeyPool: true},
+			},
+			Roles: map[string]policy.Role{
+				"phobos":   {TokenSHA256: tokenHash(testToken), Access: map[string]policy.Access{"claude-api": allowAll}},
+				"observer": {TokenSHA256: tokenHash(observerToken), Access: map[string]policy.Access{}},
+			},
+		},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	h := New(cfg, map[string]string{
+		"CLAUDE_KEYS.1": "sk-1",
+		"CLAUDE_KEYS.2": "sk-2",
+		"CLAUDE_KEYS.3": "sk-3",
+		"CLAUDE_KEYS.4": "sk-4",
+	}, &bytes.Buffer{})
+	h.SetValueOrder(map[string][]string{"CLAUDE_KEYS": {"1", "2", "3", "4"}})
+	h.SetValueLabels(map[string]string{
+		"CLAUDE_KEYS.1": "dead-key",
+		"CLAUDE_KEYS.2": "primary",
+		"CLAUDE_KEYS.3": "busy-key",
+		"CLAUDE_KEYS.4": "spare",
+	})
+	target, _ := url.Parse(up.URL)
+	h.client.Transport = upstreamAt{target}
+	clock := &testClock{t: time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)}
+	h.now = clock.now
+
+	// First call: .1 returns 401 (failing), .2 returns 200 (working).
+	if w := call(h, "POST", "/claude-api/v1/messages", testToken, nil); w.Code != http.StatusOK {
+		t.Fatalf("first call: %d %s", w.Code, w.Body)
+	}
+	// Mark .3 as cooling (429 Retry-After: 90) directly via poolFailed to test busy state.
+	snap := h.snap.Load()
+	h.poolFailed("CLAUDE_KEYS.3", snap.gens["CLAUDE_KEYS.3"], 429, verdict{true, false, 90 * time.Second, "429 rate limit"}, clock.now())
+
+	// Granted role gets full pool health in pool order.
+	granted := list(t, h, "", testToken)
+	if len(granted.Services) != 1 || len(granted.Services[0].Pool) != 4 {
+		t.Fatalf("granted pool = %+v", granted.Services)
+	}
+	p := granted.Services[0].Pool
+	if p[0].Name != "CLAUDE_KEYS.1" || p[0].Label != "dead-key" || p[0].State != "failing" || p[0].Reason != "401 key rejected" || p[0].RefusalsToday != 1 || p[0].Until == "" {
+		t.Fatalf("member 0 = %+v", p[0])
+	}
+	if p[1].Name != "CLAUDE_KEYS.2" || p[1].Label != "primary" || p[1].State != "working" || p[1].CallsToday != 1 || p[1].RefusalsToday != 0 || p[1].LastUsed != "2026-12-08T10:00:00Z" || p[1].Reason != "" || p[1].Until != "" {
+		t.Fatalf("member 1 = %+v", p[1])
+	}
+	if p[2].Name != "CLAUDE_KEYS.3" || p[2].Label != "busy-key" || p[2].State != "busy" || p[2].Until != "2026-12-08T10:01:30Z" || p[2].RefusalsToday != 1 || p[2].Reason != "" {
+		t.Fatalf("member 2 = %+v", p[2])
+	}
+	if p[3].Name != "CLAUDE_KEYS.4" || p[3].Label != "spare" || p[3].State != "ready" || p[3].CallsToday != 0 || p[3].RefusalsToday != 0 || p[3].Until != "" || p[3].Reason != "" || p[3].LastUsed != "" {
+		t.Fatalf("member 3 = %+v", p[3])
+	}
+
+	// Non-granted role and anonymous caller must NOT see pool health.
+	for _, tc := range []struct {
+		label string
+		token string
+	}{
+		{"non-granted", observerToken},
+		{"anonymous", ""},
+	} {
+		w := call(h, "GET", ServicesPath, tc.token, nil)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", tc.label, w.Code, w.Body)
+		}
+		if strings.Contains(w.Body.String(), `"pool"`) {
+			t.Fatalf("%s: pool health leaked: %s", tc.label, w.Body)
+		}
+		var l listing
+		if err := json.Unmarshal(w.Body.Bytes(), &l); err != nil {
+			t.Fatal(err)
+		}
+		if len(l.Services) != 1 || l.Services[0].Pool != nil {
+			t.Fatalf("%s: entry = %+v", tc.label, l.Services)
+		}
+		if s := l.Services[0].Settings; (tc.token != "") != (s != nil && s.KeyValues == 4) {
+			t.Fatalf("%s: settings = %+v", tc.label, s)
+		}
+	}
+}
+
+// #248 review: when two services share a key pool (one header, one query), a
+// value with a newline/control character is reported failing for the header
+// service ("cannot be sent by this service") while remaining ready for the
+// query service.
+func TestServicesListingSharedPoolSendability(t *testing.T) {
+	cfg := &policy.Config{
+		Rules: policy.Rules{Listen: "127.0.0.1:7701", AllowSources: []string{caller}, AuditLog: "audit.log"},
+		AccessList: policy.AccessList{
+			Services: map[string]policy.Service{
+				"hdr-svc": {Base: "https://api.example.com", Key: "SHARED_KEYS", Auth: policy.AuthHeader, Header: "X-Api-Key", KeyPool: true},
+				"qry-svc": {Base: "https://api.example.com", Key: "SHARED_KEYS", Auth: policy.AuthQuery, Param: "key", KeyPool: true},
+			},
+			Roles: map[string]policy.Role{
+				"phobos": {
+					TokenSHA256: tokenHash(testToken),
+					Access: map[string]policy.Access{
+						"hdr-svc": allowAll,
+						"qry-svc": allowAll,
+					},
+				},
+			},
+		},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	h := New(cfg, map[string]string{
+		"SHARED_KEYS.1": "bad\nkey",
+		"SHARED_KEYS.2": "good-key",
+	}, &bytes.Buffer{})
+	h.SetValueMeta(map[string][]string{"SHARED_KEYS": {"1", "2"}}, map[string]string{"SHARED_KEYS.1": "corrupt", "SHARED_KEYS.2": "clean"})
+
+	got := list(t, h, "", testToken)
+	byName := map[string]ServiceEntry{}
+	for _, s := range got.Services {
+		byName[s.Name] = s
+	}
+	hdr := byName["hdr-svc"].Pool
+	if len(hdr) != 2 || hdr[0].Name != "SHARED_KEYS.1" || hdr[0].State != "failing" || hdr[0].Reason != "cannot be sent by this service" || hdr[1].State != "ready" {
+		t.Fatalf("hdr-svc pool = %+v", hdr)
+	}
+	qry := byName["qry-svc"].Pool
+	if len(qry) != 2 || qry[0].Name != "SHARED_KEYS.1" || qry[0].State != "ready" || qry[0].Reason != "" || qry[1].State != "ready" {
+		t.Fatalf("qry-svc pool = %+v", qry)
 	}
 }

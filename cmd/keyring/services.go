@@ -20,7 +20,7 @@ import (
 // With role, it asks through the relay, which adds the role's token, so the
 // answer says what the role may use; without one it asks the keyring
 // directly, like keyring request, and lists what any agent may ask for.
-func listServices(relayURL, upstream, role, search string, asJSON bool, stdout io.Writer) error {
+func listServices(relayURL, upstream, role, search string, details, asJSON bool, stdout io.Writer) error {
 	var target string
 	switch {
 	case role != "":
@@ -74,31 +74,165 @@ func listServices(relayURL, upstream, role, search string, asJSON bool, stdout i
 	}
 	if len(answer.Services) == 0 {
 		if search != "" {
-			fmt.Fprintf(stdout, "no service matches %q; run without --search to see them all\n", search)
+			_, err = fmt.Fprintf(stdout, "no service matches %q; run without --search to see them all\n", search)
 		} else {
-			fmt.Fprintln(stdout, "no services")
+			_, err = fmt.Fprintln(stdout, "no services")
 		}
-		return nil
-	}
-	tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "SERVICE\tPROVIDER\tKIND\tPROJECT\tACCESS\tCALL")
-	for _, s := range answer.Services {
-		access := "-"
-		if role != "" {
-			access = "not granted"
-			if s.Granted {
-				access = strings.Join(s.Methods, ",") + " " + strings.Join(s.Paths, ",")
-			}
-		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", s.Name, dash(s.Provider), s.Kind, dash(s.Project), access, dash(s.Call))
-	}
-	if err := tw.Flush(); err != nil {
 		return err
 	}
+	if details {
+		for i, s := range answer.Services {
+			if i > 0 {
+				if _, err := fmt.Fprintln(stdout); err != nil {
+					return err
+				}
+			}
+			if err := writeServiceDetails(stdout, role, s); err != nil {
+				return err
+			}
+		}
+	} else {
+		tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(tw, "SERVICE\tPROVIDER\tKIND\tPROJECT\tACCESS\tCALL")
+		for _, s := range answer.Services {
+			access := "-"
+			if role != "" {
+				access = "not granted"
+				if s.Granted {
+					access = strings.Join(s.Methods, ",") + " " + strings.Join(s.Paths, ",")
+				}
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", s.Name, dash(s.Provider), s.Kind, dash(s.Project), access, dash(s.Call))
+		}
+		if err := tw.Flush(); err != nil {
+			return err
+		}
+	}
 	if answer.Ask != "" {
-		fmt.Fprintln(stdout, "\n"+strings.ToUpper(answer.Ask[:1])+answer.Ask[1:])
+		if _, err := fmt.Fprintln(stdout, "\n"+strings.ToUpper(answer.Ask[:1])+answer.Ask[1:]); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+func writeServiceDetails(w io.Writer, role string, s server.ServiceEntry) error {
+	var head []string
+	if s.Provider != "" {
+		head = append(head, s.Provider)
+	}
+	if s.Kind != "" {
+		head = append(head, s.Kind)
+	}
+	if s.Project != "" {
+		head = append(head, "project="+s.Project)
+	}
+	header := s.Name
+	if len(head) > 0 {
+		header += " (" + strings.Join(head, ", ") + ")"
+	}
+	if role != "" {
+		if s.Granted {
+			header += "  granted: " + strings.Join(s.Methods, ",") + " " + strings.Join(s.Paths, ",")
+			if s.Call != "" {
+				header += "  call: " + s.Call
+			}
+		} else {
+			header += "  not granted"
+		}
+	}
+	if _, err := fmt.Fprintln(w, header); err != nil {
+		return err
+	}
+	if st := s.Settings; st != nil {
+		if parts := formatSettings(st); len(parts) > 0 {
+			if _, err := fmt.Fprintf(w, "  settings: %s\n", strings.Join(parts, " ")); err != nil {
+				return err
+			}
+		}
+	}
+	if len(s.Pool) > 0 {
+		if _, err := fmt.Fprintln(w, "  pool:"); err != nil {
+			return err
+		}
+		for _, m := range s.Pool {
+			name := m.Name
+			if m.Label != "" {
+				name += " (" + m.Label + ")"
+			}
+			state := m.State
+			if m.Reason != "" {
+				state += " (" + m.Reason + ")"
+			}
+			if m.Until != "" {
+				state += " until " + m.Until
+			}
+			var stats []string
+			stats = append(stats, fmt.Sprintf("%d today", m.CallsToday))
+			if m.RefusalsToday > 0 {
+				stats = append(stats, fmt.Sprintf("%d refused", m.RefusalsToday))
+			}
+			if m.LastUsed != "" {
+				stats = append(stats, "last "+m.LastUsed)
+			}
+			if _, err := fmt.Fprintf(w, "    %s: %s · %s\n", name, state, strings.Join(stats, " · ")); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func formatSettings(st *server.ServiceSettings) []string {
+	var parts []string
+	if st.Origin != "" {
+		parts = append(parts, "origin="+st.Origin)
+	}
+	if st.Auth != "" {
+		parts = append(parts, "auth="+st.Auth)
+	}
+	if st.Header != "" {
+		parts = append(parts, "header="+st.Header)
+	}
+	if st.Param != "" {
+		parts = append(parts, "param="+st.Param)
+	}
+	if st.Scheme != "" {
+		parts = append(parts, "scheme="+st.Scheme)
+	}
+	if st.Key != "" {
+		parts = append(parts, "key="+st.Key)
+	}
+	if st.KeyPool {
+		parts = append(parts, "key_pool=true")
+	}
+	if st.KeyValues > 0 {
+		parts = append(parts, fmt.Sprintf("key_values=%d", st.KeyValues))
+	}
+	if st.HasTest {
+		parts = append(parts, "has_test=true")
+	}
+	if len(st.FixedHeaders) > 0 {
+		parts = append(parts, "fixed_headers="+strings.Join(st.FixedHeaders, ","))
+	}
+	if len(st.ExtraHeaders) > 0 {
+		parts = append(parts, "extra_headers="+strings.Join(st.ExtraHeaders, ","))
+	}
+	if st.ForwardRole {
+		parts = append(parts, "forward_role=true")
+	}
+	if st.TLSPin {
+		parts = append(parts, "tls_pin=true")
+	}
+	if st.OAuth2 != nil {
+		if st.OAuth2.TokenOrigin != "" {
+			parts = append(parts, "oauth2.token_origin="+st.OAuth2.TokenOrigin)
+		}
+		if st.OAuth2.ClientID != "" {
+			parts = append(parts, "oauth2.client_id="+st.OAuth2.ClientID)
+		}
+	}
+	return parts
 }
 
 func dash(s string) string {

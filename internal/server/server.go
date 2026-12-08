@@ -109,6 +109,9 @@ type snapshot struct {
 	// published with keys, so a request never pairs renamed values with an
 	// old order.
 	order map[string][]string
+	// labels maps a full store key name (e.g. "GEMINI_KEY.2" or "GEMINI_KEY")
+	// to its dashboard label, shown in pool health for granted services.
+	labels map[string]string
 	// gens numbers each value in keys; it changes whenever the value does
 	// (poolBook.generations), so pool state is tied to one stored value.
 	gens               map[string]uint64
@@ -254,22 +257,53 @@ func (h *Handler) SetValueOrder(order map[string][]string) {
 	h.snap.Store(&next)
 }
 
+// SetValueLabels sets each store key's dashboard label (full store key name ->
+// label), used for pool health in GET /_keyring/services.
+func (h *Handler) SetValueLabels(labels map[string]string) {
+	h.pool.mu.Lock()
+	defer h.pool.mu.Unlock()
+	next := *h.snap.Load()
+	next.labels = labels
+	h.snap.Store(&next)
+}
+
+// SetValueMeta sets value order and labels together in one snapshot.
+func (h *Handler) SetValueMeta(order map[string][]string, labels map[string]string) {
+	h.pool.mu.Lock()
+	defer h.pool.mu.Unlock()
+	next := *h.snap.Load()
+	next.order = order
+	next.labels = labels
+	next.seal = indexSeal(next.config, next.keys, order)
+	h.snap.Store(&next)
+}
+
 // Swap replaces the settings and keys for every later request, keeping the
-// value order. config must be validated. Requests already running keep what
-// they started with; daily counts carry over. A change that can retire a
-// seal value or service is published inside SealFence, with its store
+// value order and labels. config must be validated. Requests already running
+// keep what they started with; daily counts carry over. A change that can
+// retire a seal value or service is published inside SealFence, with its store
 // write.
 func (h *Handler) Swap(config *policy.Config, keys map[string]string) {
-	var order map[string][]string
-	if old := h.snap.Load(); old != nil {
-		order = old.order
-	}
-	h.SwapWithOrder(config, keys, order)
+	h.SwapWithMeta(config, keys, nil, nil)
 }
 
 // SwapWithOrder is Swap with a new value order, published together.
 func (h *Handler) SwapWithOrder(config *policy.Config, keys map[string]string, order map[string][]string) {
-	snap := &snapshot{config: config, keys: keys, order: order, refusedValues: refusedValues(keys, config.BitfinexValues(keys))}
+	h.SwapWithMeta(config, keys, order, nil)
+}
+
+// SwapWithMeta is Swap with optional new value order and labels, published
+// together in one snapshot. A nil order or nil labels keeps the previous one.
+func (h *Handler) SwapWithMeta(config *policy.Config, keys map[string]string, order map[string][]string, labels map[string]string) {
+	if old := h.snap.Load(); old != nil {
+		if order == nil {
+			order = old.order
+		}
+		if labels == nil {
+			labels = old.labels
+		}
+	}
+	snap := &snapshot{config: config, keys: keys, order: order, labels: labels, refusedValues: refusedValues(keys, config.BitfinexValues(keys))}
 	if svc, ok := config.Services["apple-ads"]; ok && svc.Auth == policy.AuthAppleAdsSign {
 		snap.appleAdsKey = parseAppleSigningKey(keys[svc.Key])
 	}

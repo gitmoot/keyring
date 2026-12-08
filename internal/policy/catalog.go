@@ -37,7 +37,7 @@ func (s Service) Provider() string {
 	if s.base == nil {
 		return ""
 	}
-	return s.base.Hostname()
+	return strings.ToLower(s.base.Hostname())
 }
 
 // serviceWords is what a search matches: the name, the provider host, the
@@ -122,6 +122,23 @@ func (a AccessList) DidYouMean(role *Role, name string, now time.Time) string {
 	return " (did you mean " + strings.Join(similar, ", ") + "?)"
 }
 
+// KeyValues returns the stored value names that svc's key refers to: the named
+// value itself when svc.Key names a part, otherwise the key's named values (in
+// list order) or its plain value. Only names with a non-empty value in keys
+// are returned.
+func KeyValues(svc Service, keys map[string]string, order []string) []string {
+	if svc.Key == "" {
+		return nil
+	}
+	if _, part := store.SplitPart(svc.Key); part != "" {
+		if keys[svc.Key] != "" {
+			return []string{svc.Key}
+		}
+		return nil
+	}
+	return keyValues(svc.Key, keys, order)
+}
+
 // PoolMembers are the store keys a key-pool service may send, in the order
 // tried: the named values of its key (CLAUDE_KEYS.1, CLAUDE_KEYS.2) in the
 // key's list order (order holds value names, kept by the dashboard; see
@@ -131,7 +148,7 @@ func PoolMembers(svc Service, keys map[string]string, order []string) []string {
 	if !svc.KeyPool {
 		return nil
 	}
-	return keyValues(svc.Key, keys, order)
+	return KeyValues(svc, keys, order)
 }
 
 // InPool reports whether svc, a key-pool service, may send the store key

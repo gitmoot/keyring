@@ -359,7 +359,7 @@ func (b *Backend) moveValues(moves, add map[string]string, notes func(meta map[s
 				}
 			}
 		}
-		b.Proxy.SwapWithOrder(cfg, keys, order)
+		b.Proxy.SwapWithMeta(cfg, keys, order, valueLabels(meta))
 		return nil
 	})
 	if err != nil {

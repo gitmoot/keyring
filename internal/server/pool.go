@@ -43,6 +43,7 @@ type verdict struct {
 // every key.
 func judge(svc policy.Service, resp *http.Response, now time.Time) verdict {
 	anthropic := isAnthropic(svc)
+	gemini := isGemini(svc)
 	switch resp.StatusCode {
 	case http.StatusUnauthorized:
 		return verdict{true, true, time.Hour, "401 key rejected"}
@@ -61,10 +62,13 @@ func judge(svc policy.Service, resp *http.Response, now time.Time) verdict {
 		}
 		return verdict{true, false, time.Minute, "429 rate limit"}
 	case http.StatusBadRequest:
-		// Only Anthropic says a spend limit with a 400; any other 400 is
-		// passed on untouched.
+		// Anthropic signals a spend limit with a 400; Gemini signals an
+		// invalid API key with a 400; any other 400 is passed on untouched.
 		if anthropic && spendLimitMessage(peekBody(resp)) {
 			return verdict{true, true, time.Hour, "400 spend limit or credit exhausted"}
+		}
+		if gemini && geminiInvalidKey(peekBody(resp)) {
+			return verdict{true, true, time.Hour, "400 key rejected"}
 		}
 	}
 	return verdict{}
@@ -72,7 +76,15 @@ func judge(svc policy.Service, resp *http.Response, now time.Time) verdict {
 
 // isAnthropic reports whether svc calls the Anthropic API, whose answers
 // have their own meanings.
-func isAnthropic(svc policy.Service) bool { return svc.Provider() == "api.anthropic.com" }
+func isAnthropic(svc policy.Service) bool {
+	return strings.EqualFold(svc.Provider(), "api.anthropic.com")
+}
+
+// isGemini reports whether svc calls the Gemini API, which signals an invalid
+// API key with a 400 INVALID_ARGUMENT / API_KEY_INVALID error.
+func isGemini(svc policy.Service) bool {
+	return strings.EqualFold(svc.Provider(), "generativelanguage.googleapis.com")
+}
 
 // retryAfter reads Retry-After, delay-seconds or an HTTP-date (RFC 9110
 // 10.2.3), as a wait from now bounded to [1 s, 1 h].
@@ -107,6 +119,31 @@ func spendLimitMessage(body []byte) bool {
 	}
 	m := strings.ToLower(e.Error.Message)
 	return strings.Contains(m, "spend limit") || strings.Contains(m, "usage limit") || strings.Contains(m, "credit balance")
+}
+
+// geminiInvalidKey reports whether a Gemini API 400 error body says the API
+// key itself is invalid: status INVALID_ARGUMENT with a details reason of
+// API_KEY_INVALID, or (as a text fallback) status INVALID_ARGUMENT whose
+// message starts with Google's invalid-key message.
+func geminiInvalidKey(body []byte) bool {
+	var e struct {
+		Error struct {
+			Status  string `json:"status"`
+			Message string `json:"message"`
+			Details []struct {
+				Reason string `json:"reason"`
+			} `json:"details"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &e) != nil || e.Error.Status != "INVALID_ARGUMENT" {
+		return false
+	}
+	for _, d := range e.Error.Details {
+		if d.Reason == "API_KEY_INVALID" {
+			return true
+		}
+	}
+	return strings.HasPrefix(e.Error.Message, "API key not valid. Please pass a valid API key.")
 }
 
 // poolKey is what the keyring knows about one value of a pooled key. It is
@@ -282,14 +319,21 @@ func (h *Handler) PoolKeyStatus(name string) PoolKeyStatus {
 	if len(unsendable) > 0 && len(unsendable) == pooling {
 		return PoolKeyStatus{State: "failing", Reason: "the value has a line break or control character and cannot be sent; replace it", Unsendable: unsendable, CannotSend: true}
 	}
-	now := h.now()
+	st := h.poolKeyRuntimeStatus(name, snap.gens[name], h.now())
+	st.Unsendable = unsendable
+	return st
+}
+
+// poolKeyRuntimeStatus reads the in-memory health for generation gen of name
+// at now, without reloading h.snap.
+func (h *Handler) poolKeyRuntimeStatus(name string, gen uint64, now time.Time) PoolKeyStatus {
 	h.pool.mu.Lock()
 	defer h.pool.mu.Unlock()
-	k := h.pool.current(name, snap.gens[name])
+	k := h.pool.current(name, gen)
 	if k == nil {
-		return PoolKeyStatus{Unsendable: unsendable}
+		return PoolKeyStatus{}
 	}
-	st := PoolKeyStatus{Until: k.coolUntil, Status: k.lastStatus, Reason: k.reason, LastFailure: k.lastFailure, Unsendable: unsendable}
+	st := PoolKeyStatus{Until: k.coolUntil, Status: k.lastStatus, Reason: k.reason, LastFailure: k.lastFailure}
 	if k.failDay == now.UTC().Format("2006-01-02") {
 		st.FailuresToday = k.failures
 	}
