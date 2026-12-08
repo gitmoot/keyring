@@ -415,6 +415,7 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 {{with .OAuth2}}<dt>OAuth client ID</dt><dd class="mono">{{.ClientID}}</dd><dt>Token URL</dt><dd class="mono">{{.TokenURL}}</dd>{{if .ClientSecretKey}}<dt>Client secret</dt><dd class="mono">{{.ClientSecretKey}}{{if not $.SecretStored}} <span class="mute">(no value stored)</span>{{end}}</dd>{{end}}{{with .Scopes}}<dt>Scopes</dt><dd class="mono">{{range .}}{{.}}<br>{{end}}</dd>{{end}}{{end}}
 {{if .F.KeyPool}}<dt>Key pool</dt><dd>every value of <span class="mono">{{.F.Key}}</span>, in the key's list order; each value's state and use are on the <a href="/keys/{{.F.KeyBase}}">key's page</a></dd>{{end}}
 {{if .F.ForwardRole}}<dt>Agent name</dt><dd>sent as <span class="mono">X-Keyring-Role</span></dd>{{end}}
+{{with .F.WebSocketKeyPath}}<dt>WebSocket</dt><dd>the key goes in <span class="mono">{{.}}</span> of the first message</dd>{{end}}
 {{if .F.ExtraHeaders}}<dt>Extra secret headers</dt><dd class="mono">{{range .F.ExtraHeaders}}{{.}}<br>{{end}}</dd>{{end}}
 {{with .Bitcoin}}<dt>Network</dt><dd>{{.Network}}{{if eq .Network "mainnet"}} (real bitcoin){{else}} (test network){{end}}</dd>
 <dt>Signs for</dt><dd class="mono">{{range .Paths}}{{.}}<br>{{end}}{{with .Script}}{{.}} (one WIF key){{end}}</dd>

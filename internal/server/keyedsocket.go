@@ -1,0 +1,420 @@
+package server
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha1"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unicode/utf8"
+
+	"github.com/gitmoot/keyring/internal/policy"
+)
+
+// A keyed WebSocket (#255) carries a call to a service that reads its token
+// from the first message of the stream, not from a header (Northflank
+// command exec). The keyring opens the WebSocket to the service itself, puts
+// the key at the service's websocket_key_path in the caller's first message,
+// and then passes frames both ways. The key never goes back: a service frame
+// that contains it closes the connection.
+const (
+	// keyedFirstMessageLimit bounds the first message, the only one read
+	// whole.
+	keyedFirstMessageLimit = 64 << 10
+	// keyedFrameLimit bounds one service frame, checked whole for the key.
+	keyedFrameLimit = 16 << 20
+	keyedSocketIdle = 30 * time.Minute
+	keyedSocketMax  = 6 * time.Hour
+)
+
+// wsAccept is the Sec-WebSocket-Accept answer to key (RFC 6455 4.2.2).
+func wsAccept(key string) string {
+	sum := sha1.Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+	return base64.StdEncoding.EncodeToString(sum[:])
+}
+
+// setKeyAt replaces the string at the dotted path in the JSON object msg with
+// key. Every object along the path is decoded and encoded again, so a field
+// sent twice reaches the service once, holding the key; the rest of the
+// message keeps its values. It refuses anything else: not UTF-8 JSON, a
+// missing field, or a field that is not a string.
+func setKeyAt(msg []byte, path, key string) ([]byte, bool) {
+	if !utf8.Valid(msg) {
+		return nil, false
+	}
+	names := strings.Split(path, ".")
+	var walk func(raw json.RawMessage, i int) (json.RawMessage, bool)
+	walk = func(raw json.RawMessage, i int) (json.RawMessage, bool) {
+		var obj map[string]json.RawMessage
+		if json.Unmarshal(raw, &obj) != nil || obj == nil {
+			return nil, false
+		}
+		child, ok := obj[names[i]]
+		if !ok {
+			return nil, false
+		}
+		if i == len(names)-1 {
+			var s string
+			if !bytes.HasPrefix(bytes.TrimSpace(child), []byte(`"`)) || json.Unmarshal(child, &s) != nil {
+				return nil, false
+			}
+			v, err := json.Marshal(key)
+			if err != nil {
+				return nil, false
+			}
+			obj[names[i]] = v
+		} else if obj[names[i]], ok = walk(child, i+1); !ok {
+			return nil, false
+		}
+		out, err := json.Marshal(obj)
+		return out, err == nil
+	}
+	return walk(msg, 0)
+}
+
+// wsFrame is one RFC 6455 frame, payload unmasked.
+type wsFrame struct {
+	fin     bool
+	op      byte
+	payload []byte
+}
+
+// readWSFrame reads one frame: masked (client to server) or not (server to
+// client) as masked says, no extension bits, control frames short and whole,
+// known opcodes only, the payload at most limit bytes.
+func readWSFrame(r *bufio.Reader, masked bool, limit int64) (wsFrame, error) {
+	var h [2]byte
+	if _, err := io.ReadFull(r, h[:]); err != nil {
+		return wsFrame{}, err
+	}
+	f := wsFrame{fin: h[0]&0x80 != 0, op: h[0] & 0x0F}
+	if h[0]&0x70 != 0 || (h[1]&0x80 != 0) != masked {
+		return wsFrame{}, protocolError(closeProtocol)
+	}
+	n := int64(h[1] & 0x7F)
+	switch n {
+	case 126:
+		var b [2]byte
+		if _, err := io.ReadFull(r, b[:]); err != nil {
+			return wsFrame{}, err
+		}
+		n = int64(binary.BigEndian.Uint16(b[:]))
+	case 127:
+		var b [8]byte
+		if _, err := io.ReadFull(r, b[:]); err != nil {
+			return wsFrame{}, err
+		}
+		n = int64(binary.BigEndian.Uint64(b[:]))
+	}
+	control := f.op >= 0x8
+	switch {
+	case n < 0 || n > limit:
+		return wsFrame{}, protocolError(closeTooBig)
+	case control && (n > 125 || !f.fin):
+		return wsFrame{}, protocolError(closeProtocol)
+	case !control && f.op != opContinuation && f.op != opText && f.op != opBinary:
+		return wsFrame{}, protocolError(closeProtocol)
+	case control && f.op != opClose && f.op != opPing && f.op != opPong:
+		return wsFrame{}, protocolError(closeProtocol)
+	}
+	var mask [4]byte
+	if masked {
+		if _, err := io.ReadFull(r, mask[:]); err != nil {
+			return wsFrame{}, err
+		}
+	}
+	f.payload = make([]byte, n)
+	if _, err := io.ReadFull(r, f.payload); err != nil {
+		return wsFrame{}, err
+	}
+	if masked {
+		for i := range f.payload {
+			f.payload[i] ^= mask[i%4]
+		}
+	}
+	return f, nil
+}
+
+// encodeWSFrame encodes one frame; masked for a frame the keyring sends to a
+// service, as a client must.
+func encodeWSFrame(fin bool, op byte, payload []byte, masked bool) []byte {
+	b0 := op
+	if fin {
+		b0 |= 0x80
+	}
+	var m byte
+	if masked {
+		m = 0x80
+	}
+	head := []byte{b0}
+	switch n := len(payload); {
+	case n < 126:
+		head = append(head, m|byte(n))
+	case n <= 0xFFFF:
+		head = binary.BigEndian.AppendUint16(append(head, m|126), uint16(n))
+	default:
+		head = binary.BigEndian.AppendUint64(append(head, m|127), uint64(n))
+	}
+	if !masked {
+		return append(head, payload...)
+	}
+	var mask [4]byte
+	_, _ = rand.Read(mask[:])
+	out := append(head, mask[:]...)
+	for i, c := range payload {
+		out = append(out, c^mask[i%4])
+	}
+	return out
+}
+
+// socketEnd is why a keyed WebSocket ended: the close code sent to the
+// caller and its reason.
+type socketEnd struct {
+	code   int
+	reason string
+}
+
+// keyFirstMessage reads the caller's frames up to the end of its first data
+// message, which must be one JSON text message with a string at path; it is
+// sent on with the key there. Control frames before it go on as they are.
+// A zero end means the message went out.
+func keyFirstMessage(from *bufio.Reader, to io.Writer, path, key string, up *atomic.Int64) socketEnd {
+	var msg []byte
+	started := false
+	for {
+		f, err := readWSFrame(from, true, keyedFirstMessageLimit)
+		if err != nil {
+			var pe protocolError
+			if errors.As(err, &pe) {
+				return socketEnd{int(pe), "protocol error"}
+			}
+			return socketEnd{closeNormal, ""}
+		}
+		switch {
+		case f.op == opClose:
+			return socketEnd{closeNormal, ""}
+		case f.op == opPing || f.op == opPong:
+			if _, err := to.Write(encodeWSFrame(true, f.op, f.payload, true)); err != nil {
+				return socketEnd{closeError, "service connection failed"}
+			}
+			continue
+		case !started && f.op != opText, started && f.op != opContinuation:
+			return socketEnd{closePolicy, "the first message must be one JSON text message with " + path}
+		}
+		started = true
+		if msg = append(msg, f.payload...); len(msg) > keyedFirstMessageLimit {
+			return socketEnd{closeTooBig, "the first message is too large"}
+		}
+		if !f.fin {
+			continue
+		}
+		keyed, ok := setKeyAt(msg, path, key)
+		if !ok {
+			return socketEnd{closePolicy, "the first message must be one JSON text message with " + path}
+		}
+		if _, err := to.Write(encodeWSFrame(true, opText, keyed, true)); err != nil {
+			return socketEnd{closeError, "service connection failed"}
+		}
+		up.Add(int64(len(msg)))
+		return socketEnd{}
+	}
+}
+
+// activeWriter counts what goes through it and when it last moved.
+type activeWriter struct {
+	w          io.Writer
+	n, lastNow *atomic.Int64
+}
+
+func (a activeWriter) Write(p []byte) (int, error) {
+	n, err := a.w.Write(p)
+	a.n.Add(int64(n))
+	a.lastNow.Store(time.Now().UnixNano())
+	return n, err
+}
+
+// openKeyedSocket opens the WebSocket to the service, accepts the caller's,
+// and passes frames between them. A failure before the service answered is
+// not charged.
+func (h *Handler) openKeyedSocket(w http.ResponseWriter, r *http.Request, svc policy.Service, key, rest string, header http.Header, forms [][]byte, role, service string, access policy.Access, day string, rec *auditRecord, fail func(int, string)) {
+	nonce := make([]byte, 16)
+	_, _ = rand.Read(nonce)
+	secKey := base64.StdEncoding.EncodeToString(nonce)
+	for name := range header {
+		if strings.HasPrefix(strings.ToLower(name), "sec-websocket-") {
+			header.Del(name)
+		}
+	}
+	// No extensions: a compressed frame would hide the key from the check.
+	if p := r.Header.Values("Sec-WebSocket-Protocol"); len(p) > 0 {
+		header["Sec-Websocket-Protocol"] = p
+	}
+	header.Set("Connection", "Upgrade")
+	header.Set("Upgrade", "websocket")
+	header.Set("Sec-WebSocket-Version", "13")
+	header.Set("Sec-WebSocket-Key", secKey)
+	// The connection outlives the handshake; it ends with the WebSocket.
+	out, err := buildOutbound(context.WithoutCancel(r.Context()), svc, key, http.MethodGet, rest, r.URL.RawQuery, header, nil, 0)
+	if err != nil {
+		h.refund(role, service, access.DailyRequests, day)
+		if errors.Is(err, errBadQuery) {
+			fail(http.StatusBadRequest, "malformed query string")
+		} else {
+			fail(http.StatusBadGateway, "could not build upstream request")
+		}
+		return
+	}
+	resp, err := h.clientFor(svc).Do(out)
+	if err != nil {
+		h.refund(role, service, access.DailyRequests, day)
+		if errors.Is(err, errTLSPin) {
+			fail(http.StatusBadGateway, "upstream certificate does not match the pinned certificate")
+		} else {
+			fail(http.StatusBadGateway, "upstream unreachable")
+		}
+		return
+	}
+	upstream, ok := resp.Body.(io.ReadWriteCloser)
+	if resp.StatusCode != http.StatusSwitchingProtocols || !ok {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		resp.Body.Close()
+		fail(http.StatusBadGateway, fmt.Sprintf("the service refused the WebSocket (HTTP %d)", resp.StatusCode))
+		return
+	}
+	defer upstream.Close()
+	if resp.Header.Get("Sec-WebSocket-Accept") != wsAccept(secKey) || resp.Header.Get("Sec-WebSocket-Extensions") != "" ||
+		!strings.EqualFold(resp.Header.Get("Upgrade"), "websocket") {
+		fail(http.StatusBadGateway, "the service's WebSocket answer is not valid")
+		return
+	}
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		fail(http.StatusInternalServerError, "could not upgrade")
+		return
+	}
+	client, brw, err := hj.Hijack()
+	if err != nil {
+		rec.Status, rec.Note = 499, "websocket: client went away during the upgrade"
+		return
+	}
+	defer client.Close()
+	rec.Status = http.StatusSwitchingProtocols
+	_ = client.SetDeadline(time.Now().Add(wsWriteTimeout))
+	accept := "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + wsAccept(r.Header.Get("Sec-WebSocket-Key")) + "\r\n"
+	if p := resp.Header.Get("Sec-WebSocket-Protocol"); p != "" && !strings.ContainsAny(p, "\r\n") {
+		accept += "Sec-WebSocket-Protocol: " + p + "\r\n"
+	}
+	if _, err := brw.WriteString(accept + "\r\n"); err != nil || brw.Flush() != nil {
+		rec.Status, rec.Note = 499, "websocket: client went away during the upgrade"
+		return
+	}
+	// The server's read timeout must not end a long session.
+	_ = client.SetDeadline(time.Time{})
+
+	var mu sync.Mutex // one writer to the caller at a time
+	writeClient := func(b []byte, timeout time.Duration) error {
+		mu.Lock()
+		defer mu.Unlock()
+		_ = client.SetWriteDeadline(time.Now().Add(timeout))
+		_, err := client.Write(b)
+		return err
+	}
+	var up, down, lastActive atomic.Int64
+	var serviceClosed atomic.Bool
+	lastActive.Store(time.Now().UnixNano())
+	done := make(chan socketEnd, 2)
+	// Caller to service: the first message gets the key; the rest goes on
+	// as the caller framed it.
+	go func() {
+		if end := keyFirstMessage(brw.Reader, upstream, svc.WebSocketKeyPath, key, &up); end.code != 0 {
+			done <- end
+			return
+		}
+		lastActive.Store(time.Now().UnixNano())
+		_, _ = io.Copy(activeWriter{upstream, &up, &lastActive}, brw.Reader)
+		done <- socketEnd{closeNormal, ""}
+	}()
+	// Service to caller, frame by frame, each checked for the key (with the
+	// end of the previous one, for a key split across frames).
+	go func() {
+		ur := bufio.NewReader(upstream)
+		longest := 0
+		for _, f := range forms {
+			longest = max(longest, len(f))
+		}
+		var tail []byte
+		for {
+			f, err := readWSFrame(ur, false, keyedFrameLimit)
+			if err != nil {
+				var pe protocolError
+				if errors.As(err, &pe) {
+					done <- socketEnd{closeError, "the service broke the WebSocket protocol"}
+				} else {
+					done <- socketEnd{closeNormal, ""}
+				}
+				return
+			}
+			seen := append(tail, f.payload...)
+			for _, form := range forms {
+				if bytes.Contains(seen, form) {
+					done <- socketEnd{closePolicy, "the service sent the key back"}
+					return
+				}
+			}
+			if keep := longest - 1; keep > 0 && len(seen) > keep {
+				tail = append(tail[:0], seen[len(seen)-keep:]...)
+			} else if keep > 0 {
+				tail = seen
+			}
+			lastActive.Store(time.Now().UnixNano())
+			down.Add(int64(len(f.payload)))
+			if f.op == opClose {
+				serviceClosed.Store(true)
+			}
+			if writeClient(encodeWSFrame(f.fin, f.op, f.payload, false), wsWriteTimeout) != nil {
+				done <- socketEnd{closeNormal, ""}
+				return
+			}
+		}
+	}()
+	limit := time.NewTimer(keyedSocketMax)
+	defer limit.Stop()
+	tick := time.NewTicker(time.Minute)
+	defer tick.Stop()
+	var end socketEnd
+wait:
+	for {
+		select {
+		case end = <-done:
+			break wait
+		case <-limit.C:
+			end = socketEnd{closeMaxDuration, "maximum duration reached"}
+			break wait
+		case <-tick.C:
+			if time.Since(time.Unix(0, lastActive.Load())) >= keyedSocketIdle {
+				end = socketEnd{closeIdle, "idle timeout"}
+				break wait
+			}
+		}
+	}
+	upstream.Close()
+	if !serviceClosed.Load() {
+		_ = writeClient(encodeWSFrame(true, opClose, append(binary.BigEndian.AppendUint16(nil, uint16(end.code)), end.reason...), false), wsCloseTimeout)
+	}
+	rec.Bytes = up.Load() + down.Load()
+	rec.Note = fmt.Sprintf("websocket closed %d, up %d down %d", end.code, up.Load(), down.Load())
+	if end.reason != "" {
+		rec.Note += ": " + end.reason
+	}
+}

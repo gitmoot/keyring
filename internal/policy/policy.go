@@ -416,6 +416,13 @@ type Service struct {
 	// aside for a while and the call is sent again with the next. A value
 	// added to the key later joins the pool. See PoolMembers.
 	KeyPool bool `json:"key_pool,omitempty"`
+	// WebSocketKeyPath opens WebSocket calls to the service with the key
+	// at this dotted path ("data.auth.apiToken") in the first message the
+	// caller sends, a JSON object, for an API that reads its token there
+	// and not from a header (Northflank command exec, #255). The field
+	// must already hold a string; whatever the caller put there is
+	// replaced. Empty: a WebSocket upgrade is not passed on.
+	WebSocketKeyPath string `json:"websocket_key_path,omitempty"`
 
 	base *url.URL
 }
@@ -1508,6 +1515,10 @@ func (k *Consent) validate(c *Config, proxy netip.AddrPort) error {
 
 var tlsPin = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
+// webSocketKeyPath is a websocket_key_path: up to four JSON field names
+// joined by dots.
+var webSocketKeyPath = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{0,63}(\.[A-Za-z][A-Za-z0-9_]{0,63}){0,3}$`)
+
 func (s *Service) validate() error {
 	// An auth-scheme is an RFC 9110 token, like a header name.
 	if s.Scheme != "" && (s.Auth != AuthBearer || len(s.Scheme) > 32 || !headerName.MatchString(s.Scheme)) {
@@ -1522,6 +1533,17 @@ func (s *Service) validate() error {
 		}
 		if len(s.ExtraHeaders) != 0 {
 			return errors.New("key_pool cannot be combined with extra_headers")
+		}
+	}
+	if s.WebSocketKeyPath != "" {
+		if s.Auth != AuthBearer && s.Auth != AuthHeader && s.Auth != AuthQuery {
+			return errors.New("websocket_key_path needs bearer, header or query authentication")
+		}
+		if s.KeyPool {
+			return errors.New("websocket_key_path cannot be combined with key_pool")
+		}
+		if !webSocketKeyPath.MatchString(s.WebSocketKeyPath) {
+			return errors.New("websocket_key_path must be up to four JSON field names joined by dots, each a letter then letters, digits or _, such as data.auth.apiToken")
 		}
 	}
 	if len(s.FixedHeaders) > 2 {

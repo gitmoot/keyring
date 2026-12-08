@@ -64,6 +64,10 @@ type ServiceSettings struct {
 	ForwardRole  bool            `json:"forward_role,omitempty"`
 	TLSPin       bool            `json:"tls_pin,omitempty"`
 	OAuth2       *OAuth2Settings `json:"oauth2,omitempty"`
+
+	// WebSocketKeyPath: WebSocket calls get the key at this path in the
+	// first message (#255).
+	WebSocketKeyPath string `json:"websocket_key_path,omitempty"`
 }
 
 // OAuth2Settings holds the public OAuth2 client settings of a service (never
@@ -237,6 +241,8 @@ func serviceSettings(svc policy.Service, keyValues int) *ServiceSettings {
 		HasTest:     svc.TestPath != "",
 		ForwardRole: svc.ForwardRole,
 		TLSPin:      svc.TLSPinSHA256 != "",
+
+		WebSocketKeyPath: svc.WebSocketKeyPath,
 	}
 	if len(svc.FixedHeaders) > 0 {
 		st.FixedHeaders = slices.Sorted(maps.Keys(svc.FixedHeaders))

@@ -224,12 +224,23 @@ func (rl *Relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	out.Header.Set(TokenHeader, token)
 	out.ContentLength = r.ContentLength
+	// A WebSocket goes on to the keyring, which decides whether the
+	// service takes one (#255).
+	upgrade := isWebSocketUpgrade(r)
+	if upgrade {
+		out.Header.Set("Connection", "Upgrade")
+		out.Header.Set("Upgrade", "websocket")
+	}
 	resp, err := rl.client.Do(out)
 	if err != nil {
 		if r.Context().Err() != nil {
 			return // the caller went away
 		}
 		http.Error(w, "relay: keyring unreachable at "+rl.upstream.Host+"; calls never fall back to local keys", http.StatusBadGateway)
+		return
+	}
+	if upgrade && resp.StatusCode == http.StatusSwitchingProtocols {
+		pipeUpgrade(w, resp)
 		return
 	}
 	defer resp.Body.Close()
