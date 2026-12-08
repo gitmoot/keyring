@@ -1417,6 +1417,8 @@ type connectForm struct {
 	OAuth2      *policy.OAuth2
 	ForwardRole bool
 	KeyPool     bool
+	// WebSocketKeyPath: pasted only (#255).
+	WebSocketKeyPath string
 	// Bitcoin: the settings of a bitcoin-psbt-sign service (#201).
 	Bitcoin *policy.Bitcoin
 }
@@ -1439,6 +1441,10 @@ type agentSettings struct {
 	// KeyPool uses every value of the key in turn, in the key's list order.
 	// A pointer, so an edit can tell "left out" (keep) from false (off).
 	KeyPool *bool `json:"key_pool,omitempty"`
+	// WebSocketKeyPath puts the key at this dotted path of the first
+	// WebSocket message (#255). A pointer, so an edit can tell "left out"
+	// (keep) from "" (off).
+	WebSocketKeyPath *string `json:"websocket_key_path,omitempty"`
 	// ExtraHeaders sends more secret values with each call: header name ->
 	// name of another stored key, never a value. A pointer, so an edit can
 	// tell "left out" (keep) from {} (remove).
@@ -1709,6 +1715,9 @@ func (b *Backend) connectKey(w http.ResponseWriter, r *http.Request, sid string)
 		}
 		f.Service, f.Base, f.Auth, f.Scheme, f.Header, f.Param, f.TestPath, f.TLSPin = a.Service, a.Base, a.Auth, a.Scheme, a.Header, a.Param, a.TestPath, a.TLSPin
 		f.FixedHeaders, f.Project, f.ForwardRole, f.KeyPool = a.FixedHeaders, a.Project, a.ForwardRole, a.KeyPool != nil && *a.KeyPool
+		if a.WebSocketKeyPath != nil {
+			f.WebSocketKeyPath = *a.WebSocketKeyPath
+		}
 		if a.ExtraHeaders != nil {
 			f.ExtraHeaders = *a.ExtraHeaders
 		}
@@ -1820,7 +1829,7 @@ func (b *Backend) connectKey(w http.ResponseWriter, r *http.Request, sid string)
 	if len(f.ExtraHeaders) > 0 {
 		extra = f.ExtraHeaders
 	}
-	svc := policy.Service{Base: f.Base, Key: keyName, Auth: f.Auth, Scheme: f.Scheme, Header: f.Header, Param: f.Param, TestPath: f.TestPath, TLSPinSHA256: f.TLSPin, FixedHeaders: f.FixedHeaders, ExtraHeaders: extra, Project: f.Project, ForwardRole: f.ForwardRole, KeyPool: f.KeyPool, APNs: f.APNs, SignInWithApple: f.SignInWithApple, OAuth2: f.OAuth2, Bitcoin: f.Bitcoin}
+	svc := policy.Service{Base: f.Base, Key: keyName, Auth: f.Auth, Scheme: f.Scheme, Header: f.Header, Param: f.Param, TestPath: f.TestPath, TLSPinSHA256: f.TLSPin, FixedHeaders: f.FixedHeaders, ExtraHeaders: extra, Project: f.Project, ForwardRole: f.ForwardRole, KeyPool: f.KeyPool, WebSocketKeyPath: f.WebSocketKeyPath, APNs: f.APNs, SignInWithApple: f.SignInWithApple, OAuth2: f.OAuth2, Bitcoin: f.Bitcoin}
 	next.Services[f.Service] = svc
 	if err := (&policy.Config{Rules: b.rules(), AccessList: next}).Validate(); err != nil {
 		again(http.StatusBadRequest, err.Error())
