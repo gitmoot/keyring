@@ -14,7 +14,7 @@ import (
 func TestActivityFindsTheCallerByMinuteAndPath(t *testing.T) {
 	e := newEnv(t)
 	log := strings.Join([]string{
-		`{"time":"2026-11-15T16:39:53Z","source":"100.64.0.9","role":"tandem","service":"macserve-builds","method":"POST","path":"/v1/jobs/j_ce4ce15b617d/cancel","status":200,"bytes":2,"ms":40}`,
+		`{"time":"2026-11-15T16:39:53Z","source":"100.64.0.9","role":"tandem","service":"macserve-builds","method":"POST","path":"/v1/jobs/j_ce4ce15b617d/cancel","status":200,"bytes":2,"ms":40,"key":"MAC_KEYS.2","key_label":"paid tier","attempts":2}`,
 		`{"time":"2026-11-15T16:39:50Z","source":"100.64.0.9","role":"herdrup-duo","service":"macserve-builds","method":"GET","path":"/v1/jobs/j_other","status":200,"bytes":2,"ms":40}`,
 		`{"time":"2026-11-15T16:41:00Z","source":"100.64.0.9","role":"usmle-app","service":"macserve-builds","method":"POST","path":"/v1/jobs/j_ce4ce15b617d/cancel","status":200,"bytes":2,"ms":40}`,
 		`{"admin":"key added","key":"X","session":"s1","time":"2026-11-15T16:39:10Z"}`,
@@ -31,6 +31,10 @@ func TestActivityFindsTheCallerByMinuteAndPath(t *testing.T) {
 	body := html.UnescapeString(w.Body.String())
 	if w.Code != http.StatusOK || !strings.Contains(body, "<td>tandem</td>") || !strings.Contains(body, "POST /v1/jobs/j_ce4ce15b617d/cancel") {
 		t.Fatalf("the 16:39:53 cancel by tandem is not listed (%d):\n%s", w.Code, body)
+	}
+	// #253: the key that answered a pool call, its label then and the tries.
+	if !strings.Contains(body, `<td class="mono">MAC_KEYS.2 <span class="mute">paid tier</span> <span class="mute">(2 tries)</span></td>`) {
+		t.Fatalf("pool key, label and tries not shown:\n%s", body)
 	}
 	for _, not := range []string{"herdrup-duo", "usmle-app", "15:00:00", "key added", "xxxxxxxx"} {
 		if strings.Contains(body, not) {

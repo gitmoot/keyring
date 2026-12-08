@@ -339,9 +339,12 @@ type auditRecord struct {
 	Bytes   int64  `json:"bytes"`
 	Ms      int64  `json:"ms"`
 	Note    string `json:"note,omitempty"`
-	// Key and Attempts, for a key-pool service: the store key (never its
-	// value) that sent the call, and how many values were tried.
+	// Key, KeyLabel and Attempts, for a key-pool service: the store key
+	// (never its value) that sent the call, its dashboard label at the time
+	// of the call (#253: labels can change later), and how many values were
+	// tried.
 	Key      string `json:"key,omitempty"`
+	KeyLabel string `json:"key_label,omitempty"`
 	Attempts int    `json:"attempts,omitempty"`
 	// Digest and TrustedComment record what a minisign-sign request asked
 	// to sign (BLAKE2b-512 hex, as b2sum prints it).
@@ -1036,7 +1039,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if name != "" {
 				value = snap.keys[name]
 				reqBody, length = body.body(r.ContentLength)
-				rec.Key, rec.Attempts = name, i+1
+				rec.Key, rec.KeyLabel, rec.Attempts = name, snap.labels[name], i+1
 			}
 			var out *http.Request
 			out, err = buildOutbound(r.Context(), sendSvc, value, r.Method, rest, r.URL.RawQuery, header.Clone(), reqBody, length)

@@ -514,9 +514,9 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 <div class="actions"><button>Show</button></div></form>
 {{with .ActivityError}}<p class="error">{{.}}</p>{{end}}
 {{if .Rows}}{{if .More}}<p class="hint">Showing the newest {{.Limit}}; narrow the search to see older ones.</p>{{end}}
-<div class="tablewrap"><table class="t"><thead><tr><th>Time (UTC)</th><th>Agent</th><th>Service</th><th>Call</th><th class="num">Status</th><th>From</th><th>Note</th></tr></thead><tbody>
+<div class="tablewrap"><table class="t"><thead><tr><th>Time (UTC)</th><th>Agent</th><th>Service</th><th>Call</th><th class="num">Status</th><th>Key</th><th>From</th><th>Note</th></tr></thead><tbody>
 {{range .Rows}}<tr><td class="mono">{{.Time}}</td><td>{{if .Admin}}<span class="mute">dashboard</span>{{else}}{{.Role}}{{end}}</td><td>{{.Service}}</td>
-<td class="mono">{{if .Admin}}{{.Admin}}{{else}}{{.Method}} {{.Path}}{{end}}</td><td class="num">{{if .Status}}{{.Status}}{{end}}</td><td class="mono mute">{{.Source}}</td><td class="mute">{{.Note}}</td></tr>{{end}}
+<td class="mono">{{if .Admin}}{{.Admin}}{{else}}{{.Method}} {{.Path}}{{end}}</td><td class="num">{{if .Status}}{{.Status}}{{end}}</td><td class="mono">{{.Key}}{{with .KeyLabel}} <span class="mute">{{.}}</span>{{end}}{{if gt .Attempts 1}} <span class="mute">({{.Attempts}} tries)</span>{{end}}</td><td class="mono mute">{{.Source}}</td><td class="mute">{{.Note}}</td></tr>{{end}}
 </tbody></table></div>
 {{else if not .ActivityError}}<p class="mute">Nothing in this window.</p>{{end}}
 <p class="hint">From the audit log: every call an agent made through the keyring and every dashboard change. Paths are shown without their query string; key values are never recorded.</p>
