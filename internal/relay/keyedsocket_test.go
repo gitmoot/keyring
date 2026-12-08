@@ -300,10 +300,10 @@ func TestKeyedWebSocketRefusals(t *testing.T) {
 			t.Fatalf("service got %d messages", n)
 		}
 	})
-	t.Run("service sends the key back, split over two frames", func(t *testing.T) {
+	t.Run("service sends the key back, split over two fragments", func(t *testing.T) {
 		fake := &fakeExec{script: func(w io.Writer) {
-			writeWS(w, true, 0x1, []byte(`{"type":"stdErr","data":"token `+northflankKey[:10]), false)
-			writeWS(w, true, 0x1, []byte(northflankKey[10:]+` rejected"}`), false)
+			writeWS(w, false, 0x1, []byte(`{"type":"stdErr","data":"token `+northflankKey[:10]), false)
+			writeWS(w, true, 0x0, []byte(northflankKey[10:]+` rejected"}`), false)
 		}}
 		base, audit := keyedStack(t, fake)
 		c, br, _, _ := dialWS(t, base, execPath)
@@ -322,8 +322,8 @@ func TestKeyedWebSocketRefusals(t *testing.T) {
 				break
 			}
 		}
-		// Review of PR 256: not even the key's first part reaches the caller.
-		if strings.Contains(string(seen), northflankKey[:8]) {
+		// Reviews of PR 256/257: not even the key's first bytes reach the caller.
+		if strings.Contains(string(seen), northflankKey[:3]) {
 			t.Fatalf("the key's start reached the caller: %q", seen)
 		}
 		deadline := time.Now().Add(5 * time.Second)

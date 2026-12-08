@@ -48,23 +48,51 @@ func TestSetKeyAt(t *testing.T) {
 	}
 }
 
-// Review of PR 256: a frame is passed on before the next one arrives, so a
-// frame that ends in the start of the key counts as sending it back once
-// that start is long enough to matter; a frame that does not is passed.
-func TestKeyEchoCatchesTheStartOfASplitKey(t *testing.T) {
-	const key = "nf-api-token-0123456789abcdef-0123" // 34 bytes: the 8-byte limit applies
-	forms := secretForms(key)
-	for seen, want := range map[string]bool{
-		"stdout: all fine":                    false,
-		"error: token " + key + " rejected":   true,
-		"error: token " + key[:len(key)-1]:    true,
-		"error: token " + key[:8]:             true,
-		"error: token " + key[:7]:             false,
-		"nf-":                                 false,
-		"error: token " + key[:12] + " later": false,
+// Reviews of PR 256/257: the caller never gets a byte of a key split across
+// fragments of a message (control frames between them included), and output
+// that only looks like the start of a short secret goes through unchanged.
+func TestEchoGuard(t *testing.T) {
+	const key = "nf-api-token-0123456789abcdef-0123"
+	forms := secretForms(key, "us-east-1")
+	type step struct {
+		f    wsFrame
+		send string // payload sent to the caller, "-" for nothing
+		op   byte
+		echo bool
+	}
+	frame := func(fin bool, op byte, p string) wsFrame { return wsFrame{fin: fin, op: op, payload: []byte(p)} }
+	for name, steps := range map[string][]step{
+		"looks like a short secret's start": {
+			{f: frame(true, opText, "Build status"), send: "Build status", op: opText},
+			{f: frame(false, opText, "region us"), send: "region ", op: opText},
+			{f: frame(true, opContinuation, "-west-2"), send: "us-west-2", op: opContinuation},
+		},
+		"key split across fragments": {
+			{f: frame(false, opText, `{"data":"token `+key[:10]), send: `{"data":"token `, op: opText},
+			{f: frame(true, opContinuation, key[10:]+`"}`), echo: true},
+		},
+		"ping between fragments": {
+			{f: frame(false, opText, "token "+key[:3]), send: "token ", op: opText},
+			{f: frame(true, opPing, "p"), send: "p", op: opPing},
+			{f: frame(false, opContinuation, key[3:20]), send: "-"},
+			{f: frame(true, opContinuation, key[20:]), echo: true},
+		},
+		"key in a control frame": {
+			{f: frame(true, opClose, "\x03\xe8"+key), echo: true},
+		},
+		"held start turns out harmless": {
+			{f: frame(false, opBinary, "abc nf-api"), send: "abc ", op: opBinary},
+			{f: frame(false, opContinuation, "-token-"), send: "-"},
+			{f: frame(true, opContinuation, "zzz"), send: "nf-api-token-zzz", op: opContinuation},
+			{f: frame(true, opText, "next"), send: "next", op: opText},
+		},
 	} {
-		if got := keyEcho([]byte(seen), forms); got != want {
-			t.Errorf("%q: %v, want %v", seen, got, want)
+		g := echoGuard{forms: forms}
+		for i, s := range steps {
+			out, send, echo := g.pass(s.f)
+			if echo != s.echo || (!echo && send != (s.send != "-")) || (send && (string(out.payload) != s.send || out.op != s.op)) {
+				t.Errorf("%s step %d: send %v %q op %d echo %v", name, i, send, out.payload, out.op, echo)
+			}
 		}
 	}
 }

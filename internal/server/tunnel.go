@@ -429,11 +429,11 @@ func (c *wsConn) readMessagePart() (byte, []byte, error) {
 		case op == opBinary && c.inMessage, op == opContinuation && !c.inMessage:
 			return protocolError(closeProtocol)
 		}
-		if op < 0x8 {
-			c.inMessage = !fin
-		}
 		return nil
 	})
+	if err == nil && f.op < 0x8 {
+		c.inMessage = !f.fin
+	}
 	return f.op, f.payload, err
 }
 
