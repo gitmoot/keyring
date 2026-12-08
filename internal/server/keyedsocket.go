@@ -377,7 +377,6 @@ func (h *Handler) openKeyedSocket(w http.ResponseWriter, r *http.Request, svc po
 				return
 			}
 			lastActive.Store(time.Now().UnixNano())
-			down.Add(int64(len(f.payload)))
 			if f.op == opClose {
 				serviceClosed.Store(true)
 			}
@@ -386,6 +385,7 @@ func (h *Handler) openKeyedSocket(w http.ResponseWriter, r *http.Request, svc po
 					done <- socketEnd{closeNormal, ""}
 					return
 				}
+				down.Add(int64(len(o.payload)))
 			}
 		}
 	}()
@@ -435,13 +435,16 @@ wait:
 //     session's last output), so a key spread over separate messages is
 //     caught, but its first part has gone.
 //
-// Control frames are checked on their own. Frames to the caller stay within
-// limit bytes; one fragment may become several.
+// Detection runs twice, on separate tails: over the data bytes (a message
+// and its fragments) and over every payload in wire order (control frames
+// too), so a control frame can neither hide nor split a key. Frames to the
+// caller stay within limit bytes; one fragment may become several.
 type echoGuard struct {
 	forms [][]byte
 	keep  int    // longest form less one: the most a check needs from before
 	limit int    // most payload bytes in one frame to the caller
-	tail  []byte // the last keep bytes of all data so far, for the check
+	data  []byte // the last keep bytes of all data payloads, for the check
+	wire  []byte // the last keep bytes of all payloads in wire order
 	held  []byte // the open message's bytes not yet sent
 	open  bool   // the service has a fragmented message open
 	op    byte   // that message's opcode
@@ -456,46 +459,80 @@ func newEchoGuard(forms [][]byte, limit int) *echoGuard {
 	return g
 }
 
+// completes reports whether tail followed by p holds a form, scanning p in
+// place: a form across the boundary starts in tail (at most keep bytes) and
+// ends in p's first keep bytes.
+func (g *echoGuard) completes(tail, p []byte) bool {
+	if holdsForm(p, g.forms) {
+		return true
+	}
+	return len(tail) > 0 && holdsForm(append(tail[:len(tail):len(tail)], p[:min(len(p), g.keep)]...), g.forms)
+}
+
+// slide returns the last keep bytes of tail followed by p, in tail's storage.
+func (g *echoGuard) slide(tail, p []byte) []byte {
+	if len(p) >= g.keep {
+		return append(tail[:0], p[len(p)-g.keep:]...)
+	}
+	tail = append(tail, p...)
+	if over := len(tail) - g.keep; over > 0 {
+		tail = tail[:copy(tail, tail[over:])]
+	}
+	return tail
+}
+
 // pass judges one service frame: the frames to send the caller (perhaps
 // none yet), echo when it completes a form of the key, or a protocol error
 // for a continuation outside a message or a new message inside one.
 func (g *echoGuard) pass(f wsFrame) ([]wsFrame, bool, error) {
-	if f.op >= 0x8 {
-		if holdsForm(f.payload, g.forms) {
-			return nil, true, nil
-		}
-		return []wsFrame{f}, false, nil
-	}
+	control := f.op >= 0x8
 	switch {
+	case control:
 	case (f.op == opContinuation) != g.open:
 		return nil, false, protocolError(closeProtocol)
 	case f.op != opContinuation:
 		g.op, g.sent = f.op, false
 	}
-	seen := append(g.tail, f.payload...)
-	if holdsForm(seen, g.forms) {
+	if g.completes(g.wire, f.payload) || !control && g.completes(g.data, f.payload) {
 		return nil, true, nil
 	}
-	g.tail = append([]byte(nil), seen[max(0, len(seen)-g.keep):]...)
-	data := append(g.held, f.payload...)
+	g.wire = g.slide(g.wire, f.payload)
+	if control {
+		return []wsFrame{f}, false, nil
+	}
+	g.data = g.slide(g.data, f.payload)
+	// What goes out: the held bytes and the payload, less a new end that
+	// could start a form while the message stays open. A payload longer
+	// than keep holds that end itself, so the held bytes go out whole and
+	// the payload is not copied; a short one is joined with them.
+	segs := [][]byte{g.held, f.payload}
+	if len(f.payload) <= g.keep {
+		segs = [][]byte{append(g.held, f.payload...)}
+	}
 	g.held, g.open = nil, !f.fin
 	if g.open {
+		last := segs[len(segs)-1]
 		k := 0
 		for _, form := range g.forms {
-			k = max(k, pendingPrefix(data, form))
+			k = max(k, pendingPrefix(last, form))
 		}
-		g.held = append([]byte(nil), data[len(data)-k:]...)
-		data = data[:len(data)-k]
+		g.held = append([]byte(nil), last[len(last)-k:]...)
+		segs[len(segs)-1] = last[:len(last)-k]
 	}
 	var out []wsFrame
-	for len(data) > 0 || f.fin && len(out) == 0 {
-		n := min(len(data), g.limit)
-		op := byte(opContinuation)
-		if !g.sent {
-			op, g.sent = g.op, true
+	for i, seg := range segs {
+		for len(seg) > 0 || f.fin && i == len(segs)-1 && len(out) == 0 {
+			n := min(len(seg), g.limit)
+			op := byte(opContinuation)
+			if !g.sent {
+				op, g.sent = g.op, true
+			}
+			out = append(out, wsFrame{op: op, payload: seg[:n]})
+			seg = seg[n:]
 		}
-		out = append(out, wsFrame{fin: f.fin && n == len(data), op: op, payload: data[:n]})
-		data = data[n:]
+	}
+	if f.fin {
+		out[len(out)-1].fin = true
 	}
 	return out, false, nil
 }
