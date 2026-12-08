@@ -3,7 +3,6 @@ package server
 import (
 	"bufio"
 	"context"
-	"crypto/sha1"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
@@ -272,7 +271,7 @@ func pipeTunnel(w http.ResponseWriter, r *http.Request, upstream net.Conn, e *po
 	if !ok {
 		return false, errors.New("connection cannot be upgraded")
 	}
-	sum := sha1.Sum([]byte(r.Header.Get("Sec-WebSocket-Key") + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+	accept := wsAccept(r.Header.Get("Sec-WebSocket-Key"))
 	client, brw, err := hj.Hijack()
 	if err != nil {
 		return false, err
@@ -281,7 +280,7 @@ func pipeTunnel(w http.ResponseWriter, r *http.Request, upstream net.Conn, e *po
 	defer upstream.Close()
 	_ = client.SetDeadline(time.Now().Add(wsWriteTimeout))
 	if _, err := brw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " +
-		base64.StdEncoding.EncodeToString(sum[:]) + "\r\n\r\n"); err != nil {
+		accept + "\r\n\r\n"); err != nil {
 		return true, err
 	}
 	if err := brw.Flush(); err != nil {
@@ -423,72 +422,23 @@ type wsConn struct {
 // no RSV bits, control frames short and unfragmented, continuations only
 // inside a binary message, no text messages.
 func (c *wsConn) readMessagePart() (byte, []byte, error) {
-	var h [2]byte
-	if _, err := io.ReadFull(c.r, h[:]); err != nil {
-		return 0, nil, err
-	}
-	fin, op := h[0]&0x80 != 0, h[0]&0x0F
-	if h[0]&0x70 != 0 || h[1]&0x80 == 0 {
-		return 0, nil, protocolError(closeProtocol)
-	}
-	n := int64(h[1] & 0x7F)
-	switch n {
-	case 126:
-		var b [2]byte
-		if _, err := io.ReadFull(c.r, b[:]); err != nil {
-			return 0, nil, err
+	f, err := readWSFrame(c.r, true, maxFrame, func(op byte) error {
+		switch {
+		case op == opText:
+			return protocolError(closeUnsupported)
+		case op == opBinary && c.inMessage, op == opContinuation && !c.inMessage:
+			return protocolError(closeProtocol)
 		}
-		n = int64(binary.BigEndian.Uint16(b[:]))
-	case 127:
-		var b [8]byte
-		if _, err := io.ReadFull(c.r, b[:]); err != nil {
-			return 0, nil, err
-		}
-		n = int64(binary.BigEndian.Uint64(b[:]))
+		return nil
+	})
+	if err == nil && f.op < 0x8 {
+		c.inMessage = !f.fin
 	}
-	control := op >= 0x8
-	switch {
-	case n < 0 || n > maxFrame:
-		return 0, nil, protocolError(closeTooBig)
-	case control && (n > 125 || !fin):
-		return 0, nil, protocolError(closeProtocol)
-	case op == opText:
-		return 0, nil, protocolError(closeUnsupported)
-	case op == opBinary && c.inMessage, op == opContinuation && !c.inMessage:
-		return 0, nil, protocolError(closeProtocol)
-	case !control && op != opBinary && op != opContinuation:
-		return 0, nil, protocolError(closeProtocol)
-	case control && op != opClose && op != opPing && op != opPong:
-		return 0, nil, protocolError(closeProtocol)
-	}
-	if !control {
-		c.inMessage = !fin
-	}
-	var mask [4]byte
-	if _, err := io.ReadFull(c.r, mask[:]); err != nil {
-		return 0, nil, err
-	}
-	payload := make([]byte, n)
-	if _, err := io.ReadFull(c.r, payload); err != nil {
-		return 0, nil, err
-	}
-	for i := range payload {
-		payload[i] ^= mask[i%4]
-	}
-	return op, payload, nil
+	return f.op, f.payload, err
 }
 
 func (c *wsConn) writeFrame(op byte, payload []byte, more ...byte) error {
-	payload = append(payload, more...)
-	head := []byte{0x80 | op}
-	switch n := len(payload); {
-	case n < 126:
-		head = append(head, byte(n))
-	case n <= 0xFFFF:
-		head = binary.BigEndian.AppendUint16(append(head, 126), uint16(n))
-	default:
-		head = binary.BigEndian.AppendUint64(append(head, 127), uint64(n))
-	}
+	frame := encodeWSFrame(true, op, append(payload, more...), false)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	timeout := wsWriteTimeout
@@ -496,7 +446,7 @@ func (c *wsConn) writeFrame(op byte, payload []byte, more ...byte) error {
 		timeout = wsCloseTimeout
 	}
 	_ = c.conn.SetWriteDeadline(time.Now().Add(timeout))
-	if _, err := c.conn.Write(append(head, payload...)); err != nil {
+	if _, err := c.conn.Write(frame); err != nil {
 		return err
 	}
 	return nil

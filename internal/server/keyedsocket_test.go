@@ -47,3 +47,79 @@ func TestSetKeyAt(t *testing.T) {
 		}
 	}
 }
+
+// Reviews of PR 256/257: the caller never gets a byte of a key split across
+// fragments of a message (control frames between them included); a key
+// spread over separate messages still closes; output that only looks like
+// the start of a short secret goes through unchanged; frames stay within the
+// limit; continuations outside a message are refused.
+func TestEchoGuard(t *testing.T) {
+	const key = "nf-api-token-0123456789abcdef-0123"
+	forms := secretForms(key, "us-east-1")
+	type step struct {
+		f    wsFrame
+		send []wsFrame // frames to the caller
+		echo bool
+		bad  bool // protocol error
+	}
+	fr := func(fin bool, op byte, p string) wsFrame { return wsFrame{fin: fin, op: op, payload: []byte(p)} }
+	for name, c := range map[string]struct {
+		limit int
+		steps []step
+	}{
+		"looks like a short secret's start": {64, []step{
+			{f: fr(true, opText, "Build status"), send: []wsFrame{fr(true, opText, "Build status")}},
+			{f: fr(false, opText, "region us"), send: []wsFrame{fr(false, opText, "region ")}},
+			{f: fr(true, opContinuation, "-west-2"), send: []wsFrame{fr(true, opContinuation, "us-west-2")}},
+		}},
+		"key split across fragments": {64, []step{
+			{f: fr(false, opText, "token "+key[:10]), send: []wsFrame{fr(false, opText, "token ")}},
+			{f: fr(true, opContinuation, key[10:]+" bad"), echo: true},
+		}},
+		"ping between fragments": {64, []step{
+			{f: fr(false, opText, "token "+key[:3]), send: []wsFrame{fr(false, opText, "token ")}},
+			{f: fr(true, opPing, "p"), send: []wsFrame{fr(true, opPing, "p")}},
+			{f: fr(false, opContinuation, key[3:20])},
+			{f: fr(true, opContinuation, key[20:]), echo: true},
+		}},
+		"key over separate messages": {64, []step{
+			{f: fr(true, opText, "token "+key[:10]), send: []wsFrame{fr(true, opText, "token "+key[:10])}},
+			{f: fr(true, opText, key[10:]), echo: true},
+		}},
+		"key in a control frame": {64, []step{
+			{f: fr(true, opClose, "\x03\xe8"+key), echo: true},
+		}},
+		"held start turns out harmless": {64, []step{
+			{f: fr(false, opBinary, "abc nf-api"), send: []wsFrame{fr(false, opBinary, "abc ")}},
+			{f: fr(false, opContinuation, "-token-")},
+			{f: fr(true, opContinuation, "zzz"), send: []wsFrame{fr(true, opContinuation, "nf-api-token-zzz")}},
+			{f: fr(true, opText, ""), send: []wsFrame{fr(true, opText, "")}},
+		}},
+		"held bytes keep frames within the limit": {8, []step{
+			{f: fr(false, opText, "abcd nf"), send: []wsFrame{fr(false, opText, "abcd ")}},
+			{f: fr(true, opContinuation, "xxxxxxxx"), send: []wsFrame{fr(false, opContinuation, "nfxxxxxx"), fr(true, opContinuation, "xx")}},
+		}},
+		"continuation outside a message": {64, []step{
+			{f: fr(true, opText, "done"), send: []wsFrame{fr(true, opText, "done")}},
+			{f: fr(true, opContinuation, "late"), bad: true},
+		}},
+		"new message inside one": {64, []step{
+			{f: fr(false, opText, "part"), send: []wsFrame{fr(false, opText, "part")}},
+			{f: fr(true, opText, "other"), bad: true},
+		}},
+	} {
+		g := newEchoGuard(forms, c.limit)
+		for i, s := range c.steps {
+			out, echo, err := g.pass(s.f)
+			if echo != s.echo || (err != nil) != s.bad || len(out) != len(s.send) {
+				t.Errorf("%s step %d: %d frames, echo %v, err %v", name, i, len(out), echo, err)
+				continue
+			}
+			for j := range out {
+				if out[j].fin != s.send[j].fin || out[j].op != s.send[j].op || string(out[j].payload) != string(s.send[j].payload) {
+					t.Errorf("%s step %d frame %d: %+v, want %+v", name, i, j, out[j], s.send[j])
+				}
+			}
+		}
+	}
+}
