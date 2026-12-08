@@ -400,13 +400,10 @@ func serve(configPath, storePath string, stderr io.Writer) error {
 	changes := &sync.Mutex{}
 	metaPath := metaPathOf(storePath)
 	// Key pools try a key's values in the list order the dashboard keeps.
-	if order, err := dashboardpkg.ValueOrder(metaPath); err != nil {
+	if order, labels, err := dashboardpkg.ValueMeta(metaPath); err != nil {
 		fmt.Fprintf(stderr, "key value order not loaded (key pools use name order): %v\n", err)
 	} else {
-		handler.SetValueOrder(order)
-	}
-	if labels, err := dashboardpkg.ValueLabels(metaPath); err == nil {
-		handler.SetValueLabels(labels)
+		handler.SetValueMeta(order, labels)
 	}
 	dashboard, dashboardSrv, err := startDashboard(cfg, audit, stderr, func(a *admin.Server) {
 		reqs := requests.Open(filepath.Join(filepath.Dir(storePath), "requests.json"))

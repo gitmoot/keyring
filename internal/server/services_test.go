@@ -164,16 +164,23 @@ func TestCatalogExpiredGrantsDefaultsAndTunnels(t *testing.T) {
 // the JSON answer.
 func TestServicesListingIncludesSettingsAndNeverLeaksSecrets(t *testing.T) {
 	const (
-		otherToken   = "observer-token-0123456789abcdef"
-		secretMain   = "SECRET_PRIMARY_KEY_VALUE_9991"
-		secretExtra  = "SECRET_EXTRA_HEADER_VALUE_9992"
-		secretFixed  = "SECRET_FIXED_HEADER_VALUE_9993"
-		secretPool1  = "SECRET_POOL_VALUE_ONE_9994"
-		secretPool2  = "SECRET_POOL_VALUE_TWO_9995"
-		secretOAuth  = "SECRET_OAUTH_REFRESH_9996"
-		secretClient = "SECRET_OAUTH_CLIENT_9997"
-		secretNotice = "SECRET_NOTICE_TOKEN_9998"
-		secretScheme = "SECRET_SCHEME_KEY_9999"
+		otherToken       = "observer-token-0123456789abcdef"
+		secretMain       = "SECRET_PRIMARY_KEY_VALUE_9991"
+		secretExtra      = "SECRET_EXTRA_HEADER_VALUE_9992"
+		secretFixed      = "SECRET_FIXED_HEADER_VALUE_9993"
+		secretPool1      = "SECRET_POOL_VALUE_ONE_9994"
+		secretPool2      = "SECRET_POOL_VALUE_TWO_9995"
+		secretOAuth      = "SECRET_OAUTH_REFRESH_9996"
+		secretClient     = "SECRET_OAUTH_CLIENT_9997"
+		secretNotice     = "SECRET_NOTICE_TOKEN_9998"
+		secretScheme     = "SECRET_SCHEME_KEY_9999"
+		secretBasePath   = "SECRET_BASE_PATH_9901"
+		secretTestPath   = "SECRET_TEST_PATH_9902"
+		secretTestQuery  = "SECRET_TEST_QUERY_9903"
+		secretTokenPath  = "SECRET_TOKEN_PATH_9904"
+		secretBaseUser   = "SECRET_BASE_USERINFO_9905"
+		secretBaseQuery  = "SECRET_BASE_QUERY_9906"
+		secretTokenQuery = "SECRET_TOKEN_QUERY_9907"
 	)
 	pin := strings.Repeat("a", 64)
 	cfg := &policy.Config{
@@ -190,14 +197,14 @@ func TestServicesListingIncludesSettingsAndNeverLeaksSecrets(t *testing.T) {
 		AccessList: policy.AccessList{
 			Services: map[string]policy.Service{
 				"custom-api": {
-					Base:         "https://api.example.com/v1",
+					Base:         "https://api.example.com:8443/v1/" + secretBasePath,
 					Key:          "MAIN_KEY.1",
 					Auth:         policy.AuthHeader,
 					Header:       "X-Api-Key",
 					ExtraHeaders: map[string]string{"X-Second-Secret": "EXTRA_SECRET_KEY"},
 					FixedHeaders: map[string]string{"X-Fixed-Const": secretFixed},
 					TestMethod:   "HEAD",
-					TestPath:     "/ping",
+					TestPath:     "/ping/" + secretTestPath + "?token=" + secretTestQuery,
 					ForwardRole:  true,
 					TLSPinSHA256: pin,
 				},
@@ -207,7 +214,7 @@ func TestServicesListingIncludesSettingsAndNeverLeaksSecrets(t *testing.T) {
 					Auth:     policy.AuthQuery,
 					Param:    "key",
 					KeyPool:  true,
-					TestPath: "/v1beta/models",
+					TestPath: "/v1beta/models?key=" + secretTestQuery,
 				},
 				"higgs": {
 					Base:   "https://api.higgs.example",
@@ -220,7 +227,7 @@ func TestServicesListingIncludesSettingsAndNeverLeaksSecrets(t *testing.T) {
 					Key:  "OAUTH_REFRESH",
 					Auth: policy.AuthOAuth2,
 					OAuth2: &policy.OAuth2{
-						TokenURL:        "https://auth.oauth.example/token",
+						TokenURL:        "https://auth.oauth.example/token/" + secretTokenPath,
 						ClientID:        "public-client-id",
 						ClientSecretKey: "OAUTH_CLIENT_SECRET",
 					},
@@ -269,6 +276,7 @@ func TestServicesListingIncludesSettingsAndNeverLeaksSecrets(t *testing.T) {
 		secretMain, secretExtra, secretFixed, secretPool1, secretPool2,
 		secretOAuth, secretClient, secretNotice, secretScheme, "SECRET_PRIVATE_KEY_0000",
 		"EXTRA_SECRET_KEY", "OAUTH_CLIENT_SECRET", "NOTICE_TOKEN",
+		secretBasePath, secretTestPath, secretTestQuery, secretTokenPath,
 	}
 
 	for _, tc := range []struct {
@@ -313,12 +321,12 @@ func TestServicesListingIncludesSettingsAndNeverLeaksSecrets(t *testing.T) {
 		if c.Settings == nil {
 			t.Fatalf("%s: custom-api missing settings", tc.label)
 		}
-		if c.Settings.Base != "https://api.example.com/v1" ||
+		if c.Settings.Origin != "https://api.example.com:8443" ||
 			c.Settings.Auth != policy.AuthHeader ||
 			c.Settings.Header != "X-Api-Key" ||
 			c.Settings.Key != "MAIN_KEY.1" ||
 			c.Settings.KeyValues != 1 ||
-			c.Settings.Test != "HEAD /ping" ||
+			!c.Settings.HasTest ||
 			!slices.Equal(c.Settings.FixedHeaders, []string{"X-Fixed-Const"}) ||
 			!slices.Equal(c.Settings.ExtraHeaders, []string{"X-Second-Secret"}) ||
 			!c.Settings.ForwardRole ||
@@ -326,19 +334,44 @@ func TestServicesListingIncludesSettingsAndNeverLeaksSecrets(t *testing.T) {
 			t.Fatalf("%s: custom-api settings = %+v", tc.label, c.Settings)
 		}
 		g := byName["gemini"]
-		if g.Settings == nil || g.Settings.Param != "key" || !g.Settings.KeyPool || g.Settings.KeyValues != 2 || g.Settings.Test != "GET /v1beta/models" {
+		if g.Settings == nil || g.Settings.Origin != "https://generativelanguage.googleapis.com" || g.Settings.Param != "key" || !g.Settings.KeyPool || g.Settings.KeyValues != 2 || !g.Settings.HasTest {
 			t.Fatalf("%s: gemini settings = %+v", tc.label, g.Settings)
 		}
 		hg := byName["higgs"]
-		if hg.Settings == nil || hg.Settings.Scheme != "Key" || hg.Settings.KeyValues != 1 {
+		if hg.Settings == nil || hg.Settings.Scheme != "Key" || hg.Settings.KeyValues != 1 || hg.Settings.HasTest {
 			t.Fatalf("%s: higgs settings = %+v", tc.label, hg.Settings)
 		}
 		oa := byName["oauth-svc"]
 		if oa.Settings == nil || oa.Settings.OAuth2 == nil ||
-			oa.Settings.OAuth2.TokenURL != "https://auth.oauth.example/token" ||
+			oa.Settings.OAuth2.TokenOrigin != "https://auth.oauth.example" ||
 			oa.Settings.OAuth2.ClientID != "public-client-id" {
 			t.Fatalf("%s: oauth-svc settings = %+v", tc.label, oa.Settings)
 		}
+	}
+
+	// Direct defense-in-depth check: even if an unvalidated service carries
+	// userinfo or query parameters on base or token_url, serviceSettings strips
+	// everything outside scheme://host(:port).
+	rawSvc := policy.Service{
+		Base:     "https://user:" + secretBaseUser + "@api.example.com:8443/" + secretBasePath + "?k=" + secretBaseQuery,
+		TestPath: "/" + secretTestPath + "?k=" + secretTestQuery,
+		OAuth2: &policy.OAuth2{
+			TokenURL: "https://u:" + secretBaseUser + "@auth.oauth.example:9443/" + secretTokenPath + "?k=" + secretTokenQuery,
+			ClientID: "public-client-id",
+		},
+	}
+	st := serviceSettings(rawSvc, 1)
+	b, err := json.Marshal(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sec := range []string{secretBaseUser, secretBasePath, secretBaseQuery, secretTestPath, secretTestQuery, secretTokenPath, secretTokenQuery} {
+		if strings.Contains(string(b), sec) {
+			t.Fatalf("serviceSettings leaked URL sentinel %q in %s", sec, b)
+		}
+	}
+	if st.Origin != "https://api.example.com:8443" || !st.HasTest || st.OAuth2 == nil || st.OAuth2.TokenOrigin != "https://auth.oauth.example:9443" {
+		t.Fatalf("serviceSettings = %+v", st)
 	}
 }
 
@@ -438,5 +471,52 @@ func TestServicesListingPoolHealthGrantedOnly(t *testing.T) {
 		if s := l.Services[0].Settings; (tc.token != "") != (s != nil && s.KeyValues == 4) {
 			t.Fatalf("%s: settings = %+v", tc.label, s)
 		}
+	}
+}
+
+// #248 review: when two services share a key pool (one header, one query), a
+// value with a newline/control character is reported failing for the header
+// service ("cannot be sent by this service") while remaining ready for the
+// query service.
+func TestServicesListingSharedPoolSendability(t *testing.T) {
+	cfg := &policy.Config{
+		Rules: policy.Rules{Listen: "127.0.0.1:7701", AllowSources: []string{caller}, AuditLog: "audit.log"},
+		AccessList: policy.AccessList{
+			Services: map[string]policy.Service{
+				"hdr-svc": {Base: "https://api.example.com", Key: "SHARED_KEYS", Auth: policy.AuthHeader, Header: "X-Api-Key", KeyPool: true},
+				"qry-svc": {Base: "https://api.example.com", Key: "SHARED_KEYS", Auth: policy.AuthQuery, Param: "key", KeyPool: true},
+			},
+			Roles: map[string]policy.Role{
+				"phobos": {
+					TokenSHA256: tokenHash(testToken),
+					Access: map[string]policy.Access{
+						"hdr-svc": allowAll,
+						"qry-svc": allowAll,
+					},
+				},
+			},
+		},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	h := New(cfg, map[string]string{
+		"SHARED_KEYS.1": "bad\nkey",
+		"SHARED_KEYS.2": "good-key",
+	}, &bytes.Buffer{})
+	h.SetValueMeta(map[string][]string{"SHARED_KEYS": {"1", "2"}}, map[string]string{"SHARED_KEYS.1": "corrupt", "SHARED_KEYS.2": "clean"})
+
+	got := list(t, h, "", testToken)
+	byName := map[string]ServiceEntry{}
+	for _, s := range got.Services {
+		byName[s.Name] = s
+	}
+	hdr := byName["hdr-svc"].Pool
+	if len(hdr) != 2 || hdr[0].Name != "SHARED_KEYS.1" || hdr[0].State != "failing" || hdr[0].Reason != "cannot be sent by this service" || hdr[1].State != "ready" {
+		t.Fatalf("hdr-svc pool = %+v", hdr)
+	}
+	qry := byName["qry-svc"].Pool
+	if len(qry) != 2 || qry[0].Name != "SHARED_KEYS.1" || qry[0].State != "ready" || qry[0].Reason != "" || qry[1].State != "ready" {
+		t.Fatalf("qry-svc pool = %+v", qry)
 	}
 }

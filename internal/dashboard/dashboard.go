@@ -173,14 +173,14 @@ func ValueOrder(metaPath string) (map[string][]string, error) {
 	return valueOrder(meta), nil
 }
 
-// ValueLabels reads each store key's label (full store key name -> label) from
-// the key notes at metaPath, for pool health (server.SetValueLabels).
-func ValueLabels(metaPath string) (map[string]string, error) {
+// ValueMeta reads each key's list order and each store key's dashboard label
+// from the key notes at metaPath in one read, for server.SetValueMeta.
+func ValueMeta(metaPath string) (map[string][]string, map[string]string, error) {
 	meta, err := readMeta(metaPath)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return valueLabels(meta), nil
+	return valueOrder(meta), valueLabels(meta), nil
 }
 
 // PutValueOrder puts, for each key, the listed value names (key -> names)
@@ -466,8 +466,7 @@ func (b *Backend) saveMeta(meta map[string]KeyMeta) error {
 		if err := writeMeta(b.MetaPath, meta); err != nil {
 			return err
 		}
-		b.Proxy.SetValueOrder(valueOrder(meta))
-		b.Proxy.SetValueLabels(valueLabels(meta))
+		b.Proxy.SetValueMeta(valueOrder(meta), valueLabels(meta))
 		return nil
 	})
 }
@@ -517,14 +516,7 @@ func CommitStore(proxy *server.Handler, path string, c StoreChange) error {
 		if err != nil {
 			return err
 		}
-		if c.Order != nil {
-			proxy.SwapWithOrder(cfg, keys, c.Order)
-		} else {
-			proxy.Swap(cfg, keys)
-		}
-		if c.Labels != nil {
-			proxy.SetValueLabels(c.Labels)
-		}
+		proxy.SwapWithMeta(cfg, keys, c.Order, c.Labels)
 		return nil
 	})
 }

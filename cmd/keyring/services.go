@@ -74,18 +74,22 @@ func listServices(relayURL, upstream, role, search string, details, asJSON bool,
 	}
 	if len(answer.Services) == 0 {
 		if search != "" {
-			fmt.Fprintf(stdout, "no service matches %q; run without --search to see them all\n", search)
+			_, err = fmt.Fprintf(stdout, "no service matches %q; run without --search to see them all\n", search)
 		} else {
-			fmt.Fprintln(stdout, "no services")
+			_, err = fmt.Fprintln(stdout, "no services")
 		}
-		return nil
+		return err
 	}
 	if details {
 		for i, s := range answer.Services {
 			if i > 0 {
-				fmt.Fprintln(stdout)
+				if _, err := fmt.Fprintln(stdout); err != nil {
+					return err
+				}
 			}
-			writeServiceDetails(stdout, role, s)
+			if err := writeServiceDetails(stdout, role, s); err != nil {
+				return err
+			}
 		}
 	} else {
 		tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
@@ -105,12 +109,14 @@ func listServices(relayURL, upstream, role, search string, details, asJSON bool,
 		}
 	}
 	if answer.Ask != "" {
-		fmt.Fprintln(stdout, "\n"+strings.ToUpper(answer.Ask[:1])+answer.Ask[1:])
+		if _, err := fmt.Fprintln(stdout, "\n"+strings.ToUpper(answer.Ask[:1])+answer.Ask[1:]); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-func writeServiceDetails(w io.Writer, role string, s server.ServiceEntry) {
+func writeServiceDetails(w io.Writer, role string, s server.ServiceEntry) error {
 	var head []string
 	if s.Provider != "" {
 		head = append(head, s.Provider)
@@ -135,14 +141,20 @@ func writeServiceDetails(w io.Writer, role string, s server.ServiceEntry) {
 			header += "  not granted"
 		}
 	}
-	fmt.Fprintln(w, header)
+	if _, err := fmt.Fprintln(w, header); err != nil {
+		return err
+	}
 	if st := s.Settings; st != nil {
 		if parts := formatSettings(st); len(parts) > 0 {
-			fmt.Fprintf(w, "  settings: %s\n", strings.Join(parts, " "))
+			if _, err := fmt.Fprintf(w, "  settings: %s\n", strings.Join(parts, " ")); err != nil {
+				return err
+			}
 		}
 	}
 	if len(s.Pool) > 0 {
-		fmt.Fprintln(w, "  pool:")
+		if _, err := fmt.Fprintln(w, "  pool:"); err != nil {
+			return err
+		}
 		for _, m := range s.Pool {
 			name := m.Name
 			if m.Label != "" {
@@ -163,15 +175,18 @@ func writeServiceDetails(w io.Writer, role string, s server.ServiceEntry) {
 			if m.LastUsed != "" {
 				stats = append(stats, "last "+m.LastUsed)
 			}
-			fmt.Fprintf(w, "    %s: %s · %s\n", name, state, strings.Join(stats, " · "))
+			if _, err := fmt.Fprintf(w, "    %s: %s · %s\n", name, state, strings.Join(stats, " · ")); err != nil {
+				return err
+			}
 		}
 	}
+	return nil
 }
 
 func formatSettings(st *server.ServiceSettings) []string {
 	var parts []string
-	if st.Base != "" {
-		parts = append(parts, "base="+st.Base)
+	if st.Origin != "" {
+		parts = append(parts, "origin="+st.Origin)
 	}
 	if st.Auth != "" {
 		parts = append(parts, "auth="+st.Auth)
@@ -194,8 +209,8 @@ func formatSettings(st *server.ServiceSettings) []string {
 	if st.KeyValues > 0 {
 		parts = append(parts, fmt.Sprintf("key_values=%d", st.KeyValues))
 	}
-	if st.Test != "" {
-		parts = append(parts, fmt.Sprintf("test=%q", st.Test))
+	if st.HasTest {
+		parts = append(parts, "has_test=true")
 	}
 	if len(st.FixedHeaders) > 0 {
 		parts = append(parts, "fixed_headers="+strings.Join(st.FixedHeaders, ","))
@@ -210,8 +225,8 @@ func formatSettings(st *server.ServiceSettings) []string {
 		parts = append(parts, "tls_pin=true")
 	}
 	if st.OAuth2 != nil {
-		if st.OAuth2.TokenURL != "" {
-			parts = append(parts, "oauth2.token_url="+st.OAuth2.TokenURL)
+		if st.OAuth2.TokenOrigin != "" {
+			parts = append(parts, "oauth2.token_origin="+st.OAuth2.TokenOrigin)
 		}
 		if st.OAuth2.ClientID != "" {
 			parts = append(parts, "oauth2.client_id="+st.OAuth2.ClientID)

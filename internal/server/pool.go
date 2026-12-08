@@ -76,12 +76,14 @@ func judge(svc policy.Service, resp *http.Response, now time.Time) verdict {
 
 // isAnthropic reports whether svc calls the Anthropic API, whose answers
 // have their own meanings.
-func isAnthropic(svc policy.Service) bool { return svc.Provider() == "api.anthropic.com" }
+func isAnthropic(svc policy.Service) bool {
+	return strings.EqualFold(svc.Provider(), "api.anthropic.com")
+}
 
 // isGemini reports whether svc calls the Gemini API, which signals an invalid
 // API key with a 400 INVALID_ARGUMENT / API_KEY_INVALID error.
 func isGemini(svc policy.Service) bool {
-	return svc.Provider() == "generativelanguage.googleapis.com"
+	return strings.EqualFold(svc.Provider(), "generativelanguage.googleapis.com")
 }
 
 // retryAfter reads Retry-After, delay-seconds or an HTTP-date (RFC 9110
@@ -121,7 +123,8 @@ func spendLimitMessage(body []byte) bool {
 
 // geminiInvalidKey reports whether a Gemini API 400 error body says the API
 // key itself is invalid: status INVALID_ARGUMENT with a details reason of
-// API_KEY_INVALID, or a message containing "API key not valid".
+// API_KEY_INVALID, or (as a text fallback) status INVALID_ARGUMENT whose
+// message starts with Google's invalid-key message.
 func geminiInvalidKey(body []byte) bool {
 	var e struct {
 		Error struct {
@@ -132,20 +135,15 @@ func geminiInvalidKey(body []byte) bool {
 			} `json:"details"`
 		} `json:"error"`
 	}
-	if json.Unmarshal(body, &e) != nil {
+	if json.Unmarshal(body, &e) != nil || e.Error.Status != "INVALID_ARGUMENT" {
 		return false
 	}
-	if strings.Contains(strings.ToLower(e.Error.Message), "api key not valid") {
-		return true
-	}
-	if e.Error.Status == "INVALID_ARGUMENT" {
-		for _, d := range e.Error.Details {
-			if d.Reason == "API_KEY_INVALID" {
-				return true
-			}
+	for _, d := range e.Error.Details {
+		if d.Reason == "API_KEY_INVALID" {
+			return true
 		}
 	}
-	return false
+	return strings.HasPrefix(e.Error.Message, "API key not valid. Please pass a valid API key.")
 }
 
 // poolKey is what the keyring knows about one value of a pooled key. It is
@@ -321,14 +319,21 @@ func (h *Handler) PoolKeyStatus(name string) PoolKeyStatus {
 	if len(unsendable) > 0 && len(unsendable) == pooling {
 		return PoolKeyStatus{State: "failing", Reason: "the value has a line break or control character and cannot be sent; replace it", Unsendable: unsendable, CannotSend: true}
 	}
-	now := h.now()
+	st := h.poolKeyRuntimeStatus(name, snap.gens[name], h.now())
+	st.Unsendable = unsendable
+	return st
+}
+
+// poolKeyRuntimeStatus reads the in-memory health for generation gen of name
+// at now, without reloading h.snap.
+func (h *Handler) poolKeyRuntimeStatus(name string, gen uint64, now time.Time) PoolKeyStatus {
 	h.pool.mu.Lock()
 	defer h.pool.mu.Unlock()
-	k := h.pool.current(name, snap.gens[name])
+	k := h.pool.current(name, gen)
 	if k == nil {
-		return PoolKeyStatus{Unsendable: unsendable}
+		return PoolKeyStatus{}
 	}
-	st := PoolKeyStatus{Until: k.coolUntil, Status: k.lastStatus, Reason: k.reason, LastFailure: k.lastFailure, Unsendable: unsendable}
+	st := PoolKeyStatus{Until: k.coolUntil, Status: k.lastStatus, Reason: k.reason, LastFailure: k.lastFailure}
 	if k.failDay == now.UTC().Format("2006-01-02") {
 		st.FailuresToday = k.failures
 	}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -53,13 +54,13 @@ func TestServicesCLIDetails(t *testing.T) {
 			"paths":["/"],
 			"call":"/gemini/<path>",
 			"settings":{
-				"base":"https://generativelanguage.googleapis.com",
+				"origin":"https://generativelanguage.googleapis.com",
 				"auth":"query",
 				"param":"key",
 				"key":"GEMINI_KEY",
 				"key_pool":true,
 				"key_values":2,
-				"test":"GET /v1beta/models"
+				"has_test":true
 			},
 			"pool":[
 				{"name":"GEMINI_KEY.1","label":"primary","state":"failing","until":"2026-12-08T07:00:00Z","reason":"400 key rejected","calls_today":0,"refusals_today":1},
@@ -89,17 +90,34 @@ func TestServicesCLIDetails(t *testing.T) {
 	got := detailed.String()
 	for _, want := range []string{
 		"gemini (generativelanguage.googleapis.com, proxy)",
-		"base=https://generativelanguage.googleapis.com",
+		"origin=https://generativelanguage.googleapis.com",
 		"param=key",
 		"key=GEMINI_KEY",
 		"key_pool=true",
 		"key_values=2",
-		`test="GET /v1beta/models"`,
+		"has_test=true",
 		"GEMINI_KEY.1 (primary): failing (400 key rejected) until 2026-12-08T07:00:00Z",
 		"GEMINI_KEY.2 (backup): working · 3 today · last 2026-12-08T06:05:00Z",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("--details output missing %q:\n%s", want, got)
 		}
+	}
+}
+
+type failingWriter struct{ err error }
+
+func (w failingWriter) Write([]byte) (int, error) { return 0, w.err }
+
+// #248 review: --details propagates write failures instead of returning nil.
+func TestServicesCLIDetailsPropagatesWriteError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"role":"phobos","services":[{"name":"gemini","provider":"generativelanguage.googleapis.com","auth":"query","kind":"proxy","granted":true,"methods":["GET"],"paths":["/"],"call":"/gemini/<path>","settings":{"origin":"https://generativelanguage.googleapis.com","auth":"query","param":"key"}}]}`)
+	}))
+	defer srv.Close()
+
+	err := listServices(srv.URL, "", "phobos", "", true, false, failingWriter{err: io.ErrClosedPipe})
+	if !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("--details write error = %v, want %v", err, io.ErrClosedPipe)
 	}
 }
