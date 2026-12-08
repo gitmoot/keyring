@@ -43,6 +43,7 @@ type verdict struct {
 // every key.
 func judge(svc policy.Service, resp *http.Response, now time.Time) verdict {
 	anthropic := isAnthropic(svc)
+	gemini := isGemini(svc)
 	switch resp.StatusCode {
 	case http.StatusUnauthorized:
 		return verdict{true, true, time.Hour, "401 key rejected"}
@@ -61,10 +62,13 @@ func judge(svc policy.Service, resp *http.Response, now time.Time) verdict {
 		}
 		return verdict{true, false, time.Minute, "429 rate limit"}
 	case http.StatusBadRequest:
-		// Only Anthropic says a spend limit with a 400; any other 400 is
-		// passed on untouched.
+		// Anthropic signals a spend limit with a 400; Gemini signals an
+		// invalid API key with a 400; any other 400 is passed on untouched.
 		if anthropic && spendLimitMessage(peekBody(resp)) {
 			return verdict{true, true, time.Hour, "400 spend limit or credit exhausted"}
+		}
+		if gemini && geminiInvalidKey(peekBody(resp)) {
+			return verdict{true, true, time.Hour, "400 key rejected"}
 		}
 	}
 	return verdict{}
@@ -73,6 +77,12 @@ func judge(svc policy.Service, resp *http.Response, now time.Time) verdict {
 // isAnthropic reports whether svc calls the Anthropic API, whose answers
 // have their own meanings.
 func isAnthropic(svc policy.Service) bool { return svc.Provider() == "api.anthropic.com" }
+
+// isGemini reports whether svc calls the Gemini API, which signals an invalid
+// API key with a 400 INVALID_ARGUMENT / API_KEY_INVALID error.
+func isGemini(svc policy.Service) bool {
+	return svc.Provider() == "generativelanguage.googleapis.com"
+}
 
 // retryAfter reads Retry-After, delay-seconds or an HTTP-date (RFC 9110
 // 10.2.3), as a wait from now bounded to [1 s, 1 h].
@@ -107,6 +117,35 @@ func spendLimitMessage(body []byte) bool {
 	}
 	m := strings.ToLower(e.Error.Message)
 	return strings.Contains(m, "spend limit") || strings.Contains(m, "usage limit") || strings.Contains(m, "credit balance")
+}
+
+// geminiInvalidKey reports whether a Gemini API 400 error body says the API
+// key itself is invalid: status INVALID_ARGUMENT with a details reason of
+// API_KEY_INVALID, or a message containing "API key not valid".
+func geminiInvalidKey(body []byte) bool {
+	var e struct {
+		Error struct {
+			Status  string `json:"status"`
+			Message string `json:"message"`
+			Details []struct {
+				Reason string `json:"reason"`
+			} `json:"details"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &e) != nil {
+		return false
+	}
+	if strings.Contains(strings.ToLower(e.Error.Message), "api key not valid") {
+		return true
+	}
+	if e.Error.Status == "INVALID_ARGUMENT" {
+		for _, d := range e.Error.Details {
+			if d.Reason == "API_KEY_INVALID" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // poolKey is what the keyring knows about one value of a pooled key. It is

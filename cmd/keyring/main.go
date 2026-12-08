@@ -62,10 +62,11 @@ const usage = `Usage:
   keyring request --upstream URL --role NAME --new-service NAME --base URL --auth bearer|header|query
         [--header NAME | --param NAME | --scheme WORD] [--service S ...] [--note TEXT] [--new TOKENS_DIR]
                                              propose a new service; the owner picks its key when approving
-  keyring services --role NAME [--relay http://127.0.0.1:7700] [--search TEXT] [--json]
+  keyring services --role NAME [--relay http://127.0.0.1:7700] [--search TEXT] [--details] [--json]
                                              list or search the services (name, provider, kind, whether
-                                             the role may use them and how); without --role, --upstream URL
-                                             lists what a new agent may ask for
+                                             the role may use them and how; --details adds settings and
+                                             pool health); without --role, --upstream URL lists what a
+                                             new agent may ask for
   keyring relay --listen 127.0.0.1:7700 --upstream URL --tokens DIR
         [--notify-listen IP:PORT --notify-allow IP [--notify-allow IP ...] --notify-token-file FILE [--gram-command PATH]]
                                              on the agent machine: forward /<role>/<service>/... to the keyring;
@@ -113,6 +114,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.StringVar(&proposal.Scheme, "scheme", "", "request --new-service --auth bearer: a scheme other than Bearer, e.g. Token")
 	relayURL := fs.String("relay", "http://127.0.0.1:7700", "services: the agent machine's relay")
 	search := fs.String("search", "", "services: words to look for in names, providers and projects")
+	details := fs.Bool("details", false, "services: show non-secret service settings and granted pool health")
 	asJSON := fs.Bool("json", false, "services: print the keyring's JSON answer")
 	newTokens := fs.String("new", "", "request: a new agent; make or reuse <dir>/<role>.token and send its sha256")
 	fs.Var(&devices, "device", "enable-dashboard: IP of a device allowed on --https-host (repeat)")
@@ -260,7 +262,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "keyring services: takes only flags")
 			return 2
 		}
-		err = listServices(*relayURL, *upstream, *role, *search, *asJSON, stdout)
+		err = listServices(*relayURL, *upstream, *role, *search, *details, *asJSON, stdout)
 	case "relay":
 		if *upstream == "" || *tokensDir == "" || fs.NArg() != 0 {
 			fmt.Fprintln(stderr, "keyring relay: --upstream and --tokens are required")
@@ -402,6 +404,9 @@ func serve(configPath, storePath string, stderr io.Writer) error {
 		fmt.Fprintf(stderr, "key value order not loaded (key pools use name order): %v\n", err)
 	} else {
 		handler.SetValueOrder(order)
+	}
+	if labels, err := dashboardpkg.ValueLabels(metaPath); err == nil {
+		handler.SetValueLabels(labels)
 	}
 	dashboard, dashboardSrv, err := startDashboard(cfg, audit, stderr, func(a *admin.Server) {
 		reqs := requests.Open(filepath.Join(filepath.Dir(storePath), "requests.json"))

@@ -173,6 +173,16 @@ func ValueOrder(metaPath string) (map[string][]string, error) {
 	return valueOrder(meta), nil
 }
 
+// ValueLabels reads each store key's label (full store key name -> label) from
+// the key notes at metaPath, for pool health (server.SetValueLabels).
+func ValueLabels(metaPath string) (map[string]string, error) {
+	meta, err := readMeta(metaPath)
+	if err != nil {
+		return nil, err
+	}
+	return valueLabels(meta), nil
+}
+
 // PutValueOrder puts, for each key, the listed value names (key -> names)
 // at the front of the key's list in the key notes at metaPath, in that
 // order, keeping labels; values not listed follow as they were. Used when a
@@ -206,6 +216,23 @@ func valueOrder(meta map[string]KeyMeta) map[string][]string {
 		for _, v := range m.Values {
 			if v.Name != "" {
 				out[key] = append(out[key], v.Name)
+			}
+		}
+	}
+	return out
+}
+
+func valueLabels(meta map[string]KeyMeta) map[string]string {
+	out := map[string]string{}
+	for key, m := range meta {
+		for _, v := range m.Values {
+			if v.Label == "" {
+				continue
+			}
+			if v.Name == "" {
+				out[key] = v.Label
+			} else {
+				out[key+"."+v.Name] = v.Label
 			}
 		}
 	}
@@ -440,6 +467,7 @@ func (b *Backend) saveMeta(meta map[string]KeyMeta) error {
 			return err
 		}
 		b.Proxy.SetValueOrder(valueOrder(meta))
+		b.Proxy.SetValueLabels(valueLabels(meta))
 		return nil
 	})
 }
@@ -464,6 +492,9 @@ type StoreChange struct {
 	// Order, when not nil, is the value order published with the map;
 	// otherwise the order in force stays.
 	Order map[string][]string
+	// Labels, when not nil, are the value labels published with the map;
+	// otherwise the labels in force stay.
+	Labels map[string]string
 }
 
 // errRefused: a StoreChange.Edit refused the map it read; nothing was
@@ -490,6 +521,9 @@ func CommitStore(proxy *server.Handler, path string, c StoreChange) error {
 			proxy.SwapWithOrder(cfg, keys, c.Order)
 		} else {
 			proxy.Swap(cfg, keys)
+		}
+		if c.Labels != nil {
+			proxy.SetValueLabels(c.Labels)
 		}
 		return nil
 	})
@@ -1335,7 +1369,8 @@ func (b *Backend) addKey(w http.ResponseWriter, r *http.Request, sid string) {
 	var status int
 	var refusal string
 	err = CommitStore(b.Proxy, b.StorePath, StoreChange{
-		Order: valueOrder(meta),
+		Order:  valueOrder(meta),
+		Labels: valueLabels(meta),
 		Edit: func(cfg *policy.Config, keys map[string]string) error {
 			if keyStored(keys, name) {
 				status, refusal = http.StatusConflict, "A key with this name exists. Open it and use Replace."
