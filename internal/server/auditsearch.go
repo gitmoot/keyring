@@ -35,6 +35,11 @@ type AuditRow struct {
 	Path    string `json:"path,omitempty"`
 	Status  int    `json:"status,omitempty"`
 	Note    string `json:"note,omitempty"`
+	// Key, KeyLabel and Attempts: the store key that sent a key-pool call
+	// (never its value), its label then, and how many values were tried.
+	Key      string `json:"key,omitempty"`
+	KeyLabel string `json:"key_label,omitempty"`
+	Attempts int    `json:"attempts,omitempty"`
 	// Admin is a dashboard event (login, key added, ...).
 	Admin string `json:"admin,omitempty"`
 	// Bitcoin is a PSBT signature (#187).

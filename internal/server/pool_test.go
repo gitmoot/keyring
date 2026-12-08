@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -156,6 +158,45 @@ func TestKeyPoolFailsOverAndSetsAside(t *testing.T) {
 	call(h, "POST", "/claude-api/v1/messages", testToken, nil)
 	if got := fake.seen[len(fake.seen)-1]; got != "sk-ant-main-0000" {
 		t.Fatalf("after the set-aside time sent %s", got)
+	}
+}
+
+// #253 (enyo-legal): a pooled call's audit line records the label the
+// answering value had at call time, and the agent audit search returns the
+// key and its label, so past calls can be attributed after a relabel.
+func TestKeyPoolAuditRecordsLabelAndSearchReturnsIt(t *testing.T) {
+	fake := &fakeAnthropic{answer: map[string]func(http.ResponseWriter){
+		"sk-ant-main-0000": status(401, nil, `{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}`),
+	}}
+	up := httptest.NewServer(fake)
+	defer up.Close()
+	h, audit, _ := poolHandler(t, anthropicBase, up, poolKeys)
+	h.SetValueMeta(map[string][]string{"CLAUDE_KEYS": {"main", "backup1", "backup2"}},
+		map[string]string{"CLAUDE_KEYS.main": "free tier", "CLAUDE_KEYS.backup1": "paid tier"})
+	if w := call(h, "POST", "/claude-api/v1/messages", testToken, nil); w.Code != 200 {
+		t.Fatalf("answer %d %s", w.Code, w.Body)
+	}
+	rec := lastAuditRecord(t, audit)
+	if rec.Key != "CLAUDE_KEYS.backup1" || rec.KeyLabel != "paid tier" || rec.Attempts != 2 {
+		t.Fatalf("audit %+v", rec)
+	}
+	// Relabelling later does not rewrite what the line says.
+	h.SetValueMeta(nil, map[string]string{"CLAUDE_KEYS.backup1": "renamed"})
+
+	log := filepath.Join(t.TempDir(), "audit.log")
+	if err := os.WriteFile(log, audit.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	from, err := time.Parse(time.RFC3339, rec.Time)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, _, err := SearchAudit(log, from, from.Add(time.Second), AuditFilter{Service: "claude-api"})
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("search: %v %+v", err, rows)
+	}
+	if r := rows[0]; r.Key != "CLAUDE_KEYS.backup1" || r.KeyLabel != "paid tier" || r.Attempts != 2 {
+		t.Fatalf("row %+v", r)
 	}
 }
 
