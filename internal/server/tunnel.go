@@ -422,7 +422,7 @@ type wsConn struct {
 // no RSV bits, control frames short and unfragmented, continuations only
 // inside a binary message, no text messages.
 func (c *wsConn) readMessagePart() (byte, []byte, error) {
-	f, err := readWSFrame(c.r, true, maxFrame, func(fin bool, op byte) error {
+	f, err := readWSFrame(c.r, true, maxFrame, func(op byte) error {
 		switch {
 		case op == opText:
 			return protocolError(closeUnsupported)

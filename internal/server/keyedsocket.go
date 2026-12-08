@@ -95,7 +95,7 @@ type wsFrame struct {
 // known opcodes only, the payload at most limit bytes. allow, if set, judges
 // the frame's kind before its payload is read. The tunnel and the keyed
 // WebSocket share it.
-func readWSFrame(r *bufio.Reader, masked bool, limit int64, allow func(fin bool, op byte) error) (wsFrame, error) {
+func readWSFrame(r *bufio.Reader, masked bool, limit int64, allow func(op byte) error) (wsFrame, error) {
 	var h [2]byte
 	if _, err := io.ReadFull(r, h[:]); err != nil {
 		return wsFrame{}, err
@@ -131,7 +131,7 @@ func readWSFrame(r *bufio.Reader, masked bool, limit int64, allow func(fin bool,
 		return wsFrame{}, protocolError(closeProtocol)
 	}
 	if allow != nil {
-		if err := allow(f.fin, f.op); err != nil {
+		if err := allow(f.op); err != nil {
 			return wsFrame{}, err
 		}
 	}
@@ -355,7 +355,7 @@ func (h *Handler) openKeyedSocket(w http.ResponseWriter, r *http.Request, svc po
 	// Service to caller, frame by frame, through echoGuard.
 	go func() {
 		ur := bufio.NewReader(upstream)
-		guard := echoGuard{forms: forms}
+		guard := newEchoGuard(forms, keyedFrameLimit)
 		for {
 			f, err := readWSFrame(ur, false, keyedFrameLimit, nil)
 			if err != nil {
@@ -367,22 +367,25 @@ func (h *Handler) openKeyedSocket(w http.ResponseWriter, r *http.Request, svc po
 				}
 				return
 			}
-			out, send, echo := guard.pass(f)
+			out, echo, err := guard.pass(f)
 			if echo {
 				done <- socketEnd{closePolicy, "the service sent the key back"}
 				return
 			}
+			if err != nil {
+				done <- socketEnd{closeError, "the service broke the WebSocket protocol"}
+				return
+			}
 			lastActive.Store(time.Now().UnixNano())
 			down.Add(int64(len(f.payload)))
-			if !send {
-				continue
-			}
 			if f.op == opClose {
 				serviceClosed.Store(true)
 			}
-			if writeClient(encodeWSFrame(out.fin, out.op, out.payload, false), wsWriteTimeout) != nil {
-				done <- socketEnd{closeNormal, ""}
-				return
+			for _, o := range out {
+				if writeClient(encodeWSFrame(o.fin, o.op, o.payload, false), wsWriteTimeout) != nil {
+					done <- socketEnd{closeNormal, ""}
+					return
+				}
 			}
 		}
 	}()
@@ -417,56 +420,84 @@ wait:
 	}
 }
 
-// echoGuard keeps the key from going back to the caller. A message may come
-// in fragments that the caller joins, with control frames between them, so
-// within a message the end of a fragment that could start a form of the key
-// is held back and sent with the next fragment once the match is settled:
-// the caller never gets a byte of a key split across fragments, and output
-// that only looks like a key's start is delayed, never refused. A message's
-// last frame is checked whole with what was held. Messages are not joined
-// with each other, and each control frame is checked on its own.
+// echoGuard keeps the key from going back to the caller. It does two things,
+// each over the bytes of every data frame in order:
+//
+//   - It detects: the end of what came before (any frames, any messages) is
+//     kept for the check only, so a frame that completes a form of the key
+//     closes the WebSocket, wherever the key started.
+//   - It holds: a message may come in fragments that the caller joins, with
+//     control frames between them, so within an open message the end of a
+//     fragment that could start a form of the key is not sent until the next
+//     fragment settles it. No byte of a key split across fragments reaches
+//     the caller, and output that only looks like a key's start is delayed,
+//     never refused. A complete message is never held (that would stall a
+//     session's last output), so a key spread over separate messages is
+//     caught, but its first part has gone.
+//
+// Control frames are checked on their own. Frames to the caller stay within
+// limit bytes; one fragment may become several.
 type echoGuard struct {
 	forms [][]byte
-	held  []byte
-	op    byte // opcode of the message in progress
-	sent  bool // its first fragment has gone to the caller
+	keep  int    // longest form less one: the most a check needs from before
+	limit int    // most payload bytes in one frame to the caller
+	tail  []byte // the last keep bytes of all data so far, for the check
+	held  []byte // the open message's bytes not yet sent
+	open  bool   // the service has a fragmented message open
+	op    byte   // that message's opcode
+	sent  bool   // its first fragment has gone to the caller
 }
 
-// pass judges one service frame: the frame to send the caller (send false:
-// nothing yet), or echo when it completes a form of the key.
-func (g *echoGuard) pass(f wsFrame) (out wsFrame, send, echo bool) {
+func newEchoGuard(forms [][]byte, limit int) *echoGuard {
+	g := &echoGuard{forms: forms, limit: limit}
+	for _, f := range forms {
+		g.keep = max(g.keep, len(f)-1)
+	}
+	return g
+}
+
+// pass judges one service frame: the frames to send the caller (perhaps
+// none yet), echo when it completes a form of the key, or a protocol error
+// for a continuation outside a message or a new message inside one.
+func (g *echoGuard) pass(f wsFrame) ([]wsFrame, bool, error) {
 	if f.op >= 0x8 {
 		if holdsForm(f.payload, g.forms) {
-			return wsFrame{}, false, true
+			return nil, true, nil
 		}
-		return f, true, false
+		return []wsFrame{f}, false, nil
 	}
-	if f.op != opContinuation {
-		g.op, g.sent, g.held = f.op, false, nil
+	switch {
+	case (f.op == opContinuation) != g.open:
+		return nil, false, protocolError(closeProtocol)
+	case f.op != opContinuation:
+		g.op, g.sent = f.op, false
 	}
+	seen := append(g.tail, f.payload...)
+	if holdsForm(seen, g.forms) {
+		return nil, true, nil
+	}
+	g.tail = append([]byte(nil), seen[max(0, len(seen)-g.keep):]...)
 	data := append(g.held, f.payload...)
-	g.held = nil
-	if holdsForm(data, g.forms) {
-		return wsFrame{}, false, true
-	}
-	if !f.fin {
+	g.held, g.open = nil, !f.fin
+	if g.open {
 		k := 0
 		for _, form := range g.forms {
 			k = max(k, pendingPrefix(data, form))
 		}
 		g.held = append([]byte(nil), data[len(data)-k:]...)
-		if data = data[:len(data)-k]; len(data) == 0 {
-			return wsFrame{}, false, false
+		data = data[:len(data)-k]
+	}
+	var out []wsFrame
+	for len(data) > 0 || f.fin && len(out) == 0 {
+		n := min(len(data), g.limit)
+		op := byte(opContinuation)
+		if !g.sent {
+			op, g.sent = g.op, true
 		}
+		out = append(out, wsFrame{fin: f.fin && n == len(data), op: op, payload: data[:n]})
+		data = data[n:]
 	}
-	op := byte(opContinuation)
-	if !g.sent {
-		op, g.sent = g.op, true
-	}
-	if f.fin {
-		g.sent = false
-	}
-	return wsFrame{fin: f.fin, op: op, payload: data}, true, false
+	return out, false, nil
 }
 
 func holdsForm(data []byte, forms [][]byte) bool {
