@@ -131,25 +131,28 @@ type keyUsageSummary struct {
 	lastUsed   time.Time
 }
 
-// poolUsageByKey aggregates today's calls and latest use time per store key
-// name in one pass over the usage table, without cloning history or sorting.
-func (h *Handler) poolUsageByKey(now time.Time) map[string]keyUsageSummary {
+// poolUsageByServiceKey aggregates today's calls and latest use time per
+// (service, store key) pair in one pass over the usage table, without cloning
+// history or sorting, so a service's pool listing never exposes activity from
+// another service sharing the same key.
+func (h *Handler) poolUsageByServiceKey(now time.Time) map[[2]string]keyUsageSummary {
 	today := now.UTC().Format("2006-01-02")
 	h.usage.mu.Lock()
 	defer h.usage.mu.Unlock()
-	out := make(map[string]keyUsageSummary, len(h.usage.rows))
+	out := make(map[[2]string]keyUsageSummary, len(h.usage.rows))
 	for _, u := range h.usage.rows {
 		if u.Key == "" {
 			continue
 		}
-		s := out[u.Key]
+		k := [2]string{u.Service, u.Key}
+		s := out[k]
 		if u.Day == today {
 			s.callsToday += u.Calls
 		}
 		if u.LastUsed.After(s.lastUsed) {
 			s.lastUsed = u.LastUsed
 		}
-		out[u.Key] = s
+		out[k] = s
 	}
 	return out
 }

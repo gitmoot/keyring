@@ -64,11 +64,16 @@ func judge(svc policy.Service, resp *http.Response, now time.Time) verdict {
 	case http.StatusBadRequest:
 		// Anthropic signals a spend limit with a 400; Gemini signals an
 		// invalid API key with a 400; any other 400 is passed on untouched.
-		if anthropic && spendLimitMessage(peekBody(resp)) {
-			return verdict{true, true, time.Hour, "400 spend limit or credit exhausted"}
-		}
-		if gemini && geminiInvalidKey(peekBody(resp)) {
-			return verdict{true, true, time.Hour, "400 key rejected"}
+		// Never classify or retry when reading the body failed (e.g. a
+		// truncated response).
+		if anthropic {
+			if body, err := peekBody(resp); err == nil && spendLimitMessage(body) {
+				return verdict{true, true, time.Hour, "400 spend limit or credit exhausted"}
+			}
+		} else if gemini {
+			if body, err := peekBody(resp); err == nil && geminiInvalidKey(body) {
+				return verdict{true, true, time.Hour, "400 key rejected"}
+			}
 		}
 	}
 	return verdict{}
@@ -150,15 +155,16 @@ func geminiInvalidKey(body []byte) bool {
 // tied to the value's generation: replacing the value starts over, and so
 // does putting an old value back.
 type poolKey struct {
-	gen         uint64
-	coolUntil   time.Time
-	hard        bool
-	lastStatus  int
-	reason      string
-	lastFailure time.Time
-	lastOK      time.Time
-	failDay     string
-	failures    int
+	gen             uint64
+	coolUntil       time.Time
+	hard            bool
+	lastStatus      int
+	reason          string
+	lastFailure     time.Time
+	lastOK          time.Time
+	failDay         string
+	failures        int
+	serviceFailures map[string]int
 }
 
 type poolBook struct {
@@ -255,8 +261,8 @@ func (h *Handler) poolEntry(name string, gen uint64) *poolKey {
 }
 
 // poolFailed sets generation gen of name aside after a refusal received
-// at now.
-func (h *Handler) poolFailed(name string, gen uint64, status int, v verdict, now time.Time) {
+// at now for service.
+func (h *Handler) poolFailed(service, name string, gen uint64, status int, v verdict, now time.Time) {
 	h.pool.mu.Lock()
 	defer h.pool.mu.Unlock()
 	k := h.poolEntry(name, gen)
@@ -266,9 +272,15 @@ func (h *Handler) poolFailed(name string, gen uint64, status int, v verdict, now
 	k.coolUntil, k.hard, k.lastStatus, k.reason, k.lastFailure = now.Add(v.cool), v.hard, status, v.reason, now
 	day := now.UTC().Format("2006-01-02")
 	if k.failDay != day {
-		k.failDay, k.failures = day, 0
+		k.failDay, k.failures, k.serviceFailures = day, 0, nil
 	}
 	k.failures++
+	if service != "" {
+		if k.serviceFailures == nil {
+			k.serviceFailures = map[string]int{}
+		}
+		k.serviceFailures[service]++
+	}
 }
 
 // poolWorked records that generation gen of name was accepted at now.
@@ -319,14 +331,15 @@ func (h *Handler) PoolKeyStatus(name string) PoolKeyStatus {
 	if len(unsendable) > 0 && len(unsendable) == pooling {
 		return PoolKeyStatus{State: "failing", Reason: "the value has a line break or control character and cannot be sent; replace it", Unsendable: unsendable, CannotSend: true}
 	}
-	st := h.poolKeyRuntimeStatus(name, snap.gens[name], h.now())
+	st := h.poolKeyRuntimeStatus("", name, snap.gens[name], h.now())
 	st.Unsendable = unsendable
 	return st
 }
 
 // poolKeyRuntimeStatus reads the in-memory health for generation gen of name
-// at now, without reloading h.snap.
-func (h *Handler) poolKeyRuntimeStatus(name string, gen uint64, now time.Time) PoolKeyStatus {
+// at now, without reloading h.snap. When service is non-empty, FailuresToday
+// counts only refusals recorded for that service.
+func (h *Handler) poolKeyRuntimeStatus(service, name string, gen uint64, now time.Time) PoolKeyStatus {
 	h.pool.mu.Lock()
 	defer h.pool.mu.Unlock()
 	k := h.pool.current(name, gen)
@@ -335,7 +348,11 @@ func (h *Handler) poolKeyRuntimeStatus(name string, gen uint64, now time.Time) P
 	}
 	st := PoolKeyStatus{Until: k.coolUntil, Status: k.lastStatus, Reason: k.reason, LastFailure: k.lastFailure}
 	if k.failDay == now.UTC().Format("2006-01-02") {
-		st.FailuresToday = k.failures
+		if service != "" {
+			st.FailuresToday = k.serviceFailures[service]
+		} else {
+			st.FailuresToday = k.failures
+		}
 	}
 	switch {
 	case now.Before(k.coolUntil) && k.hard:
@@ -378,13 +395,22 @@ func (p *replayable) body(length int64) (io.Reader, int64) {
 	return bytes.NewReader(p.buf), int64(len(p.buf))
 }
 
+type errReader struct{ err error }
+
+func (e errReader) Read([]byte) (int, error) { return 0, e.err }
+
 // peekBody reads up to poolPeek bytes of the answer and puts them back in
-// front of the rest, so the caller still gets the whole answer.
-func peekBody(resp *http.Response) []byte {
-	peek, _ := io.ReadAll(io.LimitReader(resp.Body, poolPeek))
+// front of the rest, so the caller still gets the whole answer (including any
+// read error encountered while peeking).
+func peekBody(resp *http.Response) ([]byte, error) {
+	peek, err := io.ReadAll(io.LimitReader(resp.Body, poolPeek))
+	rest := io.Reader(resp.Body)
+	if err != nil {
+		rest = errReader{err}
+	}
 	resp.Body = struct {
 		io.Reader
 		io.Closer
-	}{io.MultiReader(bytes.NewReader(peek), resp.Body), resp.Body}
-	return peek
+	}{io.MultiReader(bytes.NewReader(peek), rest), resp.Body}
+	return peek, err
 }

@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -417,7 +418,7 @@ func TestKeyPoolOldOrderingKeepsCurrentRefusal(t *testing.T) {
 	keys := map[string]string{"CLAUDE_KEYS.main": "sk-ant-main-new0", "CLAUDE_KEYS.backup1": "sk-ant-b1-1111", "CLAUDE_KEYS.backup2": "sk-ant-b2-2222"}
 	h.Swap(h.Config(), keys)
 	cur := h.snap.Load()
-	h.poolFailed("CLAUDE_KEYS.main", cur.gens["CLAUDE_KEYS.main"], 401, verdict{true, true, time.Hour, "401 key rejected"}, clock.now())
+	h.poolFailed("claude-api", "CLAUDE_KEYS.main", cur.gens["CLAUDE_KEYS.main"], 401, verdict{true, true, time.Hour, "401 key rejected"}, clock.now())
 	if got := h.pool.order(members, old.gens, clock.now()); got[0] != "CLAUDE_KEYS.main" {
 		t.Fatalf("old snapshot order %v: its main value was never refused", got)
 	}
@@ -458,7 +459,7 @@ func TestKeyPoolRollbackStartsOver(t *testing.T) {
 	if w := call(h, "POST", "/claude-api/v1/messages", testToken, nil); w.Code != 200 || fake.seen[len(fake.seen)-1] != "sk-ant-main-0000" {
 		t.Fatalf("after the rollback: %d after %v, want A tried first", w.Code, fake.seen)
 	}
-	h.poolFailed("CLAUDE_KEYS.main", first.gens["CLAUDE_KEYS.main"], 401, verdict{true, true, time.Hour, "401 key rejected"}, clock.now())
+	h.poolFailed("claude-api", "CLAUDE_KEYS.main", first.gens["CLAUDE_KEYS.main"], 401, verdict{true, true, time.Hour, "401 key rejected"}, clock.now())
 	if st := h.PoolKeyStatus("CLAUDE_KEYS.main"); st.State != "working" {
 		t.Fatalf("an answer to A before the rotation counted for A stored again: %+v", st)
 	}
@@ -702,5 +703,117 @@ func TestGeminiMixedCaseHostPoolFailover(t *testing.T) {
 	}
 	if strings.Join(fake.seen, ",") != "AIza-bad-1,AIza-good-2" {
 		t.Fatalf("seen = %v, want [AIza-bad-1 AIza-good-2]", fake.seen)
+	}
+}
+
+// #248 review: an absolute DNS Gemini hostname (with trailing dot) still
+// triggers invalid-key failover without rewriting the outbound URL.
+func TestGeminiAbsoluteDNSHostPoolFailover(t *testing.T) {
+	badBody := `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"API key not valid. Please pass a valid API key.","details":[{"reason":"API_KEY_INVALID"}]}}`
+	fake := &fakeGemini{answer: map[string]func(http.ResponseWriter){
+		"AIza-bad-1": status(400, map[string]string{"Content-Type": "application/json"}, badBody),
+	}}
+	up := httptest.NewServer(fake)
+	defer up.Close()
+
+	cfg := &policy.Config{
+		Rules: policy.Rules{Listen: "127.0.0.1:7701", AllowSources: []string{caller}, AuditLog: "audit.log"},
+		AccessList: policy.AccessList{
+			Services: map[string]policy.Service{
+				"gemini": {Base: "https://generativelanguage.googleapis.com.", Key: "GEMINI_KEY", Auth: policy.AuthQuery, Param: "key", KeyPool: true},
+			},
+			Roles: map[string]policy.Role{
+				"phobos": {TokenSHA256: tokenHash(testToken), Access: map[string]policy.Access{"gemini": allowAll}},
+			},
+		},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	h := New(cfg, map[string]string{
+		"GEMINI_KEY.1": "AIza-bad-1",
+		"GEMINI_KEY.2": "AIza-good-2",
+	}, &bytes.Buffer{})
+	h.SetValueOrder(map[string][]string{"GEMINI_KEY": {"1", "2"}})
+	target, _ := url.Parse(up.URL)
+	h.client.Transport = upstreamAt{target}
+
+	w := call(h, "POST", "/gemini/v1beta/models/gemini-2.5-flash:generateContent", testToken, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("answer %d %s: want 200 after failover", w.Code, w.Body)
+	}
+	if strings.Join(fake.seen, ",") != "AIza-bad-1,AIza-good-2" {
+		t.Fatalf("seen = %v, want [AIza-bad-1 AIza-good-2]", fake.seen)
+	}
+}
+
+// #248 review: a 400 refusal whose body fails to read (declared Content-Length
+// larger than bytes sent before close) must not be classified as a pool
+// refusal, must not retry, must not set the key aside, and must pass the read
+// failure through (502 to HTTP/1.0 callers, matching the generic path).
+func TestGeminiTruncatedRefusalDoesNotRetry(t *testing.T) {
+	badBody := `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"API key not valid. Please pass a valid API key.","details":[{"reason":"API_KEY_INVALID"}]}}`
+	var mu sync.Mutex
+	var seen []string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = append(seen, r.URL.Query().Get("key"))
+		mu.Unlock()
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Errorf("ResponseWriter does not implement http.Hijacker")
+			return
+		}
+		conn, buf, err := hj.Hijack()
+		if err != nil {
+			t.Errorf("Hijack: %v", err)
+			return
+		}
+		defer conn.Close()
+		_, _ = fmt.Fprintf(buf, "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(badBody)+50, badBody)
+		_ = buf.Flush()
+	}))
+	defer up.Close()
+
+	cfg := &policy.Config{
+		Rules: policy.Rules{Listen: "127.0.0.1:7701", AllowSources: []string{caller}, AuditLog: "audit.log"},
+		AccessList: policy.AccessList{
+			Services: map[string]policy.Service{
+				"gemini": {Base: "https://generativelanguage.googleapis.com", Key: "GEMINI_KEY", Auth: policy.AuthQuery, Param: "key", KeyPool: true},
+			},
+			Roles: map[string]policy.Role{
+				"phobos": {TokenSHA256: tokenHash(testToken), Access: map[string]policy.Access{"gemini": allowAll}},
+			},
+		},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	h := New(cfg, map[string]string{
+		"GEMINI_KEY.1": "AIza-bad-1",
+		"GEMINI_KEY.2": "AIza-good-2",
+	}, &bytes.Buffer{})
+	h.SetValueOrder(map[string][]string{"GEMINI_KEY": {"1", "2"}})
+	target, _ := url.Parse(up.URL)
+	h.client.Transport = upstreamAt{target}
+
+	req := httptest.NewRequest("POST", "/gemini/v1beta/models/gemini-2.5-flash:generateContent", strings.NewReader(`{}`))
+	req.Proto, req.ProtoMajor, req.ProtoMinor = "HTTP/1.0", 1, 0
+	req.RemoteAddr = caller + ":12345"
+	req.Header.Set(TokenHeader, testToken)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d %s, want 502 on truncated refusal", w.Code, w.Body)
+	}
+	mu.Lock()
+	gotSeen := append([]string(nil), seen...)
+	mu.Unlock()
+	if len(gotSeen) != 1 || gotSeen[0] != "AIza-bad-1" {
+		t.Fatalf("seen = %v, want 1 attempt with AIza-bad-1", gotSeen)
+	}
+	if st := h.PoolKeyStatus("GEMINI_KEY.1"); st.State != "" || st.FailuresToday != 0 {
+		t.Fatalf("GEMINI_KEY.1 status = %+v, want not set aside", st)
 	}
 }

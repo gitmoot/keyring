@@ -257,16 +257,6 @@ func (h *Handler) SetValueOrder(order map[string][]string) {
 	h.snap.Store(&next)
 }
 
-// SetValueLabels sets each store key's dashboard label (full store key name ->
-// label), used for pool health in GET /_keyring/services.
-func (h *Handler) SetValueLabels(labels map[string]string) {
-	h.pool.mu.Lock()
-	defer h.pool.mu.Unlock()
-	next := *h.snap.Load()
-	next.labels = labels
-	h.snap.Store(&next)
-}
-
 // SetValueMeta sets value order and labels together in one snapshot.
 func (h *Handler) SetValueMeta(order map[string][]string, labels map[string]string) {
 	h.pool.mu.Lock()
@@ -1067,7 +1057,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			v := judge(svc, resp, got)
 			switch {
 			case v.keyProblem:
-				h.poolFailed(name, snap.gens[name], resp.StatusCode, v, got)
+				h.poolFailed(service, name, snap.gens[name], resp.StatusCode, v, got)
 			case resp.StatusCode < 400:
 				h.poolWorked(name, snap.gens[name], got)
 			}

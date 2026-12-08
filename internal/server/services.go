@@ -157,7 +157,7 @@ func (h *Handler) listServices(w http.ResponseWriter, r *http.Request, snap *sna
 	}
 	search := r.URL.Query().Get("search")
 	cfg := snap.config
-	var usage map[string]keyUsageSummary
+	var usage map[[2]string]keyUsageSummary
 	entries := []ServiceEntry{}
 	for _, name := range cfg.SearchServices(role, search, now) {
 		svc := cfg.Services[name]
@@ -179,13 +179,13 @@ func (h *Handler) listServices(w http.ResponseWriter, r *http.Request, snap *sna
 					members = policy.PoolMembers(svc, snap.keys, snap.order[svc.Key])
 					keyValues = len(members)
 					if usage == nil {
-						usage = h.poolUsageByKey(now)
+						usage = h.poolUsageByServiceKey(now)
 					}
-					e.Pool = h.servicePoolHealth(svc, members, snap, now, usage)
+					e.Pool = h.servicePoolHealth(name, svc, members, snap, now, usage)
 				}
 			}
 			if !e.Granted || !svc.KeyPool {
-				keyValues = len(policy.KeyValues(svc, snap.keys, nil))
+				keyValues = policy.KeyValueCount(svc, snap.keys)
 			}
 			e.Settings = serviceSettings(svc, keyValues)
 		}
@@ -221,7 +221,7 @@ func urlOrigin(raw string) string {
 	if err != nil || u.Scheme == "" || u.Host == "" {
 		return ""
 	}
-	return u.Scheme + "://" + u.Host
+	return (&url.URL{Scheme: u.Scheme, Host: u.Host}).String()
 }
 
 func serviceSettings(svc policy.Service, keyValues int) *ServiceSettings {
@@ -256,7 +256,7 @@ func serviceSettings(svc policy.Service, keyValues int) *ServiceSettings {
 	return st
 }
 
-func (h *Handler) servicePoolHealth(svc policy.Service, members []string, snap *snapshot, now time.Time, usage map[string]keyUsageSummary) []PoolMember {
+func (h *Handler) servicePoolHealth(serviceName string, svc policy.Service, members []string, snap *snapshot, now time.Time, usage map[[2]string]keyUsageSummary) []PoolMember {
 	if len(members) == 0 {
 		return nil
 	}
@@ -266,7 +266,7 @@ func (h *Handler) servicePoolHealth(svc policy.Service, members []string, snap *
 			Name:  member,
 			Label: snap.labels[member],
 		}
-		if u, ok := usage[member]; ok {
+		if u, ok := usage[[2]string{serviceName, member}]; ok {
 			m.CallsToday = u.callsToday
 			if !u.lastUsed.IsZero() {
 				m.LastUsed = u.lastUsed.UTC().Format(time.RFC3339)
@@ -278,7 +278,7 @@ func (h *Handler) servicePoolHealth(svc policy.Service, members []string, snap *
 			out = append(out, m)
 			continue
 		}
-		st := h.poolKeyRuntimeStatus(member, snap.gens[member], now)
+		st := h.poolKeyRuntimeStatus(serviceName, member, snap.gens[member], now)
 		m.RefusalsToday = st.FailuresToday
 		switch st.State {
 		case "working":

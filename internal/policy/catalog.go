@@ -37,7 +37,7 @@ func (s Service) Provider() string {
 	if s.base == nil {
 		return ""
 	}
-	return strings.ToLower(s.base.Hostname())
+	return strings.TrimSuffix(strings.ToLower(s.base.Hostname()), ".")
 }
 
 // serviceWords is what a search matches: the name, the provider host, the
@@ -122,21 +122,66 @@ func (a AccessList) DidYouMean(role *Role, name string, now time.Time) string {
 	return " (did you mean " + strings.Join(similar, ", ") + "?)"
 }
 
+// visitKeyValues invokes fn once per stored non-empty value that svc's key
+// refers to: fn("") when svc.Key names a specific part or falls back to a
+// plain value, or fn(part) for each named value part of a base key.
+func visitKeyValues(svc Service, keys map[string]string, fn func(part string)) {
+	if svc.Key == "" {
+		return
+	}
+	if _, part := store.SplitPart(svc.Key); part != "" {
+		if keys[svc.Key] != "" {
+			fn("")
+		}
+		return
+	}
+	foundPart := false
+	for name, value := range keys {
+		if b, part := store.SplitPart(name); b == svc.Key && part != "" && value != "" {
+			foundPart = true
+			fn(part)
+		}
+	}
+	if !foundPart && keys[svc.Key] != "" {
+		fn("")
+	}
+}
+
+// KeyValueCount returns the number of stored values that svc's key refers to,
+// using the same membership rule as KeyValues without sorting or allocating
+// member names.
+func KeyValueCount(svc Service, keys map[string]string) int {
+	n := 0
+	visitKeyValues(svc, keys, func(string) { n++ })
+	return n
+}
+
 // KeyValues returns the stored value names that svc's key refers to: the named
 // value itself when svc.Key names a part, otherwise the key's named values (in
 // list order) or its plain value. Only names with a non-empty value in keys
 // are returned.
 func KeyValues(svc Service, keys map[string]string, order []string) []string {
-	if svc.Key == "" {
-		return nil
-	}
-	if _, part := store.SplitPart(svc.Key); part != "" {
-		if keys[svc.Key] != "" {
-			return []string{svc.Key}
+	var parts []string
+	plain := false
+	visitKeyValues(svc, keys, func(part string) {
+		if part == "" {
+			plain = true
+			return
 		}
+		parts = append(parts, part)
+	})
+	if plain {
+		return []string{svc.Key}
+	}
+	if len(parts) == 0 {
 		return nil
 	}
-	return keyValues(svc.Key, keys, order)
+	store.OrderParts(parts, order)
+	out := make([]string, len(parts))
+	for i, part := range parts {
+		out[i] = svc.Key + "." + part
+	}
+	return out
 }
 
 // PoolMembers are the store keys a key-pool service may send, in the order
