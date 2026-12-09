@@ -514,12 +514,15 @@ type sealBook struct {
 	countsPath, revealsPath, ticketsPath                      string
 	countsUnavailable, revealsUnavailable, ticketsUnavailable bool
 	revealsWhy                                                error
-	day                                                       string
-	counts                                                    map[[3]string]int
-	reveals                                                   []SealReveal
-	seenTickets                                               map[[32]byte]string
-	unpersistedTickets                                        map[[32]byte]string
-	pendingTickets                                            map[[32]byte]chan struct{}
+	// ticketsRejected is the tickets log a load refused (nil: none, or no
+	// file); retryTicketsLocked reads only another one.
+	ticketsRejected    os.FileInfo
+	day                string
+	counts             map[[3]string]int
+	reveals            []SealReveal
+	seenTickets        map[[32]byte]string
+	unpersistedTickets map[[32]byte]string
+	pendingTickets     map[[32]byte]chan struct{}
 	// closed is set by CloseSeal: no seal state file is written after it.
 	// stop ends the pruner OpenSeal starts.
 	closed bool
@@ -709,7 +712,7 @@ func (h *Handler) OpenSeal(base string) error {
 	b.now = h.now
 	b.countsUnavailable, b.revealsUnavailable, b.ticketsUnavailable = true, true, true
 	b.revealsWhy = errors.New("seal reveals file not opened")
-	b.unpersistedTickets = nil
+	b.unpersistedTickets, b.ticketsRejected = nil, nil
 	var errs []error
 	var counts sealCountsFile
 	if found, err := readSealState(b.countsPath, "seal counts", &counts); err != nil {
@@ -737,6 +740,8 @@ func (h *Handler) OpenSeal(base string) error {
 	}
 	if err := b.loadTicketsLocked(h.now()); err != nil {
 		errs = append(errs, err)
+		// What was rejected, so a retry reads only a file put in its place.
+		b.ticketsRejected, _ = os.Lstat(b.ticketsPath)
 	}
 	if !b.revealsUnavailable {
 		// Nothing older than sealRevealDays stays on disk once its ticket is durable.
@@ -818,11 +823,25 @@ func (b *sealBook) loadTicketsLocked(now time.Time) error {
 	return errors.Join(errs...)
 }
 
-// retryTicketsLocked reads the tickets log again while it is unavailable.
-// Callers hold b.mu.
+// retryTicketsLocked reads the tickets log again while it is unavailable,
+// once a file other than the rejected one is in its place (changed path,
+// size, time or mode): not on every call against the same file, which may
+// be large. A missing log is not trusted here as a new empty one: it may be
+// moved aside for repair, and tickets used meanwhile would be lost when it
+// comes back. Callers hold b.mu.
 func (b *sealBook) retryTicketsLocked() {
-	if b.ticketsUnavailable && !b.closed && b.ticketsPath != "" && b.now != nil {
-		_ = b.loadTicketsLocked(b.now())
+	if !b.ticketsUnavailable || b.closed || b.ticketsPath == "" || b.now == nil {
+		return
+	}
+	info, err := os.Lstat(b.ticketsPath)
+	if err != nil {
+		return
+	}
+	if old := b.ticketsRejected; old != nil && os.SameFile(old, info) && old.Size() == info.Size() && old.ModTime().Equal(info.ModTime()) && old.Mode() == info.Mode() {
+		return
+	}
+	if b.loadTicketsLocked(b.now()) != nil && b.ticketsUnavailable {
+		b.ticketsRejected = info
 	}
 }
 

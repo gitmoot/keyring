@@ -235,7 +235,7 @@ func (b *Backend) saveService(w http.ResponseWriter, r *http.Request, sid string
 		// Pasted settings replace the service's whole settings. Without
 		// "auth" the refusal would name a field the paste never set.
 		if a.Auth == "" {
-			again(http.StatusBadRequest, "Pasted settings replace all of the service's settings, so they need \"auth\" and \"base\" too (the form below shows the current ones). Nothing was saved.")
+			again(http.StatusBadRequest, "Pasted settings replace all of the service's settings, and these have no \"auth\": paste the whole settings (the form below shows the current ones). Nothing was saved.")
 			return
 		}
 		f.Base, f.Auth, f.Scheme, f.Header, f.Param, f.TestPath, f.TLSPin, f.Project = a.Base, a.Auth, a.Scheme, a.Header, a.Param, a.TestPath, a.TLSPin, a.Project

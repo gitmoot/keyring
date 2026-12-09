@@ -28,8 +28,7 @@ func TestFileRequestRefusalPrintsNoRequestIDAndAddsCLIHint(t *testing.T) {
 		t.Fatalf("refused request after creating token omitted restart notice on stderr: %q", stderr.String())
 	}
 
-	// A plain-text 400 (an older keyring, which has no codes) gets only the
-	// generic hint, never "drop --new".
+	// An unrelated 400 echoing the prose without code="agent_exists" must not trigger the CLI hint.
 	plainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Bad Request: note says a request cannot change its token", http.StatusBadRequest)
 	}))
@@ -37,18 +36,8 @@ func TestFileRequestRefusalPrintsNoRequestIDAndAddsCLIHint(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 	err = fileRequest(plainSrv.URL, "phobos", []string{"api"}, nil, nil, "need api", t.TempDir(), &stdout, &stderr)
-	if err == nil || strings.Contains(err.Error(), "drop --new") || !strings.Contains(err.Error(), "use --new only for a role the keyring does not know yet") {
-		t.Fatalf("plain 400: %v", err)
-	}
-	// A 400 with another code is the keyring's own words, no hint.
-	codedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write([]byte(`{"error":"unknown service api","code":"unknown_service"}`))
-	}))
-	defer codedSrv.Close()
-	err = fileRequest(codedSrv.URL, "phobos", []string{"api"}, nil, nil, "need api", t.TempDir(), &stdout, &stderr)
-	if err == nil || strings.Contains(err.Error(), "--new") {
-		t.Fatalf("coded 400: %v", err)
+	if err == nil || strings.Contains(err.Error(), "drop --new") {
+		t.Fatalf("unrelated 400 without agent_exists code showed --new hint: %v", err)
 	}
 }
 

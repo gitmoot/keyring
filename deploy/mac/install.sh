@@ -435,13 +435,15 @@ if [ -n "$WANT_WEB" ]; then
 				echo "ERROR: failed to prepare Caddy import probe files; install.sh changed nothing" >&2
 				return 2
 			}
-		# Caddy refusing the probe (exit 1) is an answer; a probe that could
-		# not run at all (126/127: sudo or Caddy not executable or missing)
-		# is not, and must not read as "put it on one line".
-		probe_out=$(sudo -u "$WEB_NAME" env HOME="$WEB/data" "$WEB_BIN" adapt --config "$PROBE" --adapter caddyfile 2>/dev/null)
+		# Only a probe that ran and lacks the probe host means the import
+		# carries on past its line ("put it on one line"). A probe that
+		# failed (Caddy refusing, or sudo or Caddy not running at all) shows
+		# what it said instead, and stops.
+		probe_out=$(sudo -u "$WEB_NAME" env HOME="$WEB/data" "$WEB_BIN" adapt --config "$PROBE" --adapter caddyfile 2>&1)
 		probe_rc=$?
-		if [ "$probe_rc" -ge 126 ]; then
-			echo "ERROR: could not run $WEB_BIN for the Caddy import probe (exit $probe_rc); install.sh changed nothing" >&2
+		if [ "$probe_rc" -ne 0 ]; then
+			echo "ERROR: Caddy did not confirm where an import ends: its probe failed (exit $probe_rc); install.sh changed nothing. It said:" >&2
+			printf '%s\n' "$probe_out" | tail -n 5 >&2
 			return 2
 		fi
 		printf '%s' "$probe_out" | grep -qF "\"host\":[\"$PROBE_HOST\"]"

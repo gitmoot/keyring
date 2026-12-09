@@ -147,11 +147,13 @@ func visitKeyValues(svc Service, keys map[string]string, fn func(part string)) {
 	}
 }
 
-// KeyValueCount returns the number of stored values svc can send: for a key
+// KeyValueCount returns the number of stored values svc selects: for a key
 // pool or seal service, the values KeyValues lists (counted without sorting
 // or allocating names); for any other service, 1 when its key itself has a
-// value, because that value is all it sends (#260: named values of a base
-// key that no pool uses are not sent, and the service answers 503).
+// value, because that value is the only one it uses (#260: named values of
+// a base key that no pool uses are never sent, and the service answers
+// 503). It says nothing of whether a value can be sent: the pool's health
+// reports values that cannot.
 func KeyValueCount(svc Service, keys map[string]string) int {
 	if !svc.KeyPool && svc.Auth != AuthAESGCMSeal {
 		if svc.Key != "" && keys[svc.Key] != "" {

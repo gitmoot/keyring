@@ -335,11 +335,17 @@ func TestInstallKeepsOtherCaddySites(t *testing.T) {
 		}
 	}
 
-	// A probe that cannot run (sudo exiting 126) stops the install as a
-	// failure to run Caddy, not as an import to rewrite (#247).
-	out, err = runCaddyfileBlockAfter(t, web, "ok", "sudo() { return 126; }")
-	if err == nil || !strings.Contains(out, "could not run") || strings.Contains(out, "put it on one line") {
-		t.Fatalf("probe launch failure: err %v\n%s", err, out)
+	// A probe that fails to run (sudo exiting 126, or 1 with its own
+	// message) stops the install showing what it said, never as an import
+	// to put on one line (#247).
+	for _, sudo := range []string{"sudo() { return 126; }", "sudo() { echo 'sudo: a password is required' >&2; return 1; }"} {
+		out, err = runCaddyfileBlockAfter(t, web, "ok", sudo)
+		if err == nil || !strings.Contains(out, "probe failed") || strings.Contains(out, "put it on one line") {
+			t.Fatalf("%s: err %v\n%s", sudo, err, out)
+		}
+	}
+	if !strings.Contains(out, "a password is required") {
+		t.Fatalf("sudo's message is not shown:\n%s", out)
 	}
 }
 
