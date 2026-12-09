@@ -527,6 +527,9 @@ type sealBook struct {
 	// inbox is set once the owner's dashboard shows the reveals
 	// (ServeSealInbox); without it reveal is refused.
 	inbox atomic.Bool
+	// now is the handler's clock, set by OpenSeal, for reading the tickets
+	// log again (retryTicketsLocked).
+	now func() time.Time
 	// Optional test hooks for injecting state write / ticket append failures.
 	writeState   func(path string, v any) error
 	appendTicket func(path, day string, digest [32]byte) error
@@ -703,6 +706,7 @@ func (h *Handler) OpenSeal(base string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.countsPath, b.revealsPath, b.ticketsPath = SealCountsPath(base), SealRevealsPath(base), SealTicketsPath(base)
+	b.now = h.now
 	b.countsUnavailable, b.revealsUnavailable, b.ticketsUnavailable = true, true, true
 	b.revealsWhy = errors.New("seal reveals file not opened")
 	b.unpersistedTickets = nil
@@ -731,54 +735,8 @@ func (h *Handler) OpenSeal(base string) error {
 	} else {
 		b.revealsUnavailable, b.revealsWhy, b.reveals = false, nil, reveals.Reveals
 	}
-	if all, kept, pruned, err := loadSealTickets(b.ticketsPath, h.now()); err != nil {
+	if err := b.loadTicketsLocked(h.now()); err != nil {
 		errs = append(errs, err)
-	} else {
-		b.ticketsUnavailable = false
-		if pruned {
-			if b.closed {
-				b.seenTickets = all
-				errs = append(errs, errors.New("seal tickets file: expired tickets could not be removed"))
-			} else if err := writeSealTickets(b.ticketsPath, kept); err != nil {
-				b.seenTickets = all
-				errs = append(errs, errors.New("seal tickets file: expired tickets could not be removed"))
-			} else {
-				b.seenTickets = kept
-			}
-		} else {
-			b.seenTickets = all
-		}
-	}
-	if !b.revealsUnavailable && !b.ticketsUnavailable {
-		var repairFailed bool
-		for _, rev := range b.reveals {
-			if rev.Service == "" || rev.Ticket == "" {
-				continue
-			}
-			digest := sealTicketDigest(rev.Service, rev.Ticket)
-			if _, ok := b.seenTickets[digest]; ok {
-				continue
-			}
-			day := h.now().UTC().Format(time.DateOnly)
-			if !rev.Time.IsZero() {
-				day = rev.Time.UTC().Format(time.DateOnly)
-			}
-			if b.seenTickets == nil {
-				b.seenTickets = map[[32]byte]string{}
-			}
-			b.seenTickets[digest] = day
-			if b.closed {
-				b.recordUnpersistedTicketLocked(digest, day)
-				repairFailed = true
-			} else if err := b.appendTicketFn()(b.ticketsPath, day, digest); err != nil {
-				b.recordUnpersistedTicketLocked(digest, day)
-				log.Printf("seal ticket recovery failed for %s: %v", rev.Service, err)
-				repairFailed = true
-			}
-		}
-		if repairFailed {
-			errs = append(errs, errors.New("seal tickets file: consumed reveal tickets could not be persisted"))
-		}
 	}
 	if !b.revealsUnavailable {
 		// Nothing older than sealRevealDays stays on disk once its ticket is durable.
@@ -793,6 +751,79 @@ func (h *Handler) OpenSeal(base string) error {
 		go h.pruneSealEvery(b.stop, sealPruneEvery)
 	}
 	return errors.Join(errs...)
+}
+
+// loadTicketsLocked reads the tickets log, drops expired entries from it,
+// and makes sure the ticket of every kept reveal is in it. OpenSeal calls
+// it, and so does each ticket check while the log is unavailable, so a log
+// the operator fixes is trusted again without a restart (#247). The
+// tickets stay unavailable while the log cannot be read; the other errors
+// leave them available. Callers hold b.mu.
+func (b *sealBook) loadTicketsLocked(now time.Time) error {
+	all, kept, pruned, err := loadSealTickets(b.ticketsPath, now)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	seen := all
+	if pruned {
+		if b.closed || writeSealTickets(b.ticketsPath, kept) != nil {
+			errs = append(errs, errors.New("seal tickets file: expired tickets could not be removed"))
+		} else {
+			seen = kept
+		}
+	}
+	// Tickets marked seen while the log was unavailable stay seen.
+	for digest, day := range b.seenTickets {
+		if _, ok := seen[digest]; !ok {
+			if seen == nil {
+				seen = map[[32]byte]string{}
+			}
+			seen[digest] = day
+		}
+	}
+	b.seenTickets, b.ticketsUnavailable = seen, false
+	if b.revealsUnavailable {
+		return errors.Join(errs...)
+	}
+	var repairFailed bool
+	for _, rev := range b.reveals {
+		if rev.Service == "" || rev.Ticket == "" {
+			continue
+		}
+		digest := sealTicketDigest(rev.Service, rev.Ticket)
+		if _, ok := b.seenTickets[digest]; ok {
+			continue
+		}
+		day := now.UTC().Format(time.DateOnly)
+		if !rev.Time.IsZero() {
+			day = rev.Time.UTC().Format(time.DateOnly)
+		}
+		if b.seenTickets == nil {
+			b.seenTickets = map[[32]byte]string{}
+		}
+		b.seenTickets[digest] = day
+		if b.closed {
+			b.recordUnpersistedTicketLocked(digest, day)
+			repairFailed = true
+		} else if err := b.appendTicketFn()(b.ticketsPath, day, digest); err != nil {
+			b.recordUnpersistedTicketLocked(digest, day)
+			log.Printf("seal ticket recovery failed for %s: %v", rev.Service, err)
+			repairFailed = true
+		}
+	}
+	if repairFailed {
+		errs = append(errs, errors.New("seal tickets file: consumed reveal tickets could not be persisted"))
+	}
+	return errors.Join(errs...)
+}
+
+// retryTicketsLocked reads the tickets log again while it is unavailable.
+// Callers hold b.mu.
+func (b *sealBook) retryTicketsLocked() {
+	if b.ticketsUnavailable && !b.closed && b.ticketsPath != "" && b.now != nil {
+		_ = b.loadTicketsLocked(b.now())
+	}
 }
 
 // countsOf is the daily counts of a seal counts file. It fails closed: a
@@ -1027,7 +1058,7 @@ func (b *sealBook) ensureRemovedTicketsPersistedLocked(next []SealReveal) error 
 		if r.Service == "" || r.Ticket == "" {
 			continue
 		}
-		if b.closed || b.ticketsPath == "" || b.ticketsUnavailable {
+		if b.retryTicketsLocked(); b.closed || b.ticketsPath == "" || b.ticketsUnavailable {
 			return errSealTicketsUnavailable
 		}
 		digest := sealTicketDigest(r.Service, r.Ticket)
@@ -1077,12 +1108,18 @@ func (h *Handler) addReveal(reveal SealReveal, svcKey, keyVal string, digest [32
 	if !ok || svc.Auth != policy.AuthAESGCMSeal || svc.Key != svcKey || !hasKey || cur.keys[curKeyName] != keyVal {
 		return errSealServiceRemoved
 	}
-	kept, _ := unexpired(b.reveals, now)
+	kept, dropped := unexpired(b.reveals, now)
 	if len(kept) >= sealRevealsMax {
 		return errRevealInboxFull
 	}
 	prev := b.reveals
-	if err := b.setReveals(append(slices.Clip(kept), reveal)); err != nil {
+	// Only dropping expired reveals removes any, so only then does the save
+	// need setReveals' check that their tickets are on disk.
+	save := b.writeRevealsLocked
+	if dropped {
+		save = b.setReveals
+	}
+	if err := save(append(slices.Clip(kept), reveal)); err != nil {
 		if errors.Is(err, errSealStateFull) {
 			return errRevealInboxFull
 		}
@@ -1178,7 +1215,7 @@ func (b *sealBook) recordUnpersistedTicketLocked(digest [32]byte, day string) {
 // to append any unpersisted reveal ticket digests. While any digest remains
 // unpersisted, the ticket subsystem stays untrusted (503). Callers hold b.mu.
 func (b *sealBook) ensureTicketsTrustedLocked() error {
-	if b.closed || b.ticketsPath == "" || b.ticketsUnavailable {
+	if b.retryTicketsLocked(); b.closed || b.ticketsPath == "" || b.ticketsUnavailable {
 		return errSealTicketsUnavailable
 	}
 	if len(b.unpersistedTickets) == 0 {

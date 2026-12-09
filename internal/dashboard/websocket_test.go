@@ -37,4 +37,10 @@ func TestEditSetsAndKeepsWebSocketKeyPath(t *testing.T) {
 	if w := e.edit("northflank", url.Values{"pasted": {`{` + settings + `,"websocket_key_path":""}`}}); w.Code >= 400 || path() != "" {
 		t.Fatalf("turn off: %d %q", w.Code, path())
 	}
+	// A paste of the one field (2026-12-09 on the Studio) is told the
+	// paste replaces everything, not a refusal about authentication.
+	w := e.edit("northflank", url.Values{"pasted": {`{"websocket_key_path":"data.auth.apiToken"}`}})
+	if w.Code != 400 || path() != "" || !strings.Contains(w.Body.String(), "replace all of the service") {
+		t.Fatalf("partial paste: %d %q %s", w.Code, path(), w.Body.String())
+	}
 }

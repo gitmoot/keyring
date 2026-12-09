@@ -35,8 +35,9 @@ type AuditRow struct {
 	Path    string `json:"path,omitempty"`
 	Status  int    `json:"status,omitempty"`
 	Note    string `json:"note,omitempty"`
-	// Key, KeyLabel and Attempts: the store key that sent a key-pool call
-	// (never its value), its label then, and how many values were tried.
+	// Key names a store key, never its value: the one that sent a key-pool
+	// call (then KeyLabel is its label and Attempts how many values were
+	// tried), or the key a dashboard event acted on, from its "key" field.
 	Key      string `json:"key,omitempty"`
 	KeyLabel string `json:"key_label,omitempty"`
 	Attempts int    `json:"attempts,omitempty"`

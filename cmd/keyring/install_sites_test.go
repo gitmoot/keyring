@@ -334,6 +334,13 @@ func TestInstallKeepsOtherCaddySites(t *testing.T) {
 			}
 		}
 	}
+
+	// A probe that cannot run (sudo exiting 126) stops the install as a
+	// failure to run Caddy, not as an import to rewrite (#247).
+	out, err = runCaddyfileBlockAfter(t, web, "ok", "sudo() { return 126; }")
+	if err == nil || !strings.Contains(out, "could not run") || strings.Contains(out, "put it on one line") {
+		t.Fatalf("probe launch failure: err %v\n%s", err, out)
+	}
 }
 
 func TestInstallProbeHostFailureStops(t *testing.T) {

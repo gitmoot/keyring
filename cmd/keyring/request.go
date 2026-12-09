@@ -82,8 +82,14 @@ func fileRequest(upstream, role string, services, projects []string, newService 
 		if json.Unmarshal(answer, &refusal) == nil && refusal.Error != "" {
 			msg = refusal.Error
 		}
-		if tokensDir != "" && resp.StatusCode == http.StatusBadRequest && refusal.Code == requests.ErrorCodeAgentExists {
-			return fmt.Errorf("keyring answered %d: %s; drop --new to request more services with its current token", resp.StatusCode, msg)
+		if tokensDir != "" && resp.StatusCode == http.StatusBadRequest {
+			switch refusal.Code {
+			case requests.ErrorCodeAgentExists:
+				return fmt.Errorf("keyring answered %d: %s; drop --new to request more services with its current token", resp.StatusCode, msg)
+			case "":
+				// An older keyring refuses in plain text, without a code.
+				return fmt.Errorf("keyring answered %d: %s; use --new only for a role the keyring does not know yet", resp.StatusCode, msg)
+			}
 		}
 		return fmt.Errorf("keyring answered %d: %s", resp.StatusCode, msg)
 	}

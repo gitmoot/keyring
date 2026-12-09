@@ -435,8 +435,16 @@ if [ -n "$WANT_WEB" ]; then
 				echo "ERROR: failed to prepare Caddy import probe files; install.sh changed nothing" >&2
 				return 2
 			}
-		sudo -u "$WEB_NAME" env HOME="$WEB/data" "$WEB_BIN" adapt --config "$PROBE" --adapter caddyfile 2>/dev/null |
-			grep -qF "\"host\":[\"$PROBE_HOST\"]"
+		# Caddy refusing the probe (exit 1) is an answer; a probe that could
+		# not run at all (126/127: sudo or Caddy not executable or missing)
+		# is not, and must not read as "put it on one line".
+		probe_out=$(sudo -u "$WEB_NAME" env HOME="$WEB/data" "$WEB_BIN" adapt --config "$PROBE" --adapter caddyfile 2>/dev/null)
+		probe_rc=$?
+		if [ "$probe_rc" -ge 126 ]; then
+			echo "ERROR: could not run $WEB_BIN for the Caddy import probe (exit $probe_rc); install.sh changed nothing" >&2
+			return 2
+		fi
+		printf '%s' "$probe_out" | grep -qF "\"host\":[\"$PROBE_HOST\"]"
 	}
 	# KEEP: one "NAME<tab>REST" entry per line (REST as written, maybe empty).
 	KEEP=

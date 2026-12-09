@@ -299,6 +299,21 @@ func TestSealTicketsCorruptOrUntrustedFailsClosed(t *testing.T) {
 			if !sealMatch(t, h, s, "a", "Ada") {
 				t.Fatal("unticketed match failed")
 			}
+			// The operator fixes the log: the next ticketed call trusts it
+			// again without a restart (#247), and the ticket is then used.
+			path := SealTicketsPath(base)
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte("2026-12-04 "+badDigest+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if w := sealPost(h, "encrypt", map[string]string{"plaintext": "Ada", "aad": "a", "ticket": "T1"}); w.Code != 200 {
+				t.Fatalf("ticketed encrypt after the fix: %d %s", w.Code, w.Body)
+			}
+			if w := sealPost(h, "encrypt", map[string]string{"plaintext": "Ada", "aad": "a", "ticket": "T1"}); w.Code != http.StatusConflict {
+				t.Fatalf("ticket reused after the fix: %d %s", w.Code, w.Body)
+			}
 		})
 	}
 }
