@@ -89,6 +89,18 @@ func TestEchoGuard(t *testing.T) {
 		"key in a control frame": {64, []step{
 			{f: fr(true, opClose, "\x03\xe8"+key), echo: true},
 		}},
+		"key split by a control frame": {64, []step{
+			{f: fr(true, opText, "token "+key[:10]), send: []wsFrame{fr(true, opText, "token "+key[:10])}},
+			{f: fr(true, opPing, key[10:]), echo: true},
+		}},
+		"key split around a control frame": {64, []step{
+			{f: fr(true, opPong, "x"+key[:10]), send: []wsFrame{fr(true, opPong, "x"+key[:10])}},
+			{f: fr(true, opText, key[10:]), echo: true},
+		}},
+		"long fragment sends held bytes whole": {64, []step{
+			{f: fr(false, opText, "abc nf"), send: []wsFrame{fr(false, opText, "abc ")}},
+			{f: fr(true, opContinuation, strings.Repeat("x", 40)), send: []wsFrame{fr(false, opContinuation, "nf"), fr(true, opContinuation, strings.Repeat("x", 40))}},
+		}},
 		"held start turns out harmless": {64, []step{
 			{f: fr(false, opBinary, "abc nf-api"), send: []wsFrame{fr(false, opBinary, "abc ")}},
 			{f: fr(false, opContinuation, "-token-")},
