@@ -291,33 +291,21 @@ func TestSealTicketsCorruptOrUntrustedFailsClosed(t *testing.T) {
 			}
 
 			// Ticketed call -> 503 seal tickets unavailable.
-			if w := sealPost(h, "encrypt", map[string]string{"plaintext": "Ada", "aad": "a", "ticket": "T1"}); w.Code != 503 || !strings.Contains(w.Body.String(), "seal tickets unavailable") {
+			if w := sealPost(h, "encrypt", map[string]string{"plaintext": "Ada", "aad": "a", "ticket": "T1"}); w.Code != 503 || !strings.Contains(w.Body.String(), "seal tickets unavailable") || !strings.Contains(w.Body.String(), "restart the keyring") {
 				t.Fatalf("ticketed encrypt: %d %s", w.Code, w.Body)
 			}
-			// Unticketed call on non-requiring grant keeps working!
-			s := sealEncrypt(t, h, "Ada", "a")
-			if !sealMatch(t, h, s, "a", "Ada") {
-				t.Fatal("unticketed match failed")
-			}
-			// The operator moves the bad log aside to repair it: a missing
-			// log is not a new empty one, so tickets stay refused.
-			path := SealTicketsPath(base)
-			if err := os.Remove(path); err != nil {
+			// The log moved aside for repair is not a new empty one: only a
+			// restart reads it again (#247 round 2).
+			if err := os.Remove(SealTicketsPath(base)); err != nil {
 				t.Fatal(err)
 			}
 			if w := sealPost(h, "encrypt", map[string]string{"plaintext": "Ada", "aad": "a", "ticket": "T1"}); w.Code != 503 {
 				t.Fatalf("ticketed encrypt with the log moved aside: %d %s", w.Code, w.Body)
 			}
-			// A fixed log put back is trusted again without a restart
-			// (#247), and the ticket is then used.
-			if err := os.WriteFile(path, []byte("2026-12-04 "+badDigest+"\n"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			if w := sealPost(h, "encrypt", map[string]string{"plaintext": "Ada", "aad": "a", "ticket": "T1"}); w.Code != 200 {
-				t.Fatalf("ticketed encrypt after the fix: %d %s", w.Code, w.Body)
-			}
-			if w := sealPost(h, "encrypt", map[string]string{"plaintext": "Ada", "aad": "a", "ticket": "T1"}); w.Code != http.StatusConflict {
-				t.Fatalf("ticket reused after the fix: %d %s", w.Code, w.Body)
+			// Unticketed call on non-requiring grant keeps working!
+			s := sealEncrypt(t, h, "Ada", "a")
+			if !sealMatch(t, h, s, "a", "Ada") {
+				t.Fatal("unticketed match failed")
 			}
 		})
 	}

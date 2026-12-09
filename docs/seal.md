@@ -242,7 +242,7 @@ None holds a plaintext. If any file is unreadable or is not one keyring would
 write (for example a negative count, the same role, service and op counted
 twice, bad permissions, or a malformed ticket line), keyring leaves it as it
 is and refuses the affected calls — capped ops, reveals, or ticketed calls
-(`seal tickets unavailable`) — with 503 until you fix it. Unticketed calls on
+(`seal tickets unavailable`) — with 503 until you fix it and restart the keyring: a file refused at start is read again only then, and while it is refused, reveals that wait are not removed either (Mark Done or expiry). Unticketed calls on
 grants without `seal_require_ticket` keep working if only the tickets log is
 unavailable. If a waiting reveal's consumed ticket could not be appended to
 `<store>.seal-tickets.log` (after a failed reveal rollback or on startup),

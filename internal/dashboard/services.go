@@ -232,10 +232,10 @@ func (b *Backend) saveService(w http.ResponseWriter, r *http.Request, sid string
 			again(http.StatusBadRequest, "The pasted settings name another service. A service cannot be renamed here; leave \"service\" out or use "+name+".")
 			return
 		}
-		// Pasted settings replace the service's whole settings. Without
-		// "auth" the refusal would name a field the paste never set.
+		// "auth" is not taken from the form: without it the refusal would
+		// name another field (2026-12-09, websocket_key_path pasted alone).
 		if a.Auth == "" {
-			again(http.StatusBadRequest, "Pasted settings replace all of the service's settings, and these have no \"auth\": paste the whole settings (the form below shows the current ones). Nothing was saved.")
+			again(http.StatusBadRequest, "Pasted settings need \"auth\": it is not taken from the form below (which shows the current settings). Nothing was saved.")
 			return
 		}
 		f.Base, f.Auth, f.Scheme, f.Header, f.Param, f.TestPath, f.TLSPin, f.Project = a.Base, a.Auth, a.Scheme, a.Header, a.Param, a.TestPath, a.TLSPin, a.Project
