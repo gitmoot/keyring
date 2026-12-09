@@ -58,7 +58,8 @@ const usage = `Usage:
                                              and print its fingerprint and first receive addresses
   keyring new-token                          make a role token and its hash for the rules file
   keyring request --upstream URL --role NAME --service S [--service S ...] [--project P ...] [--note TEXT] [--new TOKENS_DIR]
-                                             ask the owner for full access to services (approved in the dashboard)
+                                             ask the owner for full access to services (approved in the dashboard);
+                                             --new only for a role the keyring does not know yet (makes its token)
   keyring request --upstream URL --role NAME --new-service NAME --base URL --auth bearer|header|query
         [--header NAME | --param NAME | --scheme WORD] [--service S ...] [--note TEXT] [--new TOKENS_DIR]
                                              propose a new service; the owner picks its key when approving

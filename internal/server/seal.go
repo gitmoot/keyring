@@ -1077,12 +1077,18 @@ func (h *Handler) addReveal(reveal SealReveal, svcKey, keyVal string, digest [32
 	if !ok || svc.Auth != policy.AuthAESGCMSeal || svc.Key != svcKey || !hasKey || cur.keys[curKeyName] != keyVal {
 		return errSealServiceRemoved
 	}
-	kept, _ := unexpired(b.reveals, now)
+	kept, dropped := unexpired(b.reveals, now)
 	if len(kept) >= sealRevealsMax {
 		return errRevealInboxFull
 	}
 	prev := b.reveals
-	if err := b.setReveals(append(slices.Clip(kept), reveal)); err != nil {
+	// Only dropping expired reveals removes any, so only then does the save
+	// need setReveals' check that their tickets are on disk.
+	save := b.writeRevealsLocked
+	if dropped {
+		save = b.setReveals
+	}
+	if err := save(append(slices.Clip(kept), reveal)); err != nil {
 		if errors.Is(err, errSealStateFull) {
 			return errRevealInboxFull
 		}
@@ -1104,8 +1110,10 @@ func (h *Handler) addReveal(reveal SealReveal, svcKey, keyVal string, digest [32
 }
 
 // errSealTicketsUnavailable is returned when the seal tickets log cannot be
-// trusted or written.
-var errSealTicketsUnavailable = errors.New("seal tickets unavailable")
+// trusted or written. A log refused at start is read again only by a
+// restart (#247: re-reading it while running raced with repairs), so the
+// text says so.
+var errSealTicketsUnavailable = errors.New("seal tickets unavailable: fix the seal tickets log (see the keyring's start-up errors), then restart the keyring if this stays")
 
 // reserveSealTicket checks that digest has not been seen and reserves it
 // against concurrent calls with the same ticket. If another call holds the

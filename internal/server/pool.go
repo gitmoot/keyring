@@ -163,8 +163,7 @@ type poolKey struct {
 	lastFailure     time.Time
 	lastOK          time.Time
 	failDay         string
-	failures        int
-	serviceFailures map[string]int
+	serviceFailures map[string]int // refusals on failDay, by service
 }
 
 type poolBook struct {
@@ -272,15 +271,9 @@ func (h *Handler) poolFailed(service, name string, gen uint64, status int, v ver
 	k.coolUntil, k.hard, k.lastStatus, k.reason, k.lastFailure = now.Add(v.cool), v.hard, status, v.reason, now
 	day := now.UTC().Format("2006-01-02")
 	if k.failDay != day {
-		k.failDay, k.failures, k.serviceFailures = day, 0, nil
+		k.failDay, k.serviceFailures = day, map[string]int{}
 	}
-	k.failures++
-	if service != "" {
-		if k.serviceFailures == nil {
-			k.serviceFailures = map[string]int{}
-		}
-		k.serviceFailures[service]++
-	}
+	k.serviceFailures[service]++
 }
 
 // poolWorked records that generation gen of name was accepted at now.
@@ -338,7 +331,7 @@ func (h *Handler) PoolKeyStatus(name string) PoolKeyStatus {
 
 // poolKeyRuntimeStatus reads the in-memory health for generation gen of name
 // at now, without reloading h.snap. When service is non-empty, FailuresToday
-// counts only refusals recorded for that service.
+// counts only refusals recorded for that service; otherwise all of them.
 func (h *Handler) poolKeyRuntimeStatus(service, name string, gen uint64, now time.Time) PoolKeyStatus {
 	h.pool.mu.Lock()
 	defer h.pool.mu.Unlock()
@@ -351,7 +344,9 @@ func (h *Handler) poolKeyRuntimeStatus(service, name string, gen uint64, now tim
 		if service != "" {
 			st.FailuresToday = k.serviceFailures[service]
 		} else {
-			st.FailuresToday = k.failures
+			for _, n := range k.serviceFailures {
+				st.FailuresToday += n
+			}
 		}
 	}
 	switch {

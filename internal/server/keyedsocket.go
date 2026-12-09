@@ -329,23 +329,28 @@ func (h *Handler) openKeyedSocket(w http.ResponseWriter, r *http.Request, svc po
 	// The server's read timeout must not end a long session.
 	_ = client.SetDeadline(time.Time{})
 
-	// One writer to the caller at a time. A write counts its payload bytes
-	// under the lock, and the end takes the lock and shuts writing off
-	// before the audit reads the counts, so every byte delivered is counted.
+	// One writer to the caller at a time. A write counts the payload bytes
+	// it got out under the lock, a cut-off frame's too, and the end takes
+	// the lock and shuts writing off before the audit reads the counts, so
+	// every byte delivered is counted. After a cut-off frame the caller's
+	// stream is out of step, so no Close frame follows it.
 	var mu sync.Mutex
-	var shut bool
+	var shut, cut bool
 	var up, down, lastActive atomic.Int64
-	writeClient := func(b []byte, payload int) error {
+	writeClient := func(f wsFrame) error {
 		mu.Lock()
 		defer mu.Unlock()
-		if shut {
+		if shut || cut {
 			return io.ErrClosedPipe
 		}
+		b := encodeWSFrame(f.fin, f.op, f.payload, false)
 		_ = client.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
-		if _, err := client.Write(b); err != nil {
+		n, err := client.Write(b)
+		down.Add(int64(max(0, n-(len(b)-len(f.payload)))))
+		if err != nil {
+			cut = n > 0
 			return err
 		}
-		down.Add(int64(payload))
 		return nil
 	}
 	var serviceClosed atomic.Bool
@@ -391,7 +396,7 @@ func (h *Handler) openKeyedSocket(w http.ResponseWriter, r *http.Request, svc po
 				serviceClosed.Store(true)
 			}
 			for _, o := range out {
-				if writeClient(encodeWSFrame(o.fin, o.op, o.payload, false), len(o.payload)) != nil {
+				if writeClient(o) != nil {
 					done <- socketEnd{closeNormal, ""}
 					return
 				}
@@ -421,7 +426,7 @@ wait:
 	upstream.Close()
 	mu.Lock()
 	shut = true
-	if !serviceClosed.Load() {
+	if !serviceClosed.Load() && !cut {
 		_ = client.SetWriteDeadline(time.Now().Add(wsCloseTimeout))
 		_, _ = client.Write(encodeWSFrame(true, opClose, append(binary.BigEndian.AppendUint16(nil, uint16(end.code)), end.reason...), false))
 	}
