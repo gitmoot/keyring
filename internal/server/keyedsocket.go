@@ -329,15 +329,25 @@ func (h *Handler) openKeyedSocket(w http.ResponseWriter, r *http.Request, svc po
 	// The server's read timeout must not end a long session.
 	_ = client.SetDeadline(time.Time{})
 
-	var mu sync.Mutex // one writer to the caller at a time
-	writeClient := func(b []byte, timeout time.Duration) error {
+	// One writer to the caller at a time. A write counts its payload bytes
+	// under the lock, and the end takes the lock and shuts writing off
+	// before the audit reads the counts, so every byte delivered is counted.
+	var mu sync.Mutex
+	var shut bool
+	var up, down, lastActive atomic.Int64
+	writeClient := func(b []byte, payload int) error {
 		mu.Lock()
 		defer mu.Unlock()
-		_ = client.SetWriteDeadline(time.Now().Add(timeout))
-		_, err := client.Write(b)
-		return err
+		if shut {
+			return io.ErrClosedPipe
+		}
+		_ = client.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
+		if _, err := client.Write(b); err != nil {
+			return err
+		}
+		down.Add(int64(payload))
+		return nil
 	}
-	var up, down, lastActive atomic.Int64
 	var serviceClosed atomic.Bool
 	lastActive.Store(time.Now().UnixNano())
 	done := make(chan socketEnd, 2)
@@ -381,11 +391,10 @@ func (h *Handler) openKeyedSocket(w http.ResponseWriter, r *http.Request, svc po
 				serviceClosed.Store(true)
 			}
 			for _, o := range out {
-				if writeClient(encodeWSFrame(o.fin, o.op, o.payload, false), wsWriteTimeout) != nil {
+				if writeClient(encodeWSFrame(o.fin, o.op, o.payload, false), len(o.payload)) != nil {
 					done <- socketEnd{closeNormal, ""}
 					return
 				}
-				down.Add(int64(len(o.payload)))
 			}
 		}
 	}()
@@ -410,9 +419,13 @@ wait:
 		}
 	}
 	upstream.Close()
+	mu.Lock()
+	shut = true
 	if !serviceClosed.Load() {
-		_ = writeClient(encodeWSFrame(true, opClose, append(binary.BigEndian.AppendUint16(nil, uint16(end.code)), end.reason...), false), wsCloseTimeout)
+		_ = client.SetWriteDeadline(time.Now().Add(wsCloseTimeout))
+		_, _ = client.Write(encodeWSFrame(true, opClose, append(binary.BigEndian.AppendUint16(nil, uint16(end.code)), end.reason...), false))
 	}
+	mu.Unlock()
 	rec.Bytes = up.Load() + down.Load()
 	rec.Note = fmt.Sprintf("websocket closed %d, up %d down %d", end.code, up.Load(), down.Load())
 	if end.reason != "" {
@@ -435,20 +448,23 @@ wait:
 //     session's last output), so a key spread over separate messages is
 //     caught, but its first part has gone.
 //
-// Detection runs twice, on separate tails: over the data bytes (a message
-// and its fragments) and over every payload in wire order (control frames
-// too), so a control frame can neither hide nor split a key. Frames to the
-// caller stay within limit bytes; one fragment may become several.
+// Detection runs on two tails: over the data bytes the service sent (a
+// message and its fragments, held bytes included) and over the bytes the
+// caller is sent, in wire order with control frames, so a control frame can
+// neither hide nor split a key, and bytes held back cannot join a control
+// frame that goes first. Frames to the caller stay within limit bytes; one
+// fragment may become several.
 type echoGuard struct {
-	forms [][]byte
-	keep  int    // longest form less one: the most a check needs from before
-	limit int    // most payload bytes in one frame to the caller
-	data  []byte // the last keep bytes of all data payloads, for the check
-	wire  []byte // the last keep bytes of all payloads in wire order
-	held  []byte // the open message's bytes not yet sent
-	open  bool   // the service has a fragmented message open
-	op    byte   // that message's opcode
-	sent  bool   // its first fragment has gone to the caller
+	forms   [][]byte
+	keep    int    // longest form less one: the most a check needs from before
+	limit   int    // most payload bytes in one frame to the caller
+	data    []byte // the last keep bytes of all data payloads, for the check
+	wire    []byte // the last keep bytes sent to the caller, all frames
+	scratch []byte // a boundary under check
+	held    []byte // the open message's bytes not yet sent
+	open    bool   // the service has a fragmented message open
+	op      byte   // that message's opcode
+	sent    bool   // its first fragment has gone to the caller
 }
 
 func newEchoGuard(forms [][]byte, limit int) *echoGuard {
@@ -459,14 +475,14 @@ func newEchoGuard(forms [][]byte, limit int) *echoGuard {
 	return g
 }
 
-// completes reports whether tail followed by p holds a form, scanning p in
-// place: a form across the boundary starts in tail (at most keep bytes) and
-// ends in p's first keep bytes.
-func (g *echoGuard) completes(tail, p []byte) bool {
-	if holdsForm(p, g.forms) {
-		return true
+// across reports whether a form runs from tail into p: it starts in tail (at
+// most keep bytes) and ends in p's first keep bytes, so only those are joined.
+func (g *echoGuard) across(tail, p []byte) bool {
+	if len(tail) == 0 || len(p) == 0 {
+		return false
 	}
-	return len(tail) > 0 && holdsForm(append(tail[:len(tail):len(tail)], p[:min(len(p), g.keep)]...), g.forms)
+	g.scratch = append(append(g.scratch[:0], tail...), p[:min(len(p), g.keep)]...)
+	return holdsForm(g.scratch, g.forms)
 }
 
 // slide returns the last keep bytes of tail followed by p, in tail's storage.
@@ -485,20 +501,21 @@ func (g *echoGuard) slide(tail, p []byte) []byte {
 // none yet), echo when it completes a form of the key, or a protocol error
 // for a continuation outside a message or a new message inside one.
 func (g *echoGuard) pass(f wsFrame) ([]wsFrame, bool, error) {
-	control := f.op >= 0x8
+	if f.op >= 0x8 {
+		if holdsForm(f.payload, g.forms) || g.across(g.wire, f.payload) {
+			return nil, true, nil
+		}
+		g.wire = g.slide(g.wire, f.payload)
+		return []wsFrame{f}, false, nil
+	}
 	switch {
-	case control:
 	case (f.op == opContinuation) != g.open:
 		return nil, false, protocolError(closeProtocol)
 	case f.op != opContinuation:
 		g.op, g.sent = f.op, false
 	}
-	if g.completes(g.wire, f.payload) || !control && g.completes(g.data, f.payload) {
+	if holdsForm(f.payload, g.forms) || g.across(g.data, f.payload) {
 		return nil, true, nil
-	}
-	g.wire = g.slide(g.wire, f.payload)
-	if control {
-		return []wsFrame{f}, false, nil
 	}
 	g.data = g.slide(g.data, f.payload)
 	// What goes out: the held bytes and the payload, less a new end that
@@ -533,6 +550,14 @@ func (g *echoGuard) pass(f wsFrame) ([]wsFrame, bool, error) {
 	}
 	if f.fin {
 		out[len(out)-1].fin = true
+	}
+	// A form inside what goes out was caught above; what is left is one
+	// running from earlier output, a control frame's included, into it.
+	for _, o := range out {
+		if g.across(g.wire, o.payload) {
+			return nil, true, nil
+		}
+		g.wire = g.slide(g.wire, o.payload)
 	}
 	return out, false, nil
 }

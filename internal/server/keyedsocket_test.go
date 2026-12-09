@@ -97,9 +97,10 @@ func TestEchoGuard(t *testing.T) {
 			{f: fr(true, opPong, "x"+key[:10]), send: []wsFrame{fr(true, opPong, "x"+key[:10])}},
 			{f: fr(true, opText, key[10:]), echo: true},
 		}},
-		"long fragment sends held bytes whole": {64, []step{
-			{f: fr(false, opText, "abc nf"), send: []wsFrame{fr(false, opText, "abc ")}},
-			{f: fr(true, opContinuation, strings.Repeat("x", 40)), send: []wsFrame{fr(false, opContinuation, "nf"), fr(true, opContinuation, strings.Repeat("x", 40))}},
+		"held bytes do not join a control frame": {64, []step{
+			{f: fr(false, opText, "region us-"), send: []wsFrame{fr(false, opText, "region ")}},
+			{f: fr(true, opPing, "east-1"), send: []wsFrame{fr(true, opPing, "east-1")}},
+			{f: fr(true, opContinuation, "xyz"), send: []wsFrame{fr(true, opContinuation, "us-xyz")}},
 		}},
 		"held start turns out harmless": {64, []step{
 			{f: fr(false, opBinary, "abc nf-api"), send: []wsFrame{fr(false, opBinary, "abc ")}},
@@ -132,6 +133,41 @@ func TestEchoGuard(t *testing.T) {
 					t.Errorf("%s step %d frame %d: %+v, want %+v", name, i, j, out[j], s.send[j])
 				}
 			}
+		}
+	}
+}
+
+// Held bytes before a long fragment: the caller rebuilds the same message,
+// with one opening frame, continuations after it, FIN on the last only, and
+// every frame within the limit, however the guard splits it.
+func TestEchoGuardLongFragment(t *testing.T) {
+	forms := secretForms("nf-api-token-0123456789abcdef-0123")
+	for _, limit := range []int{8, 64, 1 << 20} {
+		g := newEchoGuard(forms, limit)
+		var frames []wsFrame
+		for _, in := range []wsFrame{
+			{op: opText, payload: []byte("abc nf")},
+			{fin: true, op: opContinuation, payload: []byte(strings.Repeat("x", 100))},
+		} {
+			out, echo, err := g.pass(in)
+			if echo || err != nil {
+				t.Fatalf("limit %d: echo %v, err %v", limit, echo, err)
+			}
+			frames = append(frames, out...)
+		}
+		var msg []byte
+		for i, f := range frames {
+			wantOp := byte(opContinuation)
+			if i == 0 {
+				wantOp = opText
+			}
+			if f.op != wantOp || f.fin != (i == len(frames)-1) || len(f.payload) > limit {
+				t.Errorf("limit %d frame %d: op %d fin %v len %d", limit, i, f.op, f.fin, len(f.payload))
+			}
+			msg = append(msg, f.payload...)
+		}
+		if want := "abc nf" + strings.Repeat("x", 100); string(msg) != want {
+			t.Errorf("limit %d: message %q", limit, msg)
 		}
 	}
 }
