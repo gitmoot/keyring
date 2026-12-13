@@ -1097,3 +1097,93 @@ func TestProxyLinkRefusesSealKeyBeforeEncoding(t *testing.T) {
 		t.Fatalf("fixed proxy password: %d %s", w.Code, w.Body)
 	}
 }
+
+func TestNewLink(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Services["gmail-adriana-send"] = policy.Service{
+		Base: "https://gmail.googleapis.com",
+		Key:  "GMAIL_ADRIANA_SEND_REFRESH_TOKEN",
+		Auth: policy.AuthOAuth2,
+		OAuth2: &policy.OAuth2{
+			TokenURL:        e.prov.srv.URL + "/token",
+			ClientID:        "123456.apps.googleusercontent.com",
+			ClientSecretKey: "GOOGLE_SECRET",
+			AuthURL:         "https://accounts.google.com/o/oauth2/v2/auth",
+			RevokeURL:       e.prov.srv.URL + "/revoke",
+			Scopes:          []string{"https://www.googleapis.com/auth/gmail.send"},
+			AuthParams:      map[string]string{"access_type": "offline", "prompt": "consent"},
+		},
+	}
+
+	linkURL, expires, err := e.s.NewLink("gmail-adriana-send", "Adriana", time.Hour)
+	if err != nil {
+		t.Fatalf("NewLink: %v", err)
+	}
+	if !expires.After(e.clock) {
+		t.Fatalf("expires = %v, want after %v", expires, e.clock)
+	}
+	parsed, err := url.Parse(linkURL)
+	if err != nil {
+		t.Fatalf("parse link URL %q: %v", linkURL, err)
+	}
+	_, linkID, ok := strings.Cut(parsed.Path, "/c/")
+	if !ok || linkID == "" {
+		t.Fatalf("unexpected link path %q", parsed.Path)
+	}
+
+	// Opening the link via PagesHandler works and shows the label.
+	getW := e.page("GET", parsed.Path, nil, nil)
+	if getW.Code != http.StatusOK || !strings.Contains(getW.Body.String(), "Adriana") {
+		t.Fatalf("GET link: %d %s", getW.Code, getW.Body)
+	}
+
+	// Pressing the button redirects to Google with the template's scopes.
+	postW := e.page("POST", parsed.Path, nil, fromPage)
+	if postW.Code != http.StatusSeeOther {
+		t.Fatalf("POST link: %d %s", postW.Code, postW.Body)
+	}
+	to, err := url.Parse(postW.Header().Get("Location"))
+	if err != nil {
+		t.Fatalf("redirect URL: %v", err)
+	}
+	if to.Host != "accounts.google.com" || to.Query().Get("scope") != "https://www.googleapis.com/auth/gmail.send" {
+		t.Fatalf("redirect = %s", to)
+	}
+	if to.Query().Get("access_type") != "offline" || to.Query().Get("prompt") != "consent" {
+		t.Fatalf("missing auth_params in %s", to)
+	}
+
+	// Audit line records via=dashboard and never contains the link URL or id.
+	auditText := e.audit.String()
+	if !strings.Contains(auditText, `"via":"dashboard"`) {
+		t.Fatalf("audit missing via=dashboard: %s", auditText)
+	}
+	if strings.Contains(auditText, linkURL) || strings.Contains(auditText, linkID) {
+		t.Fatalf("audit leaked link URL or id: %s", auditText)
+	}
+
+	// Refusals: unknown service, non-linkable service, too many open links.
+	e.cfg.Services["nolink"] = policy.Service{
+		Base: "https://gmail.googleapis.com",
+		Key:  "NOLINK_REFRESH",
+		Auth: policy.AuthOAuth2,
+		OAuth2: &policy.OAuth2{
+			TokenURL: e.prov.srv.URL + "/token",
+			ClientID: "123456.apps.googleusercontent.com",
+		},
+	}
+	if _, _, err := e.s.NewLink("no-such-service", "Adriana", time.Hour); err != ErrUnknownService {
+		t.Fatalf("unknown service err = %v, want %v", err, ErrUnknownService)
+	}
+	if _, _, err := e.s.NewLink("nolink", "Adriana", time.Hour); err != ErrNotLinkable {
+		t.Fatalf("non-linkable service err = %v, want %v", err, ErrNotLinkable)
+	}
+	for i := range maxPending {
+		if _, _, err := e.s.NewLink("gmail-adriana-send", "Adriana", time.Hour); err != nil {
+			t.Fatalf("fill link %d: %v", i, err)
+		}
+	}
+	if _, _, err := e.s.NewLink("gmail-adriana-send", "Adriana", time.Hour); err != ErrTooManyLinks {
+		t.Fatalf("too many links err = %v, want %v", err, ErrTooManyLinks)
+	}
+}

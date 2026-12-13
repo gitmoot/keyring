@@ -49,6 +49,19 @@ const (
 	maxLabel   = 100
 )
 
+// Errors returned by Server.NewLink so callers such as the dashboard can map
+// each failure to a plain message.
+var (
+	ErrConsentOff     = errors.New("consent links are turned off")
+	ErrUnknownService = errors.New("unknown service")
+	ErrNotLinkable    = errors.New("this service cannot be connected by a link (an oauth2 service needs auth_url; signing keys are set by the owner)")
+	ErrGoogleOff      = errors.New("Google connection is unavailable")
+	ErrBadTTL         = errors.New("ttl_seconds must be between 60 and 3600")
+	ErrBadLabel       = errors.New("label must be at most 100 characters without control characters")
+	ErrRevoking       = errors.New("disconnect is still in progress")
+	ErrTooManyLinks   = errors.New("too many open links")
+)
+
 // Keys stores key values and applies them to the running proxy. The keyring
 // serializes these with its other changes.
 type Keys interface {
@@ -318,6 +331,82 @@ func validLabel(s string) bool {
 	return true
 }
 
+// NewLink creates a one-time consent link for service on behalf of the
+// dashboard, using the same checks and audit event as the consent API (with
+// via="dashboard") and without workspace binding or return_url.
+func (s *Server) NewLink(service, label string, ttl time.Duration) (string, time.Time, error) {
+	return s.newLink(service, label, ttl, nil, "", "dashboard")
+}
+
+func (s *Server) newLink(service, label string, ttl time.Duration, binding *workspace.ConsentBinding, returnURL, via string) (string, time.Time, error) {
+	cfg := s.config()
+	if cfg.Consent == nil {
+		return "", time.Time{}, ErrConsentOff
+	}
+	svc, ok := cfg.Services[service]
+	if !ok {
+		return "", time.Time{}, ErrUnknownService
+	}
+	if binding != nil {
+		svc = binding.Service
+		label = binding.View.Alias + " (Gmail + Calendar)"
+	}
+	if !linkable(svc) {
+		return "", time.Time{}, ErrNotLinkable
+	}
+	if svc.Auth == policy.AuthGcloudLogin && s.google == nil {
+		return "", time.Time{}, ErrGoogleOff
+	}
+	if ttl == 0 {
+		ttl = DefaultLinkTTL
+	} else if ttl < time.Minute || ttl > MaxLinkTTL {
+		return "", time.Time{}, ErrBadTTL
+	}
+	if !validLabel(label) {
+		return "", time.Time{}, ErrBadLabel
+	}
+	id := randomToken()
+	h := hashOf(id)
+	now := s.now()
+	expires := now.Add(ttl)
+	s.mu.Lock()
+	s.prune(now)
+	if s.revoking[svc.Key] {
+		s.mu.Unlock()
+		return "", time.Time{}, ErrRevoking
+	}
+	if len(s.links) >= maxPending {
+		s.mu.Unlock()
+		return "", time.Time{}, ErrTooManyLinks
+	}
+	if binding != nil {
+		for hash, previous := range s.links {
+			if previous.workspace != nil && previous.workspace.ID == binding.ID {
+				delete(s.links, hash)
+			}
+		}
+		for hash, previous := range s.signIns {
+			if previous.workspace != nil && previous.workspace.ID == binding.ID {
+				delete(s.signIns, hash)
+			}
+		}
+	}
+	s.links[h] = &link{service: service, key: svc.Key, extraHeaders: maps.Clone(svc.ExtraHeaders), label: label, expires: expires, workspace: binding, returnURL: returnURL}
+	if svc.Auth == policy.AuthGcloudLogin {
+		s.links[h].google = true
+		s.links[h].googleEpoch = s.google.Epoch()
+	}
+	s.mu.Unlock()
+	u := cfg.Consent.PublicBase()
+	u.Path += "/c/" + id
+	fields := map[string]any{"service": service, "link": ref(h), "expires": expires.UTC().Format(time.RFC3339)}
+	if via != "" {
+		fields["via"] = via
+	}
+	s.writeAudit("link_created", fields)
+	return u.String(), expires, nil
+}
+
 func (s *Server) createLink(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Service    string `json:"service"`
@@ -334,9 +423,8 @@ func (s *Server) createLink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg := s.config()
-	svc, ok := cfg.Services[req.Service]
-	if !ok {
-		apiError(w, http.StatusNotFound, "unknown service")
+	if _, ok := cfg.Services[req.Service]; !ok {
+		apiError(w, http.StatusNotFound, ErrUnknownService.Error())
 		return
 	}
 	var binding *workspace.ConsentBinding
@@ -347,34 +435,18 @@ func (s *Server) createLink(w http.ResponseWriter, r *http.Request) {
 			workspace.WriteError(w, err)
 			return
 		}
-		if binding != nil {
-			svc = binding.Service
-			req.Label = binding.View.Alias + " (Gmail + Calendar)"
-		}
 	} else if r.PathValue("account") != "" {
 		workspace.WriteError(w, workspace.Failure(403, "account_not_allowed"))
-		return
-	}
-	if !linkable(svc) {
-		apiError(w, http.StatusBadRequest, "this service cannot be connected by a link (an oauth2 service needs auth_url; signing keys are set by the owner)")
-		return
-	}
-	if svc.Auth == policy.AuthGcloudLogin && s.google == nil {
-		apiError(w, http.StatusServiceUnavailable, "Google connection is unavailable")
 		return
 	}
 	ttl := DefaultLinkTTL
 	if req.TTLSeconds != 0 {
 		// Bounds first: a huge number would overflow the Duration.
 		if req.TTLSeconds < 60 || req.TTLSeconds > int(MaxLinkTTL/time.Second) {
-			apiError(w, http.StatusBadRequest, "ttl_seconds must be between 60 and 3600")
+			apiError(w, http.StatusBadRequest, ErrBadTTL.Error())
 			return
 		}
 		ttl = time.Duration(req.TTLSeconds) * time.Second
-	}
-	if !validLabel(req.Label) {
-		apiError(w, http.StatusBadRequest, "label must be at most 100 characters without control characters")
-		return
 	}
 	if req.ReturnURL != "" {
 		u, err := url.Parse(req.ReturnURL)
@@ -383,44 +455,23 @@ func (s *Server) createLink(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	id := randomToken()
-	h := hashOf(id)
-	now := s.now()
-	expires := now.Add(ttl)
-	s.mu.Lock()
-	s.prune(now)
-	if s.revoking[svc.Key] {
-		s.mu.Unlock()
-		apiError(w, http.StatusConflict, "disconnect is still in progress")
+	linkURL, expires, err := s.newLink(req.Service, req.Label, ttl, binding, req.ReturnURL, "")
+	if err != nil {
+		status := http.StatusBadRequest
+		switch {
+		case errors.Is(err, ErrUnknownService):
+			status = http.StatusNotFound
+		case errors.Is(err, ErrGoogleOff), errors.Is(err, ErrConsentOff):
+			status = http.StatusServiceUnavailable
+		case errors.Is(err, ErrRevoking):
+			status = http.StatusConflict
+		case errors.Is(err, ErrTooManyLinks):
+			status = http.StatusTooManyRequests
+		}
+		apiError(w, status, err.Error())
 		return
 	}
-	if len(s.links) >= maxPending {
-		s.mu.Unlock()
-		apiError(w, http.StatusTooManyRequests, "too many open links")
-		return
-	}
-	if binding != nil {
-		for hash, previous := range s.links {
-			if previous.workspace != nil && previous.workspace.ID == binding.ID {
-				delete(s.links, hash)
-			}
-		}
-		for hash, previous := range s.signIns {
-			if previous.workspace != nil && previous.workspace.ID == binding.ID {
-				delete(s.signIns, hash)
-			}
-		}
-	}
-	s.links[h] = &link{service: req.Service, key: svc.Key, extraHeaders: maps.Clone(svc.ExtraHeaders), label: req.Label, expires: expires, workspace: binding, returnURL: req.ReturnURL}
-	if svc.Auth == policy.AuthGcloudLogin {
-		s.links[h].google = true
-		s.links[h].googleEpoch = s.google.Epoch()
-	}
-	s.mu.Unlock()
-	u := cfg.Consent.PublicBase()
-	u.Path += "/c/" + id
-	s.writeAudit("link_created", map[string]any{"service": req.Service, "link": ref(h), "expires": expires.UTC().Format(time.RFC3339)})
-	result := map[string]any{"url": u.String(), "expires_at": expires.UTC().Format(time.RFC3339)}
+	result := map[string]any{"url": linkURL, "expires_at": expires.UTC().Format(time.RFC3339)}
 	if binding != nil {
 		result["account_id"], result["alias"], result["affected_services"] = binding.ID, binding.View.Alias, binding.View.AffectedServices
 	}

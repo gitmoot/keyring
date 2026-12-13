@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/gitmoot/keyring/internal/admin"
+	"github.com/gitmoot/keyring/internal/consent"
 	dashboardpkg "github.com/gitmoot/keyring/internal/dashboard"
 	"github.com/gitmoot/keyring/internal/policy"
 	"github.com/gitmoot/keyring/internal/relay"
@@ -406,12 +407,18 @@ func serve(configPath, storePath string, stderr io.Writer) error {
 	} else {
 		handler.SetValueMeta(order, labels)
 	}
+	var consentSrv *consent.Server
+	var links dashboardpkg.LinkMaker
+	if cfg.Consent != nil {
+		consentSrv = consent.New(handler.Config, storeKeys{path: storePath, metaPath: metaPath, mu: changes, proxy: handler}, audit)
+		links = consentSrv
+	}
 	dashboard, dashboardSrv, err := startDashboard(cfg, audit, stderr, func(a *admin.Server) {
 		reqs := requests.Open(filepath.Join(filepath.Dir(storePath), "requests.json"))
 		handler.SetRequests(reqs)
 		dashboardpkg.Register(&dashboardpkg.Backend{
 			Mu: changes, StorePath: storePath, MetaPath: metaPath, Requests: reqs,
-			Proxy: handler, Admin: a, Version: version,
+			Proxy: handler, Admin: a, Links: links, Version: version,
 		})
 	})
 	if err != nil {
@@ -420,7 +427,7 @@ func serve(configPath, storePath string, stderr io.Writer) error {
 	if dashboardSrv != nil {
 		defer dashboardSrv.Close()
 	}
-	consentSrvs, err := startConsent(cfg, storeKeys{path: storePath, metaPath: metaPath, mu: changes, proxy: handler}, handler, audit, stderr)
+	consentSrvs, err := startConsent(cfg, consentSrv, stderr)
 	if err != nil {
 		return err
 	}

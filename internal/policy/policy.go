@@ -252,6 +252,16 @@ type AccessList struct {
 	// client ownership. A project exists as soon as a service names it; one
 	// without settings is simply running (#111).
 	Projects map[string]Project `json:"projects,omitempty"`
+	// GoogleClient holds the default Google OAuth client for the dashboard's
+	// "Connect a Google account" page (#263). Nothing at runtime reads it.
+	GoogleClient *GoogleClient `json:"google_client,omitempty"`
+}
+
+func (a AccessList) googleClientSecretKey() string {
+	if a.GoogleClient == nil {
+		return ""
+	}
+	return a.GoogleClient.ClientSecretKey
 }
 
 // Project groups services that belong to one client or engagement. Pausing it,
@@ -1369,7 +1379,12 @@ func (c *Config) Validate() error {
 		}
 		c.Services[name] = svc
 	}
-	if err := checkKeySharing(c.Services, c.NotifyTokenKey()); err != nil {
+	if c.GoogleClient != nil {
+		if err := c.GoogleClient.validate(); err != nil {
+			return err
+		}
+	}
+	if err := checkKeySharing(c.Services, c.NotifyTokenKey(), c.googleClientSecretKey()); err != nil {
 		return err
 	}
 	// Every mainnet signature notifies the owner (#187): a mainnet service
@@ -2002,12 +2017,12 @@ func (a AccessList) CheckKeySharing(name string, svc Service, notifyToken string
 		services = map[string]Service{}
 	}
 	services[name] = svc
-	return checkKeySharing(services, notifyToken)
+	return checkKeySharing(services, notifyToken, a.googleClientSecretKey())
 }
 
 // checkKeySharing refuses keys that services may not share; see
 // CheckKeySharing.
-func checkKeySharing(services map[string]Service, notifyToken string) error {
+func checkKeySharing(services map[string]Service, notifyToken, googleSecret string) error {
 	for poolName, pool := range services {
 		if !pool.KeyPool {
 			continue
@@ -2084,6 +2099,24 @@ func checkKeySharing(services map[string]Service, notifyToken string) error {
 			}
 			if secret != "" && svc.OAuth2 != nil && svc.OAuth2.ClientSecretKey == secret && svc.OAuth2.TokenURL != oauth.OAuth2.TokenURL {
 				return errors.New("an oauth2 client secret can be shared only by services with the same token_url")
+			}
+		}
+	}
+	if googleSecret != "" {
+		// The default Google OAuth client secret must never be sent upstream
+		// as a service's key or extra header, nor to a non-Google token URL.
+		for _, name := range slices.Sorted(maps.Keys(services)) {
+			svc := services[name]
+			if base, _ := store.SplitPart(svc.Key); svc.Key == googleSecret || base == googleSecret {
+				return fmt.Errorf("service %s: google_client client_secret_key %s cannot be a service's key", name, googleSecret)
+			}
+			for _, k := range svc.ExtraHeaders {
+				if base, _ := store.SplitPart(k); k == googleSecret || base == googleSecret {
+					return fmt.Errorf("service %s: google_client client_secret_key %s cannot be sent upstream", name, googleSecret)
+				}
+			}
+			if svc.OAuth2 != nil && svc.OAuth2.ClientSecretKey == googleSecret && svc.OAuth2.TokenURL != "https://oauth2.googleapis.com/token" {
+				return fmt.Errorf("service %s: google_client client_secret_key %s can be shared only by services with Google's token_url", name, googleSecret)
 			}
 		}
 	}

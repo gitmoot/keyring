@@ -38,3 +38,27 @@ The link:
 ```
 
 The audit log records links created, sign-ins started, connections, failures and deletions, never a value, code, token, link or state. A link connects whoever opens it to this keyring: a forwarded link connects the wrong account. Keep links short-lived and send them only to the person they are for.
+
+## From the dashboard: Connect a Google account
+
+When `consent` is enabled in `rules.json`, the dashboard's **Google** page (`/google`) lets the owner add a Google OAuth service and make a one-time sign-in link in a few taps, without editing `access.json` or calling the consent API by hand.
+
+**First-time setup:**
+1. In Google Cloud, create an OAuth client of type *Web application*.
+2. Add the exact redirect URI shown on `/google`: `<consent public_url>/callback`.
+3. On the OAuth consent screen, set the audience to *External* and publish it to *In production*.
+4. Enable the Gmail, Calendar and Drive APIs as needed.
+5. Paste the client ID and client secret into `/google`. The secret is stored under `GOOGLE_CONNECT_CLIENT_SECRET` and the client settings are saved as `google_client` in `access.json`. You can replace the client later under **Change Google client**: saving the same client again replaces its secret; another client gets its own key (`GOOGLE_CONNECT_CLIENT_SECRET_2`, ...), so services made earlier keep their client and secret.
+
+**Templates:** pick the person's name (shown on the sign-in page), a new service name (the refresh token is stored under `<SERVICE>_REFRESH_TOKEN`), and one of the fixed templates:
+- **Gmail: send only** (`https://www.googleapis.com/auth/gmail.send`, no test request; the first send is the test)
+- **Gmail: read only** (`https://www.googleapis.com/auth/gmail.readonly`, test `/gmail/v1/users/me/profile`)
+- **Calendar** (`https://www.googleapis.com/auth/calendar`, test `/calendar/v3/users/me/calendarList`)
+- **Drive: files it creates or opens** (`https://www.googleapis.com/auth/drive.file`, test `/drive/v3/about?fields=user`)
+
+Submitting adds the service and returns a one-time link valid for one hour (served with `Cache-Control: no-store`). Send it only to that person; after they connect, grant an agent access on the **Agents** page. Listed Google services also have a **New link** button for reconnecting.
+
+**Limits to know:**
+- **Testing mode expiry:** if the Google OAuth consent screen is left in *Testing*, Google expires refresh tokens after 7 days. Publish it to *In production* so tokens keep working.
+- **Unverified app screen:** Gmail and Calendar scopes on an app Google has not verified show Google's "unverified app" warning; the person can continue via *Advanced*.
+- **Google Workspace:** a Workspace administrator can block unverified or third-party OAuth apps for accounts in their domain; those accounts need the app allowlisted by their admin.
