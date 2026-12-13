@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -379,5 +380,27 @@ func TestGoogleClientChangeKeepsEarlierSecret(t *testing.T) {
 	}
 	if keys[second] != "GOCSPX-rotated" || keys[googleConnectSecretKey+"_3"] != "" {
 		t.Fatalf("rotation: second rotated=%v third created=%v", keys[second] == "GOCSPX-rotated", keys[googleConnectSecretKey+"_3"] != "")
+	}
+}
+
+// The read-and-send template asks Google for both scopes in one sign-in,
+// so one stored token serves agents granted either path.
+func TestGoogleReadSendTemplateAsksBothScopes(t *testing.T) {
+	e := newEnv(t)
+	enableConsent(t, e)
+	if w := e.request("POST", "/google/client", url.Values{"client_id": {testGoogleClientID}, "client_secret": {testGoogleClientSecret}, "password": {password}}); w.Code != http.StatusSeeOther {
+		t.Fatalf("setup: %d %s", w.Code, w.Body.String())
+	}
+	if w := e.request("POST", "/google/create", url.Values{"label": {"Ada"}, "service": {"gmail-ada"}, "template": {"gmail-read-send"}, "password": {password}}); w.Code != http.StatusOK {
+		t.Fatalf("create: %d %s", w.Code, w.Body.String())
+	}
+	access, err := policy.LoadAccess(e.proxy.Config().AccessFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := access.Services["gmail-ada"]
+	want := []string{"https://www.googleapis.com/auth/gmail.readonly", "https://www.googleapis.com/auth/gmail.send"}
+	if svc.Base != "https://gmail.googleapis.com" || svc.TestPath != "/gmail/v1/users/me/profile" || svc.OAuth2 == nil || !slices.Equal(svc.OAuth2.Scopes, want) {
+		t.Fatalf("service = %+v oauth2 = %+v", svc, svc.OAuth2)
 	}
 }

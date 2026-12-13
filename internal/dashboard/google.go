@@ -46,6 +46,15 @@ var googleTemplates = []googleTemplate{
 		TestPath: "/gmail/v1/users/me/profile",
 	},
 	{
+		// One sign-in for both: each agent's grant still picks the paths
+		// it may call (sending only, reading only, or both).
+		ID:       "gmail-read-send",
+		Label:    "Gmail: read and send",
+		Base:     "https://gmail.googleapis.com",
+		Scopes:   []string{"https://www.googleapis.com/auth/gmail.readonly", "https://www.googleapis.com/auth/gmail.send"},
+		TestPath: "/gmail/v1/users/me/profile",
+	},
+	{
 		ID:       "calendar",
 		Label:    "Calendar",
 		Base:     "https://www.googleapis.com",
