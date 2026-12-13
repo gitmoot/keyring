@@ -53,6 +53,7 @@ When `consent` is enabled in `rules.json`, the dashboard's **Google** page (`/go
 **Templates:** pick the person's name (shown on the sign-in page), a new service name (the refresh token is stored under `<SERVICE>_REFRESH_TOKEN`), and one of the fixed templates:
 - **Gmail: send only** (`https://www.googleapis.com/auth/gmail.send`, no test request; the first send is the test)
 - **Gmail: read only** (`https://www.googleapis.com/auth/gmail.readonly`, test `/gmail/v1/users/me/profile`)
+- **Gmail: read and send** (`gmail.readonly` and `gmail.send` in one sign-in, test `/gmail/v1/users/me/profile`). Each agent's grant still limits it to the paths it may call, for example only `POST /gmail/v1/users/me/messages/send`.
 - **Calendar** (`https://www.googleapis.com/auth/calendar`, test `/calendar/v3/users/me/calendarList`)
 - **Drive: files it creates or opens** (`https://www.googleapis.com/auth/drive.file`, test `/drive/v3/about?fields=user`)
 
