@@ -18,7 +18,6 @@ import (
 	"net/url"
 	"os"
 	"reflect"
-	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -38,6 +37,11 @@ import (
 	"github.com/gitmoot/keyring/internal/store"
 )
 
+// LinkMaker creates one-time consent sign-in links. nil means consent is off.
+type LinkMaker interface {
+	NewLink(service, label string, ttl time.Duration) (url string, expires time.Time, err error)
+}
+
 // Backend is what the pages read and change.
 type Backend struct {
 	// Mu serializes changes, here and in the SIGHUP reload.
@@ -50,6 +54,8 @@ type Backend struct {
 	// change) are the ones every change is checked against.
 	Proxy *server.Handler
 	Admin *admin.Server
+	// Links makes one-time consent links when consent is enabled; nil means off.
+	Links LinkMaker
 	Now   func() time.Time
 	// Version is the running release, shown in the sidebar.
 	Version string
@@ -288,6 +294,7 @@ func Register(b *Backend) {
 	registerSeal(b)
 	registerProjects(b)
 	registerActivity(b)
+	registerGoogle(b)
 	registerAccess(b)
 }
 
@@ -1623,21 +1630,14 @@ func storedKeyRef(stored map[string]bool, field, key string) string {
 // connect and on an edit that changes the ID, never on load, so a running
 // config still starts.
 func clientIDProblem(o *policy.OAuth2) string {
-	if placeholderID.MatchString(o.ClientID) {
+	if policy.PlaceholderClientID(o.ClientID) {
 		return "The OAuth client ID looks like a placeholder. Copy the real one from the provider (Google: Clients > your client > Client ID)."
 	}
-	if u, err := url.Parse(o.TokenURL); err == nil && (u.Hostname() == "oauth2.googleapis.com" || u.Hostname() == "accounts.google.com") &&
-		!strings.HasSuffix(o.ClientID, ".apps.googleusercontent.com") {
-		return "A Google OAuth client ID ends in .apps.googleusercontent.com. Copy it from Google Cloud: Clients > your client > Client ID."
+	if u, err := url.Parse(o.TokenURL); err == nil && (u.Hostname() == "oauth2.googleapis.com" || u.Hostname() == "accounts.google.com") {
+		return policy.GoogleClientIDProblem(o.ClientID)
 	}
 	return ""
 }
-
-// placeholderID is a complete template value for the field itself, such as
-// PASTE_YOUR_CLIENT_ID_HERE, YOUR_CLIENT_ID or client_id, or explicit
-// placeholder syntax: <...>, {{...}} or ${...}. Nothing else, so an opaque ID
-// (REPORTING_CLIENT_ID, enter_47f9e2) is never refused.
-var placeholderID = regexp.MustCompile(`(?i)^((paste|enter|insert|put|replace)[_-])?(your[_-])?((oauth2?|google)[_-])?client[_-]?id([_-]here)?$|<[^<>]+>|\{\{|\$\{`)
 
 // connectFormFor fills the form from a preset for key name.
 func (b *Backend) connectFormFor(name, id string) connectForm {

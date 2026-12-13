@@ -75,4 +75,5 @@ The **Agents** page (`/access`) is a table of agents: the APIs each may use (gre
 - **Add agent** makes a role with no access and shows its token once, with a copy button and the file it belongs in on the calling machine. Only the token's SHA-256 is kept.
 - **New token** on an agent's page shows a new token once; the old one stops working at once. Sending the form twice (reloading the result page) does not replace the token again.
 - **Revoke** removes the agent after a tick; its calls fail at once (401).
+- **Connect a Google account** (`/google`): when `consent` is enabled in `rules.json`, set up a default Google OAuth client once (client ID in `access.json`, secret in the key `GOOGLE_CONNECT_CLIENT_SECRET`), then create a Gmail, Calendar or Drive OAuth service and a one-time sign-in link in one step, or make a fresh link for an existing one. See [Consent links](consent-links.md#from-the-dashboard-connect-a-google-account).
 - Every change asks for the password and takes effect on the next call. The dashboard edits the access file on disk, so hand edits made since the last reload are kept, and applied.

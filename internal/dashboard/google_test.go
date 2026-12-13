@@ -1,0 +1,383 @@
+package dashboard
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"regexp"
+	"strings"
+	"testing"
+
+	"github.com/gitmoot/keyring/internal/consent"
+	"github.com/gitmoot/keyring/internal/policy"
+	"github.com/gitmoot/keyring/internal/store"
+)
+
+const (
+	testGoogleClientID     = "1234567890-test.apps.googleusercontent.com"
+	testGoogleClientSecret = "GOCSPX-test-google-connect-secret"
+	testConsentPublicURL   = "http://127.0.0.1:9443/p/owner"
+)
+
+type noopConsentKeys struct{}
+
+func (noopConsentKeys) Load() (map[string]string, error) { return map[string]string{}, nil }
+func (noopConsentKeys) Set(string, string) error         { return nil }
+func (noopConsentKeys) SetAll(map[string]string) error   { return nil }
+func (noopConsentKeys) Delete(string) error              { return nil }
+func (noopConsentKeys) DeleteAll([]string) error         { return nil }
+
+func enableConsent(t *testing.T, e *env) *consent.Server {
+	t.Helper()
+	sum := sha256.Sum256([]byte("consent-api-token-test-0123456789"))
+	cfg := e.proxy.Config()
+	rules := cfg.Rules
+	rules.Consent = &policy.Consent{
+		Listen:          "127.0.0.1:7710",
+		PublicURL:       testConsentPublicURL,
+		APIListen:       "127.0.0.1:7711",
+		APIAllowSources: []string{"127.0.0.1"},
+		APITokenSHA256:  hex.EncodeToString(sum[:]),
+	}
+	next, err := policy.SaveAccess(rules, cfg.AccessList)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.proxy.Swap(next, mustKeys(t, e))
+	c := consent.New(e.proxy.Config, noopConsentKeys{}, e.audit)
+	e.backend.Links = c
+	return c
+}
+
+var linkInputRe = regexp.MustCompile(`<input[^>]+readonly[^>]+value="([^"]+)"`)
+
+func extractLink(t *testing.T, body string) string {
+	t.Helper()
+	m := linkInputRe.FindStringSubmatch(body)
+	if len(m) != 2 {
+		t.Fatalf("no readonly link input found in:\n%s", body)
+	}
+	return m[1]
+}
+
+func TestGoogleConsentOff(t *testing.T) {
+	e := newEnv(t)
+	w := e.request("GET", "/google", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /google: %d %s", w.Code, w.Body.String())
+	}
+	body := w.Body.String()
+	if !strings.Contains(body, "Sign-in links are off") || !strings.Contains(body, "rules.json") {
+		t.Fatalf("expected consent-off message, got:\n%s", body)
+	}
+	if strings.Contains(body, `action="/google/client"`) || strings.Contains(body, `action="/google/create"`) {
+		t.Fatalf("expected no forms when consent is off, got:\n%s", body)
+	}
+}
+
+func TestGoogleSetupStoresSecretAndClient(t *testing.T) {
+	e := newEnv(t)
+	enableConsent(t, e)
+
+	// Setup page shows the exact redirect URI.
+	getW := e.request("GET", "/google", nil)
+	if getW.Code != http.StatusOK || !strings.Contains(getW.Body.String(), testConsentPublicURL+"/callback") {
+		t.Fatalf("GET /google setup: %d %s", getW.Code, getW.Body.String())
+	}
+
+	// Bad client ID is refused and nothing is written.
+	badW := e.request("POST", "/google/client", url.Values{
+		"client_id":     {"not-a-google-id.example.com"},
+		"client_secret": {testGoogleClientSecret},
+		"password":      {password},
+	})
+	if badW.Code != http.StatusBadRequest {
+		t.Fatalf("bad client_id: %d %s", badW.Code, badW.Body.String())
+	}
+
+	// Good setup stores the secret and writes google_client to access.json.
+	w := e.request("POST", "/google/client", url.Values{
+		"client_id":     {testGoogleClientID},
+		"client_secret": {testGoogleClientSecret},
+		"password":      {password},
+	})
+	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/google?done=client" {
+		t.Fatalf("POST /google/client: %d loc=%q %s", w.Code, w.Header().Get("Location"), w.Body.String())
+	}
+	keys, err := store.Load(e.backend.StorePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if keys[googleConnectSecretKey] != testGoogleClientSecret {
+		t.Fatalf("stored secret = %q, want %q", keys[googleConnectSecretKey], testGoogleClientSecret)
+	}
+	access, err := policy.LoadAccess(e.proxy.Config().AccessFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if access.GoogleClient == nil || access.GoogleClient.ClientID != testGoogleClientID || access.GoogleClient.ClientSecretKey != googleConnectSecretKey {
+		t.Fatalf("google_client = %+v", access.GoogleClient)
+	}
+	auditText := e.audit.String()
+	if !strings.Contains(auditText, `"admin":"google_client_set"`) || !strings.Contains(auditText, testGoogleClientID) {
+		t.Fatalf("audit missing google_client_set: %s", auditText)
+	}
+	if strings.Contains(auditText, testGoogleClientSecret) {
+		t.Fatalf("audit leaked client secret: %s", auditText)
+	}
+}
+
+func TestGoogleCreateServiceAndLink(t *testing.T) {
+	e := newEnv(t)
+	c := enableConsent(t, e)
+	w := e.request("POST", "/google/client", url.Values{
+		"client_id":     {testGoogleClientID},
+		"client_secret": {testGoogleClientSecret},
+		"password":      {password},
+	})
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("setup: %d %s", w.Code, w.Body.String())
+	}
+
+	createW := e.request("POST", "/google/create", url.Values{
+		"label":    {"Adriana"},
+		"service":  {"gmail-adriana-send"},
+		"template": {"gmail-send"},
+		"password": {password},
+	})
+	if createW.Code != http.StatusOK {
+		t.Fatalf("create: %d %s", createW.Code, createW.Body.String())
+	}
+	if got := createW.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", got)
+	}
+	body := createW.Body.String()
+	if !strings.Contains(body, "Send it only to Adriana") || !strings.Contains(body, "Agents") {
+		t.Fatalf("result page missing guidance:\n%s", body)
+	}
+
+	// Verify exact service & oauth2 block in access.json.
+	access, err := policy.LoadAccess(e.proxy.Config().AccessFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, ok := access.Services["gmail-adriana-send"]
+	if !ok {
+		t.Fatalf("service gmail-adriana-send not saved")
+	}
+	if svc.Base != "https://gmail.googleapis.com" || svc.Key != "GMAIL_ADRIANA_SEND_REFRESH_TOKEN" || svc.Auth != policy.AuthOAuth2 || svc.TestPath != "" {
+		t.Fatalf("service = %+v", svc)
+	}
+	if svc.OAuth2 == nil ||
+		svc.OAuth2.TokenURL != googleTokenURL ||
+		svc.OAuth2.AuthURL != googleAuthURL ||
+		svc.OAuth2.RevokeURL != googleRevokeURL ||
+		svc.OAuth2.ClientID != testGoogleClientID ||
+		svc.OAuth2.ClientSecretKey != googleConnectSecretKey ||
+		len(svc.OAuth2.Scopes) != 1 || svc.OAuth2.Scopes[0] != "https://www.googleapis.com/auth/gmail.send" ||
+		svc.OAuth2.AuthParams["access_type"] != "offline" || svc.OAuth2.AuthParams["prompt"] != "consent" {
+		t.Fatalf("oauth2 = %+v", svc.OAuth2)
+	}
+
+	// The shown link opens on the consent PagesHandler.
+	linkURL := extractLink(t, body)
+	parsed, err := url.Parse(linkURL)
+	if err != nil {
+		t.Fatalf("parse link %q: %v", linkURL, err)
+	}
+	pageW := httptest.NewRecorder()
+	c.PagesHandler().ServeHTTP(pageW, httptest.NewRequest("GET", parsed.Path, nil))
+	if pageW.Code != http.StatusOK || !strings.Contains(pageW.Body.String(), "Adriana") {
+		t.Fatalf("consent PagesHandler GET %s: %d %s", parsed.Path, pageW.Code, pageW.Body.String())
+	}
+
+	// Audit never leaks the link URL.
+	auditText := e.audit.String()
+	if !strings.Contains(auditText, `"admin":"google_service_added"`) || !strings.Contains(auditText, `"admin":"google_link_made"`) {
+		t.Fatalf("audit missing google events: %s", auditText)
+	}
+	if strings.Contains(auditText, linkURL) {
+		t.Fatalf("audit leaked link URL: %s", auditText)
+	}
+}
+
+func TestGoogleCreateRefusesExistingService(t *testing.T) {
+	e := newEnv(t)
+	enableConsent(t, e)
+	e.request("POST", "/google/client", url.Values{
+		"client_id":     {testGoogleClientID},
+		"client_secret": {testGoogleClientSecret},
+		"password":      {password},
+	})
+	before, err := policy.LoadAccess(e.proxy.Config().AccessFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// "api" already exists in newEnv.
+	w := e.request("POST", "/google/create", url.Values{
+		"label":    {"Adriana"},
+		"service":  {"api"},
+		"template": {"gmail-send"},
+		"password": {password},
+	})
+	if w.Code != http.StatusConflict {
+		t.Fatalf("existing service: %d %s", w.Code, w.Body.String())
+	}
+	after, err := policy.LoadAccess(e.proxy.Config().AccessFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after.Services) != len(before.Services) || after.Services["api"].Auth != before.Services["api"].Auth {
+		t.Fatalf("existing service was modified: before=%+v after=%+v", before.Services["api"], after.Services["api"])
+	}
+}
+
+func TestGoogleRefusesWrongPassword(t *testing.T) {
+	e := newEnv(t)
+	enableConsent(t, e)
+
+	// Wrong password on setup.
+	w := e.request("POST", "/google/client", url.Values{
+		"client_id":     {testGoogleClientID},
+		"client_secret": {testGoogleClientSecret},
+		"password":      {"wrong password"},
+	})
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("setup wrong password: %d %s", w.Code, w.Body.String())
+	}
+	access, _ := policy.LoadAccess(e.proxy.Config().AccessFile)
+	if access.GoogleClient != nil {
+		t.Fatalf("google_client written despite wrong password")
+	}
+
+	// Set up properly, then test wrong password on create.
+	e.request("POST", "/google/client", url.Values{
+		"client_id":     {testGoogleClientID},
+		"client_secret": {testGoogleClientSecret},
+		"password":      {password},
+	})
+	w = e.request("POST", "/google/create", url.Values{
+		"label":    {"Adriana"},
+		"service":  {"gmail-adriana-send"},
+		"template": {"gmail-send"},
+		"password": {"wrong password"},
+	})
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("create wrong password: %d %s", w.Code, w.Body.String())
+	}
+	access, _ = policy.LoadAccess(e.proxy.Config().AccessFile)
+	if _, ok := access.Services["gmail-adriana-send"]; ok {
+		t.Fatalf("service written despite wrong password")
+	}
+}
+
+func TestGoogleNewLinkForListedService(t *testing.T) {
+	e := newEnv(t)
+	c := enableConsent(t, e)
+	e.request("POST", "/google/client", url.Values{
+		"client_id":     {testGoogleClientID},
+		"client_secret": {testGoogleClientSecret},
+		"password":      {password},
+	})
+	firstW := e.request("POST", "/google/create", url.Values{
+		"label":    {"Adriana"},
+		"service":  {"gmail-adriana-send"},
+		"template": {"gmail-send"},
+		"password": {password},
+	})
+	if firstW.Code != http.StatusOK {
+		t.Fatalf("create: %d %s", firstW.Code, firstW.Body.String())
+	}
+	firstLink := extractLink(t, firstW.Body.String())
+
+	// Listed on /google.
+	listW := e.request("GET", "/google", nil)
+	if listW.Code != http.StatusOK || !strings.Contains(listW.Body.String(), "gmail-adriana-send") || !strings.Contains(listW.Body.String(), "https://www.googleapis.com/auth/gmail.send") {
+		t.Fatalf("GET /google list: %d %s", listW.Code, listW.Body.String())
+	}
+
+	// Wrong password on New link is refused.
+	badW := e.request("POST", "/google/link", url.Values{
+		"service":  {"gmail-adriana-send"},
+		"label":    {"Adriana"},
+		"password": {"wrong password"},
+	})
+	if badW.Code != http.StatusForbidden {
+		t.Fatalf("new link wrong password: %d %s", badW.Code, badW.Body.String())
+	}
+
+	// New link succeeds with Cache-Control: no-store and produces a fresh link accepted by PagesHandler.
+	newW := e.request("POST", "/google/link", url.Values{
+		"service":  {"gmail-adriana-send"},
+		"label":    {"Adriana"},
+		"password": {password},
+	})
+	if newW.Code != http.StatusOK {
+		t.Fatalf("POST /google/link: %d %s", newW.Code, newW.Body.String())
+	}
+	if got := newW.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", got)
+	}
+	secondLink := extractLink(t, newW.Body.String())
+	if secondLink == firstLink {
+		t.Fatalf("new link repeated previous link %q", secondLink)
+	}
+	parsed, err := url.Parse(secondLink)
+	if err != nil {
+		t.Fatalf("parse link: %v", err)
+	}
+	pageW := httptest.NewRecorder()
+	c.PagesHandler().ServeHTTP(pageW, httptest.NewRequest("GET", parsed.Path, nil))
+	if pageW.Code != http.StatusOK || !strings.Contains(pageW.Body.String(), "Adriana") {
+		t.Fatalf("consent PagesHandler GET %s: %d %s", parsed.Path, pageW.Code, pageW.Body.String())
+	}
+}
+
+// Changing to another Google client must not replace the secret that
+// services made with the earlier client still send with its client ID;
+// saving the same client again rotates its secret in place.
+func TestGoogleClientChangeKeepsEarlierSecret(t *testing.T) {
+	e := newEnv(t)
+	enableConsent(t, e)
+	setClient := func(id, secret string) {
+		t.Helper()
+		w := e.request("POST", "/google/client", url.Values{"client_id": {id}, "client_secret": {secret}, "password": {password}})
+		if w.Code != http.StatusSeeOther {
+			t.Fatalf("set client %s: %d %s", id, w.Code, w.Body.String())
+		}
+	}
+	setClient(testGoogleClientID, testGoogleClientSecret)
+	if w := e.request("POST", "/google/create", url.Values{"label": {"Ada"}, "service": {"gmail-ada"}, "template": {"gmail-send"}, "password": {password}}); w.Code != http.StatusOK {
+		t.Fatalf("create: %d %s", w.Code, w.Body.String())
+	}
+	const otherID, otherSecret = "999-other.apps.googleusercontent.com", "GOCSPX-other-client-secret"
+	setClient(otherID, otherSecret)
+	keys, err := store.Load(e.backend.StorePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	access, err := policy.LoadAccess(e.proxy.Config().AccessFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := googleConnectSecretKey + "_2"
+	if keys[googleConnectSecretKey] != testGoogleClientSecret || keys[second] != otherSecret {
+		t.Fatalf("secrets after change: first kept=%v second stored=%v", keys[googleConnectSecretKey] == testGoogleClientSecret, keys[second] == otherSecret)
+	}
+	if g := access.GoogleClient; g == nil || g.ClientID != otherID || g.ClientSecretKey != second {
+		t.Fatalf("google_client = %+v", access.GoogleClient)
+	}
+	if o := access.Services["gmail-ada"].OAuth2; o.ClientID != testGoogleClientID || o.ClientSecretKey != googleConnectSecretKey {
+		t.Fatalf("earlier service oauth2 = %+v", o)
+	}
+	setClient(otherID, "GOCSPX-rotated")
+	keys, err = store.Load(e.backend.StorePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if keys[second] != "GOCSPX-rotated" || keys[googleConnectSecretKey+"_3"] != "" {
+		t.Fatalf("rotation: second rotated=%v third created=%v", keys[second] == "GOCSPX-rotated", keys[googleConnectSecretKey+"_3"] != "")
+	}
+}

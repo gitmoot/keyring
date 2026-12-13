@@ -5,8 +5,54 @@ import (
 	"fmt"
 	"net/mail"
 	"path/filepath"
+	"regexp"
 	"strings"
+
+	"github.com/gitmoot/keyring/internal/store"
 )
+
+// GoogleClient holds the default Google OAuth client used by the dashboard's
+// "Connect a Google account" page. Services made by that page copy the full
+// oauth2 block, so nothing at runtime reads google_client.
+type GoogleClient struct {
+	ClientID        string `json:"client_id"`
+	ClientSecretKey string `json:"client_secret_key"`
+}
+
+// placeholderClientID matches a complete template value for a client ID field,
+// such as PASTE_YOUR_CLIENT_ID_HERE, YOUR_CLIENT_ID or client_id, or explicit
+// placeholder syntax: <...>, {{...}} or ${...}. Nothing else, so an opaque ID
+// (REPORTING_CLIENT_ID, enter_47f9e2) is never refused.
+var placeholderClientID = regexp.MustCompile(`(?i)^((paste|enter|insert|put|replace)[_-])?(your[_-])?((oauth2?|google)[_-])?client[_-]?id([_-]here)?$|<[^<>]+>|\{\{|\$\{`)
+
+// PlaceholderClientID reports whether id looks like an unfilled template
+// placeholder rather than a real OAuth client ID.
+func PlaceholderClientID(id string) bool {
+	return placeholderClientID.MatchString(id)
+}
+
+// GoogleClientIDProblem returns the message to show if id is not a usable
+// Google OAuth client ID, or "" if it looks valid.
+func GoogleClientIDProblem(id string) string {
+	if id == "" || PlaceholderClientID(id) {
+		return "The OAuth client ID looks like a placeholder. Copy the real one from the provider (Google: Clients > your client > Client ID)."
+	}
+	if strings.TrimSpace(id) != id || strings.ContainsAny(id, " \t\r\n") || !strings.HasSuffix(id, ".apps.googleusercontent.com") || len(id) <= len(".apps.googleusercontent.com") {
+		return "A Google OAuth client ID ends in .apps.googleusercontent.com. Copy it from Google Cloud: Clients > your client > Client ID."
+	}
+	return ""
+}
+
+func (g *GoogleClient) validate() error {
+	if msg := GoogleClientIDProblem(g.ClientID); msg != "" {
+		return fmt.Errorf("google_client client_id: %s", msg)
+	}
+	base, part := store.SplitPart(g.ClientSecretKey)
+	if part != "" || !store.ValidName(base) {
+		return fmt.Errorf("google_client client_secret_key %q must be a valid key name without a .part", g.ClientSecretKey)
+	}
+	return nil
+}
 
 // GoogleAccountNameLimit bounds labels stored in protected renewal history.
 const GoogleAccountNameLimit = 128

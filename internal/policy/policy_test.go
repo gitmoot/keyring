@@ -852,3 +852,57 @@ func TestTestRequestMethod(t *testing.T) {
 		}
 	}
 }
+
+func TestGoogleClientValidation(t *testing.T) {
+	cfg := validConfig()
+	cfg.GoogleClient = &GoogleClient{
+		ClientID:        "123456-abc.apps.googleusercontent.com",
+		ClientSecretKey: "GOOGLE_CONNECT_CLIENT_SECRET",
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("good google_client refused: %v", err)
+	}
+	// An oauth2 service using the same secret key at Google's token URL passes.
+	cfg.Services["gmail-send"] = Service{
+		Base: "https://gmail.googleapis.com",
+		Key:  "GMAIL_SEND_REFRESH_TOKEN",
+		Auth: AuthOAuth2,
+		OAuth2: &OAuth2{
+			TokenURL:        "https://oauth2.googleapis.com/token",
+			ClientID:        "123456-abc.apps.googleusercontent.com",
+			ClientSecretKey: "GOOGLE_CONNECT_CLIENT_SECRET",
+		},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("google_client with matching oauth2 service refused: %v", err)
+	}
+
+	for name, gc := range map[string]*GoogleClient{
+		"bad suffix":       {ClientID: "123456-abc.example.com", ClientSecretKey: "GOOGLE_CONNECT_CLIENT_SECRET"},
+		"suffix only":      {ClientID: ".apps.googleusercontent.com", ClientSecretKey: "GOOGLE_CONNECT_CLIENT_SECRET"},
+		"placeholder":      {ClientID: "<your>.apps.googleusercontent.com", ClientSecretKey: "GOOGLE_CONNECT_CLIENT_SECRET"},
+		"part secret key":  {ClientID: "123456-abc.apps.googleusercontent.com", ClientSecretKey: "GOOGLE_CONNECT_CLIENT_SECRET.1"},
+		"empty secret key": {ClientID: "123456-abc.apps.googleusercontent.com", ClientSecretKey: ""},
+	} {
+		bad := validConfig()
+		bad.GoogleClient = gc
+		if err := bad.Validate(); err == nil {
+			t.Errorf("%s: Validate succeeded, want error", name)
+		}
+	}
+
+	// No service may send google_client's secret key upstream.
+	upstream := validConfig()
+	upstream.GoogleClient = &GoogleClient{
+		ClientID:        "123456-abc.apps.googleusercontent.com",
+		ClientSecretKey: "GOOGLE_CONNECT_CLIENT_SECRET",
+	}
+	upstream.Services["leak"] = Service{
+		Base: "https://api.example.com",
+		Key:  "GOOGLE_CONNECT_CLIENT_SECRET",
+		Auth: AuthBearer,
+	}
+	if err := upstream.Validate(); err == nil {
+		t.Fatal("service sending google_client client_secret_key as Key was allowed")
+	}
+}

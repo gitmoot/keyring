@@ -105,12 +105,11 @@ func (k storeKeys) noteAll(names iter.Seq[string], deleted bool) error {
 // startConsent serves consent links when the rules turn them on: the pages
 // on consent.listen and the API on consent.api_listen. It returns the
 // servers to close, none when consent is off.
-func startConsent(cfg *policy.Config, keys consent.Keys, proxy *server.Handler, audit io.Writer, stderr io.Writer) ([]*http.Server, error) {
+func startConsent(cfg *policy.Config, c *consent.Server, stderr io.Writer) ([]*http.Server, error) {
 	k := cfg.Consent
-	if k == nil {
+	if k == nil || c == nil {
 		return nil, nil
 	}
-	c := consent.New(proxy.Config, keys, audit)
 	var servers []*http.Server
 	for _, l := range []struct {
 		addr, what string
