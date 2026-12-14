@@ -349,18 +349,13 @@ func (b *Backend) finishLinkSignIn(w http.ResponseWriter, r *http.Request, sid s
 		return
 	}
 
-	storeReason, _ := b.storeOAuthRefreshToken(flow.service, flow.key, flow.oauth, body.RefreshToken, body.Scope, func() (string, bool) {
-		if !b.Now().Before(flow.expiresAt) {
-			return "expired", false
-		}
-		return "", true
-	})
+	// Expiry was checked once in consumeLinkFlow: the code is spent now, so a
+	// refresh token already obtained is kept even if the deadline just passed.
+	storeReason, _ := b.storeOAuthRefreshToken(flow.service, flow.key, flow.oauth, body.RefreshToken, body.Scope, nil)
 	if storeReason != "" {
 		status := http.StatusBadGateway
 		if storeReason == "service_changed" {
 			status = http.StatusConflict
-		} else if storeReason == "expired" {
-			status = http.StatusBadRequest
 		}
 		fail(status, storeReason)
 		return

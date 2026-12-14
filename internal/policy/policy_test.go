@@ -994,6 +994,27 @@ func TestMicrosoftClientValidation(t *testing.T) {
 	}
 }
 
+func TestOAuth2CanSignInPublicClients(t *testing.T) {
+	const auth = "https://accounts.example.com/authorize"
+	const device = "https://login.microsoftonline.com/arcana.ventures/oauth2/v2.0/devicecode"
+	for _, c := range []struct {
+		name string
+		o    *OAuth2
+		want bool
+	}{
+		{"confidential", &OAuth2{AuthURL: auth, ClientSecretKey: "S"}, true},
+		{"confidential with device sign-in", &OAuth2{AuthURL: auth, ClientSecretKey: "S", DeviceAuthURL: device}, true},
+		{"secretless, no device sign-in", &OAuth2{AuthURL: auth}, true},
+		{"provider public client", &OAuth2{AuthURL: auth, DeviceAuthURL: device}, false},
+		{"no auth_url", &OAuth2{ClientSecretKey: "S"}, false},
+		{"nil", nil, false},
+	} {
+		if got := c.o.CanSignIn(); got != c.want {
+			t.Errorf("%s: CanSignIn() = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
 func TestOAuth2DeviceAuthURLAndPublicClient(t *testing.T) {
 	// Microsoft public client with no secret validates (and does not trip key-sharing guards).
 	pub := validConfig()

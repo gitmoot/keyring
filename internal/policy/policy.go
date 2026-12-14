@@ -898,9 +898,13 @@ var reservedAuthParams = map[string]bool{
 }
 
 // CanSignIn reports whether a consent link can run the provider sign-in.
-// Public-client (secretless) OAuth2 services use device sign-in instead of
-// consent links, even if an older config still carries auth_url.
-func (o *OAuth2) CanSignIn() bool { return o != nil && o.AuthURL != "" && o.ClientSecretKey != "" }
+// A secretless service with a device_auth_url is a provider public client
+// (the Microsoft page makes these): its sign-in cannot return to the keyring's
+// callback, so it never gets a consent link, even if an older config still
+// carries auth_url. Other secretless clients keep consent links.
+func (o *OAuth2) CanSignIn() bool {
+	return o != nil && o.AuthURL != "" && (o.ClientSecretKey != "" || o.DeviceAuthURL == "")
+}
 
 // CanDeviceSignIn reports whether the dashboard can run RFC 8628 device sign-in.
 func (o *OAuth2) CanDeviceSignIn() bool { return o != nil && o.DeviceAuthURL != "" }
