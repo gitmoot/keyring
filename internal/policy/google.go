@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/mail"
+	"net/url"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -11,19 +12,32 @@ import (
 	"github.com/gitmoot/keyring/internal/store"
 )
 
-// GoogleClient holds the default Google OAuth client used by the dashboard's
-// "Connect a Google account" page. Services made by that page copy the full
-// oauth2 block, so nothing at runtime reads google_client.
-type GoogleClient struct {
+// OAuthClient holds a default OAuth client used by the dashboard's provider
+// connect pages (Google, Microsoft 365). Services made by those pages copy the
+// full oauth2 block, so nothing at runtime reads these fields.
+type OAuthClient struct {
 	ClientID        string `json:"client_id"`
 	ClientSecretKey string `json:"client_secret_key"`
 }
+
+// GoogleClient is the default Google OAuth client stored in access.json.
+type GoogleClient = OAuthClient
+
+// MicrosoftClient is the default Microsoft Entra OAuth client stored in access.json.
+type MicrosoftClient = OAuthClient
 
 // placeholderClientID matches a complete template value for a client ID field,
 // such as PASTE_YOUR_CLIENT_ID_HERE, YOUR_CLIENT_ID or client_id, or explicit
 // placeholder syntax: <...>, {{...}} or ${...}. Nothing else, so an opaque ID
 // (REPORTING_CLIENT_ID, enter_47f9e2) is never refused.
-var placeholderClientID = regexp.MustCompile(`(?i)^((paste|enter|insert|put|replace)[_-])?(your[_-])?((oauth2?|google)[_-])?client[_-]?id([_-]here)?$|<[^<>]+>|\{\{|\$\{`)
+var placeholderClientID = regexp.MustCompile(`(?i)^((paste|enter|insert|put|replace)[_-])?(your[_-])?((oauth2?|google|microsoft)[_-])?client[_-]?id([_-]here)?$|<[^<>]+>|\{\{|\$\{`)
+
+var guidRe = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// IsGUID reports whether s is a standard 8-4-4-4-12 hexadecimal GUID (case-insensitive).
+func IsGUID(s string) bool {
+	return guidRe.MatchString(s)
+}
 
 // PlaceholderClientID reports whether id looks like an unfilled template
 // placeholder rather than a real OAuth client ID.
@@ -43,13 +57,81 @@ func GoogleClientIDProblem(id string) string {
 	return ""
 }
 
-func (g *GoogleClient) validate() error {
-	if msg := GoogleClientIDProblem(g.ClientID); msg != "" {
-		return fmt.Errorf("google_client client_id: %s", msg)
+// MicrosoftClientIDProblem returns the message to show if id is not a usable
+// Microsoft Entra application (client) ID, or "" if it looks valid.
+func MicrosoftClientIDProblem(id string) string {
+	if id == "" || PlaceholderClientID(id) {
+		return "The OAuth client ID looks like a placeholder. Copy the Application (client) ID from the Microsoft Entra admin center."
 	}
-	base, part := store.SplitPart(g.ClientSecretKey)
+	if !IsGUID(id) {
+		return "A Microsoft Entra client ID is a GUID (8-4-4-4-12 hex digits). Copy the Application (client) ID from App registrations."
+	}
+	return ""
+}
+
+// ValidMicrosoftTenant reports whether s is a valid Microsoft Entra tenant
+// segment: a lowercase DNS domain (at least one dot, at most 253 chars), a
+// GUID (8-4-4-4-12 hex, case-insensitive), or "organizations" or "common".
+// Everything else is refused so no path, query or fragment can be smuggled
+// into the authorization or token URL.
+func ValidMicrosoftTenant(s string) bool {
+	if s == "organizations" || s == "common" || IsGUID(s) {
+		return true
+	}
+	if len(s) == 0 || len(s) > 253 || !strings.Contains(s, ".") {
+		return false
+	}
+	for _, label := range strings.Split(s, ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// MicrosoftTenantFromURL extracts the tenant segment from a Microsoft Entra
+// v2.0 authorize or token URL.
+func MicrosoftTenantFromURL(rawURL string) (string, bool) {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Scheme != "https" || u.Host != "login.microsoftonline.com" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", false
+	}
+	parts := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
+	if len(parts) != 4 || parts[1] != "oauth2" || parts[2] != "v2.0" || (parts[3] != "authorize" && parts[3] != "token") {
+		return "", false
+	}
+	if !ValidMicrosoftTenant(parts[0]) {
+		return "", false
+	}
+	return parts[0], true
+}
+
+// IsMicrosoftTokenURL reports whether rawURL is a Microsoft Entra v2.0 token endpoint.
+func IsMicrosoftTokenURL(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Scheme != "https" || u.Host != "login.microsoftonline.com" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	parts := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
+	return len(parts) == 4 && parts[1] == "oauth2" && parts[2] == "v2.0" && parts[3] == "token" && ValidMicrosoftTenant(parts[0])
+}
+
+func (c *OAuthClient) validate(field string, idProblem func(string) string) error {
+	if msg := idProblem(c.ClientID); msg != "" {
+		return fmt.Errorf("%s client_id: %s", field, msg)
+	}
+	base, part := store.SplitPart(c.ClientSecretKey)
 	if part != "" || !store.ValidName(base) {
-		return fmt.Errorf("google_client client_secret_key %q must be a valid key name without a .part", g.ClientSecretKey)
+		return fmt.Errorf("%s client_secret_key %q must be a valid key name without a .part", field, c.ClientSecretKey)
 	}
 	return nil
 }

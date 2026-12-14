@@ -294,7 +294,7 @@ func Register(b *Backend) {
 	registerSeal(b)
 	registerProjects(b)
 	registerActivity(b)
-	registerGoogle(b)
+	registerOAuthProviders(b)
 	registerAccess(b)
 }
 
@@ -1633,8 +1633,13 @@ func clientIDProblem(o *policy.OAuth2) string {
 	if policy.PlaceholderClientID(o.ClientID) {
 		return "The OAuth client ID looks like a placeholder. Copy the real one from the provider (Google: Clients > your client > Client ID)."
 	}
-	if u, err := url.Parse(o.TokenURL); err == nil && (u.Hostname() == "oauth2.googleapis.com" || u.Hostname() == "accounts.google.com") {
-		return policy.GoogleClientIDProblem(o.ClientID)
+	if u, err := url.Parse(o.TokenURL); err == nil {
+		switch u.Hostname() {
+		case "oauth2.googleapis.com", "accounts.google.com":
+			return policy.GoogleClientIDProblem(o.ClientID)
+		case "login.microsoftonline.com":
+			return policy.MicrosoftClientIDProblem(o.ClientID)
+		}
 	}
 	return ""
 }

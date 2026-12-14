@@ -1045,10 +1045,16 @@ func (s *Server) exchange(ctx context.Context, cfg policy.OAuth2, code, verifier
 	}
 	// RFC 6749 section 5.1 permits omission only when the granted scopes
 	// equal those requested. An explicit partial grant must not activate
-	// services that share this credential.
+	// services that share this credential. OpenID Connect meta-scopes
+	// (openid, profile, email, offline_access) may be omitted by providers
+	// like Microsoft Entra even when granted; the refresh token check below
+	// still enforces that offline access actually yielded a refresh token.
 	if body.Scope != nil {
 		granted := strings.Fields(*body.Scope)
 		for _, required := range cfg.Scopes {
+			if oidcOptionalScope(required) {
+				continue
+			}
 			if !slices.Contains(granted, required) {
 				return "", "", errors.New("the provider did not grant all required permissions")
 			}
@@ -1068,6 +1074,15 @@ func (s *Server) exchange(ctx context.Context, cfg policy.OAuth2, code, verifier
 		}
 	}
 	return body.RefreshToken, email, nil
+}
+
+func oidcOptionalScope(scope string) bool {
+	switch scope {
+	case "openid", "profile", "email", "offline_access":
+		return true
+	default:
+		return false
+	}
 }
 
 func usableToken(t string) bool {

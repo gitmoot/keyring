@@ -906,3 +906,91 @@ func TestGoogleClientValidation(t *testing.T) {
 		t.Fatal("service sending google_client client_secret_key as Key was allowed")
 	}
 }
+
+func TestMicrosoftClientValidation(t *testing.T) {
+	cfg := validConfig()
+	cfg.MicrosoftClient = &MicrosoftClient{
+		ClientID:        "12345678-90ab-cdef-1234-567890ABCDEF",
+		ClientSecretKey: "MICROSOFT_CONNECT_CLIENT_SECRET",
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("good microsoft_client refused: %v", err)
+	}
+	// Multi-tenant OAuth2 services using the same secret key at different Microsoft tenant token URLs pass.
+	cfg.Services["msgraph-arcana"] = Service{
+		Base: "https://graph.microsoft.com",
+		Key:  "MSGRAPH_ARCANA_REFRESH_TOKEN",
+		Auth: AuthOAuth2,
+		OAuth2: &OAuth2{
+			TokenURL:        "https://login.microsoftonline.com/arcana.ventures/oauth2/v2.0/token",
+			ClientID:        "12345678-90ab-cdef-1234-567890ABCDEF",
+			ClientSecretKey: "MICROSOFT_CONNECT_CLIENT_SECRET",
+		},
+	}
+	cfg.Services["msgraph-upandrunning"] = Service{
+		Base: "https://graph.microsoft.com",
+		Key:  "MSGRAPH_UPANDRUNNING_REFRESH_TOKEN",
+		Auth: AuthOAuth2,
+		OAuth2: &OAuth2{
+			TokenURL:        "https://login.microsoftonline.com/upandrunningdubai.com/oauth2/v2.0/token",
+			ClientID:        "12345678-90ab-cdef-1234-567890ABCDEF",
+			ClientSecretKey: "MICROSOFT_CONNECT_CLIENT_SECRET",
+		},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("microsoft_client with matching multi-tenant oauth2 services refused: %v", err)
+	}
+
+	for name, mc := range map[string]*MicrosoftClient{
+		"non-GUID":         {ClientID: "not-a-guid", ClientSecretKey: "MICROSOFT_CONNECT_CLIENT_SECRET"},
+		"short GUID":       {ClientID: "12345678-90ab-cdef-1234-567890abcde", ClientSecretKey: "MICROSOFT_CONNECT_CLIENT_SECRET"},
+		"non-hex GUID":     {ClientID: "12345678-90ab-cdef-1234-567890abcdeg", ClientSecretKey: "MICROSOFT_CONNECT_CLIENT_SECRET"},
+		"placeholder":      {ClientID: "<client_id>", ClientSecretKey: "MICROSOFT_CONNECT_CLIENT_SECRET"},
+		"part secret key":  {ClientID: "12345678-90ab-cdef-1234-567890abcdef", ClientSecretKey: "MICROSOFT_CONNECT_CLIENT_SECRET.1"},
+		"empty secret key": {ClientID: "12345678-90ab-cdef-1234-567890abcdef", ClientSecretKey: ""},
+	} {
+		bad := validConfig()
+		bad.MicrosoftClient = mc
+		if err := bad.Validate(); err == nil {
+			t.Errorf("%s: Validate succeeded, want error", name)
+		}
+	}
+
+	// No service may send microsoft_client's secret key upstream as a key, extra header, or to a non-Microsoft token URL.
+	for name, mutate := range map[string]func(*Config){
+		"bearer key": func(c *Config) {
+			c.Services["leak"] = Service{Base: "https://api.example.com", Key: "MICROSOFT_CONNECT_CLIENT_SECRET", Auth: AuthBearer}
+		},
+		"extra header": func(c *Config) {
+			c.Services["leak"] = Service{Base: "https://api.example.com", Key: "OTHER_KEY", Auth: AuthBearer, ExtraHeaders: map[string]string{"X-Secret": "MICROSOFT_CONNECT_CLIENT_SECRET"}}
+		},
+		"non-microsoft token_url": func(c *Config) {
+			c.Services["leak"] = Service{
+				Base: "https://api.example.com",
+				Key:  "LEAK_REFRESH_TOKEN",
+				Auth: AuthOAuth2,
+				OAuth2: &OAuth2{
+					TokenURL:        "https://evil.example.com/oauth2/v2.0/token",
+					ClientID:        "12345678-90ab-cdef-1234-567890abcdef",
+					ClientSecretKey: "MICROSOFT_CONNECT_CLIENT_SECRET",
+				},
+			}
+		},
+		"shared with google_client": func(c *Config) {
+			c.GoogleClient = &GoogleClient{
+				ClientID:        "123456-abc.apps.googleusercontent.com",
+				ClientSecretKey: "MICROSOFT_CONNECT_CLIENT_SECRET",
+			}
+		},
+	} {
+		bad := validConfig()
+		bad.MicrosoftClient = &MicrosoftClient{
+			ClientID:        "12345678-90ab-cdef-1234-567890abcdef",
+			ClientSecretKey: "MICROSOFT_CONNECT_CLIENT_SECRET",
+		}
+		mutate(bad)
+		if err := bad.Validate(); err == nil {
+			t.Errorf("%s: Validate succeeded, want error", name)
+		}
+	}
+}

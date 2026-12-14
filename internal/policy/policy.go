@@ -255,6 +255,10 @@ type AccessList struct {
 	// GoogleClient holds the default Google OAuth client for the dashboard's
 	// "Connect a Google account" page (#263). Nothing at runtime reads it.
 	GoogleClient *GoogleClient `json:"google_client,omitempty"`
+	// MicrosoftClient holds the default Microsoft Entra OAuth client for the
+	// dashboard's "Connect a Microsoft 365 account" page (#267). Nothing at
+	// runtime reads it.
+	MicrosoftClient *MicrosoftClient `json:"microsoft_client,omitempty"`
 }
 
 func (a AccessList) googleClientSecretKey() string {
@@ -262,6 +266,13 @@ func (a AccessList) googleClientSecretKey() string {
 		return ""
 	}
 	return a.GoogleClient.ClientSecretKey
+}
+
+func (a AccessList) microsoftClientSecretKey() string {
+	if a.MicrosoftClient == nil {
+		return ""
+	}
+	return a.MicrosoftClient.ClientSecretKey
 }
 
 // Project groups services that belong to one client or engagement. Pausing it,
@@ -1380,11 +1391,16 @@ func (c *Config) Validate() error {
 		c.Services[name] = svc
 	}
 	if c.GoogleClient != nil {
-		if err := c.GoogleClient.validate(); err != nil {
+		if err := c.GoogleClient.validate("google_client", GoogleClientIDProblem); err != nil {
 			return err
 		}
 	}
-	if err := checkKeySharing(c.Services, c.NotifyTokenKey(), c.googleClientSecretKey()); err != nil {
+	if c.MicrosoftClient != nil {
+		if err := c.MicrosoftClient.validate("microsoft_client", MicrosoftClientIDProblem); err != nil {
+			return err
+		}
+	}
+	if err := checkKeySharing(c.Services, c.NotifyTokenKey(), c.googleClientSecretKey(), c.microsoftClientSecretKey()); err != nil {
 		return err
 	}
 	// Every mainnet signature notifies the owner (#187): a mainnet service
@@ -2017,12 +2033,12 @@ func (a AccessList) CheckKeySharing(name string, svc Service, notifyToken string
 		services = map[string]Service{}
 	}
 	services[name] = svc
-	return checkKeySharing(services, notifyToken, a.googleClientSecretKey())
+	return checkKeySharing(services, notifyToken, a.googleClientSecretKey(), a.microsoftClientSecretKey())
 }
 
 // checkKeySharing refuses keys that services may not share; see
 // CheckKeySharing.
-func checkKeySharing(services map[string]Service, notifyToken, googleSecret string) error {
+func checkKeySharing(services map[string]Service, notifyToken, googleSecret, microsoftSecret string) error {
 	for poolName, pool := range services {
 		if !pool.KeyPool {
 			continue
@@ -2097,10 +2113,13 @@ func checkKeySharing(services map[string]Service, notifyToken, googleSecret stri
 			if secret != "" && (svc.Key == secret || svc.OAuth2 == nil && slices.Contains(svc.KeyNames(), secret)) {
 				return errors.New("an oauth2 client secret cannot be a service's key")
 			}
-			if secret != "" && svc.OAuth2 != nil && svc.OAuth2.ClientSecretKey == secret && svc.OAuth2.TokenURL != oauth.OAuth2.TokenURL {
+			if secret != "" && svc.OAuth2 != nil && svc.OAuth2.ClientSecretKey == secret && svc.OAuth2.TokenURL != oauth.OAuth2.TokenURL && !(IsMicrosoftTokenURL(svc.OAuth2.TokenURL) && IsMicrosoftTokenURL(oauth.OAuth2.TokenURL)) {
 				return errors.New("an oauth2 client secret can be shared only by services with the same token_url")
 			}
 		}
+	}
+	if googleSecret != "" && microsoftSecret != "" && googleSecret == microsoftSecret {
+		return fmt.Errorf("google_client and microsoft_client cannot share client_secret_key %s", googleSecret)
 	}
 	if googleSecret != "" {
 		// The default Google OAuth client secret must never be sent upstream
@@ -2117,6 +2136,24 @@ func checkKeySharing(services map[string]Service, notifyToken, googleSecret stri
 			}
 			if svc.OAuth2 != nil && svc.OAuth2.ClientSecretKey == googleSecret && svc.OAuth2.TokenURL != "https://oauth2.googleapis.com/token" {
 				return fmt.Errorf("service %s: google_client client_secret_key %s can be shared only by services with Google's token_url", name, googleSecret)
+			}
+		}
+	}
+	if microsoftSecret != "" {
+		// The default Microsoft OAuth client secret must never be sent upstream
+		// as a service's key or extra header, nor to a non-Microsoft token URL.
+		for _, name := range slices.Sorted(maps.Keys(services)) {
+			svc := services[name]
+			if base, _ := store.SplitPart(svc.Key); svc.Key == microsoftSecret || base == microsoftSecret {
+				return fmt.Errorf("service %s: microsoft_client client_secret_key %s cannot be a service's key", name, microsoftSecret)
+			}
+			for _, k := range svc.ExtraHeaders {
+				if base, _ := store.SplitPart(k); k == microsoftSecret || base == microsoftSecret {
+					return fmt.Errorf("service %s: microsoft_client client_secret_key %s cannot be sent upstream", name, microsoftSecret)
+				}
+			}
+			if svc.OAuth2 != nil && svc.OAuth2.ClientSecretKey == microsoftSecret && !IsMicrosoftTokenURL(svc.OAuth2.TokenURL) {
+				return fmt.Errorf("service %s: microsoft_client client_secret_key %s can be shared only by services with Microsoft's token_url", name, microsoftSecret)
 			}
 		}
 	}

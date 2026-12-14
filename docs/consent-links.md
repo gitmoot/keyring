@@ -63,3 +63,27 @@ Submitting adds the service and returns a one-time link valid for one hour (serv
 - **Testing mode expiry:** if the Google OAuth consent screen is left in *Testing*, Google expires refresh tokens after 7 days. Publish it to *In production* so tokens keep working.
 - **Unverified app screen:** Gmail and Calendar scopes on an app Google has not verified show Google's "unverified app" warning; the person can continue via *Advanced*.
 - **Google Workspace:** a Workspace administrator can block unverified or third-party OAuth apps for accounts in their domain; those accounts need the app allowlisted by their admin.
+
+## From the dashboard: Connect a Microsoft 365 account
+
+When `consent` is enabled in `rules.json`, the dashboard's **Microsoft 365** page (`/microsoft`) lets the owner register a multi-tenant Microsoft Entra app once and then add per-account Microsoft Graph services and one-time sign-in links.
+
+**First-time setup:**
+1. In the Microsoft Entra admin center, open *App registrations* > *New registration*.
+2. Set the supported account type to *Accounts in any organizational directory (multitenant)*, platform *Web*, and redirect URI to the exact `<consent public_url>/callback` shown on `/microsoft`.
+3. If the portal refuses an `http://127.0.0.1` redirect URI for Web (for local tests), add it in the app's *Manifest* under `redirectUris` (or `web.redirectUris`).
+4. Under *API permissions*, add *Microsoft Graph* > *Delegated permissions* for the template you will use (`Files.Read.All`, `Sites.Read.All`, `Mail.Read`, `User.Read`, `offline_access`).
+5. Under *Certificates & secrets* > *New client secret*, copy the secret's *Value* (not its Secret ID).
+6. Paste the Application (client) ID (a GUID) and secret value into `/microsoft`. The secret is stored under `MICROSOFT_CONNECT_CLIENT_SECRET` and the client settings are saved as `microsoft_client` in `access.json`. Changing to a different client later allocates `MICROSOFT_CONNECT_CLIENT_SECRET_2`, ... so services made earlier keep their client, secret, and listing.
+
+**Tenant field and templates:** pick the person's name, the **Tenant** (an organisation's DNS domain such as `arcana.ventures`, a tenant GUID, `organizations`, or `common`), a new service name (refresh token stored under `<SERVICE>_REFRESH_TOKEN`), and one of the fixed templates:
+- **Files and sites, read only** (`Files.Read.All`, `Sites.Read.All`, `User.Read`, `offline_access`, test `/v1.0/me`)
+- **Mail, read only** (`Mail.Read`, `User.Read`, `offline_access`, test `/v1.0/me`)
+
+Submitting adds the service with `https://login.microsoftonline.com/<tenant>/oauth2/v2.0/authorize`, `https://login.microsoftonline.com/<tenant>/oauth2/v2.0/token`, and `prompt=select_account`, and returns a one-time link valid for one hour (`Cache-Control: no-store`). Listed services show their tenant and have a **New link** button for reconnecting.
+
+**Admin consent, guests and limits to know:**
+- **Admin consent:** if an organisation requires admin approval for outside apps, its admin opens `https://login.microsoftonline.com/<tenant>/adminconsent?client_id=<client id>` (shown on `/microsoft` with the real client ID and tenant once a service exists).
+- **Guest accounts:** Microsoft Graph tokens must come from the resource tenant, not the guest's home tenant. Enter the resource tenant's domain in the **Tenant** field.
+- **Conditional Access:** the initial token exchange and every subsequent refresh come from the keyring machine's network, so Conditional Access policies that restrict IP addresses or require compliant devices must allow it.
+- **Refresh token lifetime (~90 days):** the keyring does not store rotated refresh tokens; when Microsoft Entra expires the stored refresh token (typically after ~90 days of inactivity or max lifetime), reconnect the account with **New link** on `/microsoft`.
