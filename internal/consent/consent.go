@@ -320,7 +320,9 @@ func apiError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 
-func validLabel(s string) bool {
+// ValidLabel reports whether s is accepted as a consent-link label: at most
+// 100 runes without ASCII control characters.
+func ValidLabel(s string) bool {
 	if utf8.RuneCountInString(s) > maxLabel {
 		return false
 	}
@@ -363,7 +365,7 @@ func (s *Server) newLink(service, label string, ttl time.Duration, binding *work
 	} else if ttl < time.Minute || ttl > MaxLinkTTL {
 		return "", time.Time{}, ErrBadTTL
 	}
-	if !validLabel(label) {
+	if !ValidLabel(label) {
 		return "", time.Time{}, ErrBadLabel
 	}
 	id := randomToken()

@@ -1194,6 +1194,24 @@ func TestNewLink(t *testing.T) {
 	if _, _, err := e.s.NewLink("nolink", "Adriana", time.Hour); err != ErrNotLinkable {
 		t.Fatalf("non-linkable service err = %v, want %v", err, ErrNotLinkable)
 	}
+	// Legacy secretless public-client service (auth_url + device_auth_url, no client_secret_key)
+	// must not be linkable.
+	e.cfg.Services["ms-public-legacy"] = policy.Service{
+		Base: "https://graph.microsoft.com",
+		Key:  "MS_PUBLIC_REFRESH",
+		Auth: policy.AuthOAuth2,
+		OAuth2: &policy.OAuth2{
+			TokenURL:      e.prov.srv.URL + "/token",
+			ClientID:      "14d82eec-204b-4c2f-b7e8-296a70dab67e",
+			AuthURL:       "https://login.microsoftonline.com/arcana.ventures/oauth2/v2.0/authorize",
+			DeviceAuthURL: "https://login.microsoftonline.com/arcana.ventures/oauth2/v2.0/devicecode",
+			AuthParams:    map[string]string{"prompt": "select_account"},
+			Scopes:        []string{"https://graph.microsoft.com/User.Read", "offline_access"},
+		},
+	}
+	if _, _, err := e.s.NewLink("ms-public-legacy", "Adriana", time.Hour); err != ErrNotLinkable {
+		t.Fatalf("secretless service with auth_url err = %v, want %v", err, ErrNotLinkable)
+	}
 	for i := range maxPending {
 		if _, _, err := e.s.NewLink("gmail-adriana-send", "Adriana", time.Hour); err != nil {
 			t.Fatalf("fill link %d: %v", i, err)
@@ -1207,11 +1225,11 @@ func TestNewLink(t *testing.T) {
 func TestValidLabelCountsRunes(t *testing.T) {
 	// 100 multi-byte runes (200 bytes) must be accepted; 101 runes must be refused.
 	okLabel := strings.Repeat("é", maxLabel)
-	if !validLabel(okLabel) {
-		t.Fatalf("validLabel(%d runes / %d bytes) = false, want true", maxLabel, len(okLabel))
+	if !ValidLabel(okLabel) {
+		t.Fatalf("ValidLabel(%d runes / %d bytes) = false, want true", maxLabel, len(okLabel))
 	}
 	tooLong := strings.Repeat("é", maxLabel+1)
-	if validLabel(tooLong) {
-		t.Fatalf("validLabel(%d runes) = true, want false", maxLabel+1)
+	if ValidLabel(tooLong) {
+		t.Fatalf("ValidLabel(%d runes) = true, want false", maxLabel+1)
 	}
 }

@@ -274,6 +274,43 @@ func TestGoogleRefusesWrongPassword(t *testing.T) {
 	}
 }
 
+func TestGoogleCreateBadLabelCreatesNoService(t *testing.T) {
+	e := newEnv(t)
+	enableConsent(t, e)
+	e.request("POST", "/google/client", url.Values{
+		"client_id":     {testGoogleClientID},
+		"client_secret": {testGoogleClientSecret},
+		"password":      {password},
+	})
+
+	cases := []struct {
+		name    string
+		service string
+		label   string
+	}{
+		{"too long", "gmail-long-label", strings.Repeat("a", 101)},
+		{"control char", "gmail-ctrl-label", "Adriana\x00Evil"},
+	}
+	for _, tc := range cases {
+		w := e.request("POST", "/google/create", url.Values{
+			"label":    {tc.label},
+			"service":  {tc.service},
+			"template": {"gmail-send"},
+			"password": {password},
+		})
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("%s: POST /google/create = %d, want 400:\n%s", tc.name, w.Code, w.Body.String())
+		}
+		access, err := policy.LoadAccess(e.proxy.Config().AccessFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := access.Services[tc.service]; ok {
+			t.Fatalf("%s: service %s was created despite invalid label", tc.name, tc.service)
+		}
+	}
+}
+
 func TestGoogleNewLinkForListedService(t *testing.T) {
 	e := newEnv(t)
 	c := enableConsent(t, e)

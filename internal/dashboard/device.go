@@ -371,6 +371,65 @@ func (b *Backend) startDeviceSignIn(w http.ResponseWriter, r *http.Request, sid 
 	})
 }
 
+// storeOAuthRefreshToken validates a token response from an interactive sign-in
+// (device code or PKCE link) and commits the refresh token to the store if the
+// service is unchanged. beforeCommit, if non-nil, runs under b.Mu right before
+// CommitStore; returning ok=false aborts silently when reason=="" or fails with
+// reason otherwise.
+func (b *Backend) storeOAuthRefreshToken(
+	service, key string,
+	oauth policy.OAuth2,
+	refreshToken string,
+	grantedScope *string,
+	beforeCommit func() (reason string, ok bool),
+) (reason string, aborted bool) {
+	if !policy.GrantedScopesCover(oauth.Scopes, grantedScope) {
+		return "scope_missing", false
+	}
+	if !policy.UsableOAuthToken(refreshToken) {
+		return "no_refresh_token", false
+	}
+	if err := policy.RefuseStoredKeys(refreshToken); err != nil {
+		return "token_refused", false
+	}
+
+	b.Mu.Lock()
+	if beforeCommit != nil {
+		if r, ok := beforeCommit(); !ok {
+			b.Mu.Unlock()
+			if r == "" {
+				return "", true
+			}
+			return r, false
+		}
+	}
+	err := CommitStore(b.Proxy, b.StorePath, StoreChange{
+		Edit: func(cfg *policy.Config, keys map[string]string) error {
+			cur, ok := cfg.Services[service]
+			if !ok || cur.Auth != policy.AuthOAuth2 || cur.Key != key || !cur.OAuth2.Equal(&oauth) {
+				return errServiceChanged
+			}
+			keys[key] = refreshToken
+			if err := b.Proxy.CheckStoredKeyChange(cfg.AccessList, keys); err != nil {
+				return errRefused
+			}
+			return nil
+		},
+	})
+	if err == nil {
+		_ = NoteKeyChange(b.MetaPath, key, false, b.Now())
+	}
+	b.Mu.Unlock()
+
+	if err != nil {
+		if errors.Is(err, errServiceChanged) {
+			return "service_changed", false
+		}
+		return "store", false
+	}
+	return "", false
+}
+
 func (b *Backend) pollDeviceFlow(ctx context.Context, flow *deviceFlow, deviceCode string, interval time.Duration) {
 	defer close(flow.done)
 	defer flow.cancel()
@@ -481,49 +540,20 @@ func (b *Backend) pollDeviceFlow(ctx context.Context, flow *deviceFlow, deviceCo
 			fail("invalid_json")
 			return
 		}
-		if !policy.GrantedScopesCover(flow.oauth.Scopes, body.Scope) {
-			fail("scope_missing")
-			return
-		}
-		if !policy.UsableOAuthToken(body.RefreshToken) {
-			fail("no_refresh_token")
-			return
-		}
-
-		b.Mu.Lock()
-		if !b.isCurrentDeviceFlow(flow) {
-			b.Mu.Unlock()
-			return
-		}
-		if !b.Now().Before(flow.expiresAt) {
-			b.Mu.Unlock()
-			fail("expired_token")
-			return
-		}
-		err = CommitStore(b.Proxy, b.StorePath, StoreChange{
-			Edit: func(cfg *policy.Config, keys map[string]string) error {
-				cur, ok := cfg.Services[flow.service]
-				if !ok || cur.Auth != policy.AuthOAuth2 || cur.Key != flow.key || !cur.OAuth2.Equal(&flow.oauth) {
-					return errServiceChanged
-				}
-				keys[flow.key] = body.RefreshToken
-				if err := b.Proxy.CheckStoredKeyChange(cfg.AccessList, keys); err != nil {
-					return errRefused
-				}
-				return nil
-			},
-		})
-		if err == nil {
-			_ = NoteKeyChange(b.MetaPath, flow.key, false, b.Now())
-		}
-		b.Mu.Unlock()
-
-		if err != nil {
-			if errors.Is(err, errServiceChanged) {
-				fail("service_changed")
-			} else {
-				fail("store")
+		reason, aborted := b.storeOAuthRefreshToken(flow.service, flow.key, flow.oauth, body.RefreshToken, body.Scope, func() (string, bool) {
+			if !b.isCurrentDeviceFlow(flow) {
+				return "", false
 			}
+			if !b.Now().Before(flow.expiresAt) {
+				return "expired_token", false
+			}
+			return "", true
+		})
+		if aborted {
+			return
+		}
+		if reason != "" {
+			fail(reason)
 			return
 		}
 		if b.finishDeviceFlow(flow, deviceFlowConnected, "") {
