@@ -355,7 +355,7 @@ func (h *Handler) fetchGoogleToken(ctx context.Context, a policy.GoogleAccount, 
 		token = strings.TrimSpace(stdout.buf.String())
 	}
 	trace.Enter(gcloudexec.RenewalValidation)
-	if !usableAccessToken(token) {
+	if !policy.UsableOAuthToken(token) {
 		return "", 0, googleFailure("unknown", "command", "unusable_token_output")
 	}
 	// print-access-token may return a previously cached token. Never invent

@@ -138,7 +138,7 @@ First failure: {{.FirstFailure.UTC.Format "2006-01-02T15:04:05Z"}}; last failure
 
 {{define "key"}}{{template "top" .}}
 {{if eq .Notice "uploaded"}}<p class="notice">Key file stored{{with .Meta.Kind}}: {{.}}{{end}}{{with .Meta.Fingerprint}}, fingerprint {{.}}{{end}}. Connect it to a service below.</p>{{else if eq .Notice "added"}}<p class="notice">Key added{{with .NoticeFingerprint}} · master key fingerprint <code>{{.}}</code> (compare with your wallet){{end}}.</p>{{else if eq .Notice "replaced"}}<p class="notice">Key replaced{{with .NoticeFingerprint}} · master key fingerprint <code>{{.}}</code> (compare with your wallet){{end}}.</p>{{else if eq .Notice "connected"}}<p class="notice">Connected. Give agents access under Agents.</p>{{else if eq .Notice "renamed"}}<p class="notice">Key renamed. Services that used it now use the new name.</p>{{else if eq .Notice "value-added"}}<p class="notice">Value added, last in the list.</p>{{else if eq .Notice "value-labelled"}}<p class="notice">Label saved.</p>{{else if eq .Notice "value-moved"}}<p class="notice">Order saved. A key pool tries the values in this order.</p>{{else if eq .Notice "value-renamed"}}<p class="notice">Value renamed. Services that used it now use the new name.</p>{{else if eq .Notice "value-removed"}}<p class="notice">Value removed.</p>{{else if .Notice}}<p class="notice">Key {{.Notice}}.</p>{{end}}
-{{if eq .Error "password"}}<p class="error">Enter your dashboard password to do that.</p>{{else if eq .Error "part"}}<p class="error">Pick the value to replace.</p>{{else if eq .Error "value"}}<p class="error">Paste the new value, on one line.</p>{{else if eq .Error "value-control"}}<p class="error">The value has a line break or control character inside it, so it was not saved. Paste only the key itself.</p>{{else if eq .Error "in-use"}}<p class="error">Agents still use this key. Tick the box to delete it anyway.</p>{{else if eq .Error "no-test"}}<p class="error">No service using this key has a test request.</p>{{else if eq .Error "no-value"}}<p class="error">This key has no stored value.</p>{{else if eq .Error "changed"}}<p class="error">The key's values or the service changed during the test, so its result was not kept. Run it again.</p>{{end}}
+{{if eq .Error "password"}}<p class="error">Enter your dashboard password to do that.</p>{{else if eq .Error "part"}}<p class="error">Pick the value to replace.</p>{{else if eq .Error "value"}}<p class="error">Paste the new value, on one line.</p>{{else if eq .Error "value-control"}}<p class="error">The value has a line break or control character inside it, so it was not saved. Paste only the key itself.</p>{{else if eq .Error "in-use"}}<p class="error">Agents still use this key. Tick the box to delete it anyway.</p>{{else if eq .Error "oauth-client"}}<p class="error">This key is the secret of an OAuth client. Change or remove that client before deleting it.</p>{{else if eq .Error "no-test"}}<p class="error">No service using this key has a test request.</p>{{else if eq .Error "no-value"}}<p class="error">This key has no stored value.</p>{{else if eq .Error "changed"}}<p class="error">The key's values or the service changed during the test, so its result was not kept. Run it again.</p>{{end}}
 {{with .EditError}}<p class="error">{{.}}</p>{{end}}
 {{if eq .Error "never-shown"}}<p class="error">{{if .NoticeToken}}The signature notice token is never shown, not even here. To change it, replace it here and in the relay's --notify-token-file.{{else}}A Bitcoin key is never shown, not even here. Keep your own backup of it.{{end}}</p>{{end}}
 {{if eq .Error "notice-token"}}<p class="error">This key is used for signature notices (notify.token_key in the rules file); change the notice setting first. Here it can only be replaced.</p>{{end}}
@@ -615,17 +615,17 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 {{template "password" .}}
 <div class="actions"><button>Use Microsoft's public client (Graph Command Line Tools)</button></div>
 </form>
-<p><strong>Or paste your own Entra app:</strong></p>
+{{if .ConsentOn}}<p><strong>Or paste your own Entra app:</strong></p>
 <ol>
 <li>In the Entra admin center, open <em>App registrations</em> &gt; <em>New registration</em>. Choose account type <em>Accounts in any organizational directory (multitenant)</em>, platform <em>Web</em>{{with .RedirectURI}}, and redirect URI <code class="mono">{{.}}</code>{{end}}.</li>
 <li>If the portal refuses an <code>http://127.0.0.1</code> redirect URI for Web, add it in the app's <em>Manifest</em> under <code>redirectUris</code> (or <code>web.redirectUris</code>).</li>
 <li>Under <em>API permissions</em>, add <em>Microsoft Graph</em>, <em>Delegated</em>, and the template's permissions.</li>
 <li>Under <em>Certificates &amp; secrets</em> &gt; <em>New client secret</em>, paste its <em>Value</em>, not its ID.</li>
 <li>If an organisation must approve outside apps, its admin opens <code class="mono">https://login.microsoftonline.com/&lt;tenant&gt;/adminconsent?client_id=&lt;client id&gt;</code>; after approving, they can close the page that follows (Entra sends them to <code>/callback</code> with <code>admin_consent=True</code> and no code, which shows an error page).</li>
-</ol>
+</ol>{{end}}
 {{end}}
 {{if eq .Provider.ID "google"}}{{with .ClientError}}<p class="error">{{.}}</p>{{end}}{{end}}
-<form method="post" action="/{{.Provider.ID}}/client">{{template "oauthclientfields" .}}</form>
+{{if .ConsentOn}}<form method="post" action="/{{.Provider.ID}}/client">{{template "oauthclientfields" .}}</form>{{end}}
 </div>
 {{else}}
 <div class="card">
@@ -673,7 +673,7 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 {{template "password" .}}
 <div class="actions"><button>Use Microsoft's public client (Graph Command Line Tools)</button></div>
 </form>{{end}}
-<form method="post" action="/{{.Provider.ID}}/client">{{template "oauthclientfields" .}}</form>
+{{if .ConsentOn}}<form method="post" action="/{{.Provider.ID}}/client">{{template "oauthclientfields" .}}</form>{{end}}
 </details>
 {{end}}
 {{end}}

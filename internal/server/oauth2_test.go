@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -354,13 +355,92 @@ func TestOAuthNeverSendsABitcoinKey(t *testing.T) {
 	if _, err := h.WorkspaceIdentity(ctx, workspace.Selection{Service: svc, Refresh: bitcointest.WIF, Secret: testSecret}); err == nil {
 		t.Fatal("a Workspace account's Bitcoin refresh token was used")
 	}
-	if _, err := h.accessToken(ctx, svc, testRefresh, bitcointest.Master); !errors.Is(err, errOAuthRejected) || !strings.Contains(err.Error(), policy.ErrBitcoinKeyRefused.Error()) {
+	if _, _, err := h.accessToken(ctx, "", svc, testRefresh, bitcointest.Master); !errors.Is(err, errOAuthRejected) || !strings.Contains(err.Error(), policy.ErrBitcoinKeyRefused.Error()) {
 		t.Fatalf("a Bitcoin client secret: %v", err)
 	}
 	if n := te.calls.Load(); n != 0 {
 		t.Fatalf("the token endpoint got %d requests carrying a Bitcoin key", n)
 	}
-	if _, err := h.accessToken(ctx, svc, testRefresh, testSecret); err != nil || te.calls.Load() != 1 {
+	if _, _, err := h.accessToken(ctx, "", svc, testRefresh, testSecret); err != nil || te.calls.Load() != 1 {
 		t.Fatalf("an ordinary refresh: %v after %d requests", err, te.calls.Load())
+	}
+}
+
+func TestOAuth2RotatedRefreshTokenStoredAndServed(t *testing.T) {
+	up, lastAuth := upstream(t)
+	var tokenCalls atomic.Int32
+	var nextRefresh atomic.Value
+	nextRefresh.Store("rotated-refresh-token-2")
+	te := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tokenCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  "access-token-rotated",
+			"refresh_token": nextRefresh.Load().(string),
+			"token_type":    "Bearer",
+			"expires_in":    3600,
+		})
+	}))
+	t.Cleanup(te.Close)
+
+	h, audit, _ := newOAuthHandler(t, up.URL, te.URL, policy.Access{Paths: []string{"/"}})
+	var savedOld, savedNew string
+	h.SetOAuthRefreshSaver(func(service, keyName string, expected policy.OAuth2, oldToken, newToken string) (bool, error) {
+		savedOld, savedNew = oldToken, newToken
+		h.Swap(h.Config(), map[string]string{keyName: newToken, "CLIENT_SECRET": testSecret})
+		return true, nil
+	})
+
+	if w := call(h, "GET", "/api/v1/ok", testToken, nil); w.Code != http.StatusOK {
+		t.Fatalf("first call with rotated refresh token: %d %s", w.Code, w.Body)
+	}
+	if savedOld != testRefresh || savedNew != "rotated-refresh-token-2" {
+		t.Fatalf("saver called with old=%q new=%q", savedOld, savedNew)
+	}
+	if got := authOf(lastAuth.last(t)); got != "Bearer access-token-rotated" {
+		t.Fatalf("upstream auth = %q", got)
+	}
+	// Second call hits the cache seeded under the rotated refresh token (no second refresh).
+	if w := call(h, "GET", "/api/v1/ok", testToken, nil); w.Code != http.StatusOK {
+		t.Fatalf("second call after rotation: %d %s", w.Code, w.Body)
+	}
+	if tokenCalls.Load() != 1 {
+		t.Fatalf("token endpoint called %d times, want 1", tokenCalls.Load())
+	}
+	if strings.Contains(audit.String(), "rotated-refresh-token-2") || strings.Contains(audit.String(), "access-token-rotated") {
+		t.Fatalf("audit log leaked token material: %s", audit.String())
+	}
+
+	// Failed save keeps serving with the new access token and logs an audit line without leaking tokens.
+	h2, audit2, _ := newOAuthHandler(t, up.URL, te.URL, policy.Access{Paths: []string{"/"}})
+	h2.SetOAuthRefreshSaver(func(service, keyName string, expected policy.OAuth2, oldToken, newToken string) (bool, error) {
+		return false, errors.New("disk full")
+	})
+	if w2 := call(h2, "GET", "/api/v1/ok", testToken, nil); w2.Code != http.StatusOK {
+		t.Fatalf("call when save fails = %d %s, want 200", w2.Code, w2.Body)
+	}
+	if !strings.Contains(audit2.String(), "oauth2 rotated refresh token save failed") {
+		t.Fatalf("audit missing failed-save note: %s", audit2.String())
+	}
+	if strings.Contains(audit2.String(), "rotated-refresh-token-2") {
+		t.Fatalf("audit leaked rotated token on save failure: %s", audit2.String())
+	}
+
+	// Refused key (Bitcoin key) is never passed to saver and never logged.
+	nextRefresh.Store(bitcointest.WIF)
+	h3, audit3, _ := newOAuthHandler(t, up.URL, te.URL, policy.Access{Paths: []string{"/"}})
+	var saverCalled bool
+	h3.SetOAuthRefreshSaver(func(service, keyName string, expected policy.OAuth2, oldToken, newToken string) (bool, error) {
+		saverCalled = true
+		return true, nil
+	})
+	if w3 := call(h3, "GET", "/api/v1/ok", testToken, nil); w3.Code != http.StatusOK {
+		t.Fatalf("call when rotated token refused = %d %s, want 200", w3.Code, w3.Body)
+	}
+	if saverCalled {
+		t.Fatal("saver was called with a token that policy.RefuseStoredKeys refuses")
+	}
+	if strings.Contains(audit3.String(), bitcointest.WIF) {
+		t.Fatalf("audit leaked refused token: %s", audit3.String())
 	}
 }

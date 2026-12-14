@@ -470,7 +470,8 @@ func TestMicrosoftCreateReadWritePublicService(t *testing.T) {
 	}
 	if svc.OAuth2 == nil ||
 		svc.OAuth2.DeviceAuthURL != "https://login.microsoftonline.com/arcana.ventures/oauth2/v2.0/devicecode" ||
-		svc.OAuth2.AuthURL != "https://login.microsoftonline.com/arcana.ventures/oauth2/v2.0/authorize" ||
+		svc.OAuth2.AuthURL != "" ||
+		len(svc.OAuth2.AuthParams) != 0 ||
 		svc.OAuth2.TokenURL != "https://login.microsoftonline.com/arcana.ventures/oauth2/v2.0/token" ||
 		svc.OAuth2.ClientID != microsoftPublicClientID ||
 		svc.OAuth2.ClientSecretKey != "" ||
@@ -806,8 +807,11 @@ func TestMicrosoftDeviceFlowServiceChangedDuringPolling(t *testing.T) {
 		t.Fatalf("refresh token stored despite service oauth2 changing during polling")
 	}
 	listW := e.request("GET", "/microsoft", nil)
-	if !strings.Contains(listW.Body.String(), "Sign-in failed: service_changed") {
-		t.Fatalf("GET /microsoft missing service_changed status:\n%s", listW.Body.String())
+	if strings.Contains(listW.Body.String(), "Sign-in failed: service_changed") || !strings.Contains(listW.Body.String(), "Waiting for sign-in") {
+		t.Fatalf("GET /microsoft should drop stale service_changed entry and show Waiting for sign-in:\n%s", listW.Body.String())
+	}
+	if !strings.Contains(e.audit.String(), `"reason":"service_changed"`) {
+		t.Fatalf("audit missing service_changed reason: %s", e.audit.String())
 	}
 }
 
@@ -837,7 +841,7 @@ func TestMicrosoftDeviceFlowEvilVerificationURI(t *testing.T) {
 	if strings.Contains(body, "evil.example") || strings.Contains(body, "EVIL-1234") {
 		t.Fatalf("evil verification_uri or user_code shown in response:\n%s", body)
 	}
-	if _, ok := e.backend.deviceFlowSnapshot("msgraph-arcana"); ok {
+	if _, ok := e.backend.deviceFlowSnapshot("msgraph-arcana", e.proxy.Config().Services["msgraph-arcana"], false); ok {
 		t.Fatalf("device flow registered despite evil verification_uri")
 	}
 }
@@ -862,7 +866,113 @@ func TestMicrosoftDeviceFlowWrongPassword(t *testing.T) {
 	if hits.Load() != 0 {
 		t.Fatalf("outbound devicecode request made despite wrong password (%d hits)", hits.Load())
 	}
-	if _, ok := e.backend.deviceFlowSnapshot("msgraph-arcana"); ok {
+	if _, ok := e.backend.deviceFlowSnapshot("msgraph-arcana", e.proxy.Config().Services["msgraph-arcana"], false); ok {
 		t.Fatalf("device flow registered despite wrong password")
+	}
+}
+
+func TestMicrosoftStatusClearsConnectedAfterKeyDeleted(t *testing.T) {
+	e := newEnv(t)
+	setupPublicMicrosoftService(t, e)
+	e.backend.deviceSleep = func(context.Context, time.Duration) error { return nil }
+
+	attachFakeEntra(t, e, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/arcana.ventures/oauth2/v2.0/devicecode":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"device_code":      "dev-code-clear",
+				"user_code":        "CLR-1234",
+				"verification_uri": "https://microsoft.com/devicelogin",
+				"expires_in":       900,
+				"interval":         5,
+			})
+		case "/arcana.ventures/oauth2/v2.0/token":
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"refresh_token": "ms-refresh-clear-1",
+				"scope":         "https://graph.microsoft.com/Files.ReadWrite.All https://graph.microsoft.com/Sites.ReadWrite.All https://graph.microsoft.com/User.Read",
+			})
+		}
+	}))
+
+	if w := e.request("POST", "/microsoft/device", url.Values{
+		"service":  {"msgraph-arcana"},
+		"password": {password},
+	}); w.Code != http.StatusOK {
+		t.Fatalf("POST /microsoft/device: %d %s", w.Code, w.Body.String())
+	}
+	waitDeviceFlowDone(t, e.backend, "msgraph-arcana")
+
+	if body := e.request("GET", "/microsoft", nil).Body.String(); !strings.Contains(body, "Connected") {
+		t.Fatalf("GET /microsoft before delete should show Connected:\n%s", body)
+	}
+
+	// Delete the stored refresh token key.
+	if err := store.Delete(e.backend.StorePath, "MSGRAPH_ARCANA_REFRESH_TOKEN"); err != nil {
+		t.Fatal(err)
+	}
+
+	body := e.request("GET", "/microsoft", nil).Body.String()
+	if strings.Contains(body, "<td>Connected</td>") {
+		t.Fatalf("GET /microsoft still shows Connected after key was deleted:\n%s", body)
+	}
+	if !strings.Contains(body, "Waiting for sign-in") {
+		t.Fatalf("GET /microsoft missing Waiting for sign-in after key delete:\n%s", body)
+	}
+}
+
+func TestMicrosoftConsentOffPublicOnlyAndRefusesOwnSecret(t *testing.T) {
+	e := newEnv(t)
+	// Consent is off by default in newEnv.
+	getW := e.request("GET", "/microsoft", nil)
+	if getW.Code != http.StatusOK {
+		t.Fatalf("GET /microsoft with consent off: %d %s", getW.Code, getW.Body.String())
+	}
+	body := getW.Body.String()
+	if !strings.Contains(body, "Use Microsoft's public client") {
+		t.Fatalf("GET /microsoft with consent off missing public client button:\n%s", body)
+	}
+	if strings.Contains(body, `name="client_secret"`) {
+		t.Fatalf("GET /microsoft with consent off still shows own-app client_secret form:\n%s", body)
+	}
+
+	// Attempting to save an own Entra app with consent off is refused with a clear 400 (not blank 503).
+	postW := e.request("POST", "/microsoft/client", url.Values{
+		"client_id":     {testMicrosoftClientID},
+		"client_secret": {testMicrosoftClientSecret},
+		"password":      {password},
+	})
+	if postW.Code != http.StatusBadRequest {
+		t.Fatalf("POST /microsoft/client own secret with consent off = %d, want 400", postW.Code)
+	}
+	if !strings.Contains(postW.Body.String(), "Sign-in links are off") {
+		t.Fatalf("POST /microsoft/client missing clear refusal message:\n%s", postW.Body.String())
+	}
+	access, err := policy.LoadAccess(e.proxy.Config().AccessFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if access.MicrosoftClient != nil {
+		t.Fatalf("microsoft_client saved despite consent off: %+v", access.MicrosoftClient)
+	}
+	keys, err := store.Load(e.backend.StorePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if keys[microsoftConnectSecretKey] != "" {
+		t.Fatalf("secret stored despite consent off")
+	}
+
+	// Public client still works with consent off, and change-client card also omits own-app form.
+	pubW := e.request("POST", "/microsoft/client", url.Values{
+		"public":   {"1"},
+		"password": {password},
+	})
+	if pubW.Code != http.StatusSeeOther {
+		t.Fatalf("POST /microsoft/client public with consent off = %d %s", pubW.Code, pubW.Body.String())
+	}
+	afterBody := e.request("GET", "/microsoft", nil).Body.String()
+	if strings.Contains(afterBody, `name="client_secret"`) {
+		t.Fatalf("change-client card still shows client_secret form with consent off:\n%s", afterBody)
 	}
 }

@@ -656,7 +656,7 @@ func (h *Handler) DropSealReveals(service string) error {
 	}
 	if err := b.setReveals(slices.DeleteFunc(slices.Clone(b.reveals), of)); err != nil {
 		if errors.Is(err, errSealTicketsUnavailable) {
-			return errSealTicketsUnavailable
+			return err
 		}
 		return errors.New("the reveals file could not be saved")
 	}
@@ -1014,6 +1014,18 @@ func (b *sealBook) ensureRemovedTicketsPersistedLocked(next []SealReveal) error 
 	if len(b.reveals) == 0 {
 		return nil
 	}
+	if len(next) >= len(b.reveals) {
+		unchangedPrefix := true
+		for i, r := range b.reveals {
+			if r.ID == "" || next[i].ID != r.ID {
+				unchangedPrefix = false
+				break
+			}
+		}
+		if unchangedPrefix {
+			return nil
+		}
+	}
 	keptIDs := make(map[string]bool, len(next))
 	for _, r := range next {
 		if r.ID != "" {
@@ -1028,7 +1040,7 @@ func (b *sealBook) ensureRemovedTicketsPersistedLocked(next []SealReveal) error 
 			continue
 		}
 		if b.closed || b.ticketsPath == "" || b.ticketsUnavailable {
-			return errSealTicketsUnavailable
+			return b.ticketsUnavailableErrLocked()
 		}
 		digest := sealTicketDigest(r.Service, r.Ticket)
 		if day, pending := b.unpersistedTickets[digest]; pending {
@@ -1077,23 +1089,17 @@ func (h *Handler) addReveal(reveal SealReveal, svcKey, keyVal string, digest [32
 	if !ok || svc.Auth != policy.AuthAESGCMSeal || svc.Key != svcKey || !hasKey || cur.keys[curKeyName] != keyVal {
 		return errSealServiceRemoved
 	}
-	kept, dropped := unexpired(b.reveals, now)
+	kept, _ := unexpired(b.reveals, now)
 	if len(kept) >= sealRevealsMax {
 		return errRevealInboxFull
 	}
 	prev := b.reveals
-	// Only dropping expired reveals removes any, so only then does the save
-	// need setReveals' check that their tickets are on disk.
-	save := b.writeRevealsLocked
-	if dropped {
-		save = b.setReveals
-	}
-	if err := save(append(slices.Clip(kept), reveal)); err != nil {
+	if err := b.setReveals(append(slices.Clip(kept), reveal)); err != nil {
 		if errors.Is(err, errSealStateFull) {
 			return errRevealInboxFull
 		}
 		if errors.Is(err, errSealTicketsUnavailable) {
-			return errSealTicketsUnavailable
+			return err
 		}
 		return errors.New("the reveal could not be saved")
 	}
@@ -1110,10 +1116,20 @@ func (h *Handler) addReveal(reveal SealReveal, svcKey, keyVal string, digest [32
 }
 
 // errSealTicketsUnavailable is returned when the seal tickets log cannot be
-// trusted or written. A log refused at start is read again only by a
-// restart (#247: re-reading it while running raced with repairs), so the
-// text says so.
-var errSealTicketsUnavailable = errors.New("seal tickets unavailable: fix the seal tickets log (see the keyring's start-up errors), then restart the keyring if this stays")
+// trusted or written.
+var errSealTicketsUnavailable = errors.New("seal tickets unavailable")
+
+// errSealTicketsRefusedAtStart is returned when startup refused the tickets
+// log: a log refused at start is read again only by a restart (#247:
+// re-reading it while running raced with repairs).
+var errSealTicketsRefusedAtStart = fmt.Errorf("%w: fix the seal tickets log (see the keyring's start-up errors), then restart the keyring", errSealTicketsUnavailable)
+
+func (b *sealBook) ticketsUnavailableErrLocked() error {
+	if b.ticketsUnavailable {
+		return errSealTicketsRefusedAtStart
+	}
+	return errSealTicketsUnavailable
+}
 
 // reserveSealTicket checks that digest has not been seen and reserves it
 // against concurrent calls with the same ticket. If another call holds the
@@ -1187,7 +1203,7 @@ func (b *sealBook) recordUnpersistedTicketLocked(digest [32]byte, day string) {
 // unpersisted, the ticket subsystem stays untrusted (503). Callers hold b.mu.
 func (b *sealBook) ensureTicketsTrustedLocked() error {
 	if b.closed || b.ticketsPath == "" || b.ticketsUnavailable {
-		return errSealTicketsUnavailable
+		return b.ticketsUnavailableErrLocked()
 	}
 	if len(b.unpersistedTickets) == 0 {
 		return nil
@@ -1462,7 +1478,7 @@ func (h *Handler) SealRevealDone(service, id string) error {
 	next, _ := unexpired(slices.Delete(slices.Clone(b.reveals), i, i+1), h.now())
 	if err := b.setReveals(next); err != nil {
 		if errors.Is(err, errSealTicketsUnavailable) {
-			return errSealTicketsUnavailable
+			return err
 		}
 		return errors.New("the reveals file could not be saved")
 	}

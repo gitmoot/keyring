@@ -172,7 +172,7 @@ func TestGoogleCreateServiceAndLink(t *testing.T) {
 		t.Fatalf("service = %+v", svc)
 	}
 	if svc.OAuth2 == nil ||
-		svc.OAuth2.TokenURL != googleTokenURL ||
+		svc.OAuth2.TokenURL != policy.GoogleTokenURL ||
 		svc.OAuth2.AuthURL != googleAuthURL ||
 		svc.OAuth2.RevokeURL != googleRevokeURL ||
 		svc.OAuth2.ClientID != testGoogleClientID ||
@@ -402,5 +402,106 @@ func TestGoogleReadSendTemplateAsksBothScopes(t *testing.T) {
 	want := []string{"https://www.googleapis.com/auth/gmail.readonly", "https://www.googleapis.com/auth/gmail.send"}
 	if svc.Base != "https://gmail.googleapis.com" || svc.TestPath != "/gmail/v1/users/me/profile" || svc.OAuth2 == nil || !slices.Equal(svc.OAuth2.Scopes, want) {
 		t.Fatalf("service = %+v oauth2 = %+v", svc, svc.OAuth2)
+	}
+}
+
+func TestOAuthClientSecretRenameAndDeleteRefusal(t *testing.T) {
+	e := newEnv(t)
+	enableConsent(t, e)
+	if w := e.request("POST", "/google/client", url.Values{
+		"client_id":     {testGoogleClientID},
+		"client_secret": {testGoogleClientSecret},
+		"password":      {password},
+	}); w.Code != http.StatusSeeOther {
+		t.Fatalf("set google client: %d %s", w.Code, w.Body.String())
+	}
+	if w := e.request("POST", "/microsoft/client", url.Values{
+		"client_id":     {testMicrosoftClientID},
+		"client_secret": {testMicrosoftClientSecret},
+		"password":      {password},
+	}); w.Code != http.StatusSeeOther {
+		t.Fatalf("set microsoft client: %d %s", w.Code, w.Body.String())
+	}
+
+	// Deleting either secret while referenced by google_client / microsoft_client is refused.
+	for _, key := range []string{googleConnectSecretKey, microsoftConnectSecretKey} {
+		w := e.request("POST", "/keys/"+key+"/delete", url.Values{"password": {password}})
+		if w.Code != http.StatusSeeOther || !strings.Contains(w.Header().Get("Location"), "error=oauth-client") {
+			t.Fatalf("delete %s while referenced = %d loc=%q, want redirect with error=oauth-client", key, w.Code, w.Header().Get("Location"))
+		}
+		keys, err := store.Load(e.backend.StorePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if keys[key] == "" {
+			t.Fatalf("key %s was deleted despite being referenced by OAuth client", key)
+		}
+	}
+
+	// Renaming Google client's secret key updates google_client.client_secret_key.
+	if w := e.request("POST", "/keys/"+googleConnectSecretKey+"/rename", url.Values{
+		"new_name": {"RENAMED_GOOGLE_SECRET"},
+		"password": {password},
+	}); w.Code != http.StatusSeeOther || !strings.Contains(w.Header().Get("Location"), "/keys/RENAMED_GOOGLE_SECRET?done=renamed") {
+		t.Fatalf("rename google secret: %d loc=%q", w.Code, w.Header().Get("Location"))
+	}
+	// Renaming Microsoft client's secret key updates microsoft_client.client_secret_key.
+	if w := e.request("POST", "/keys/"+microsoftConnectSecretKey+"/rename", url.Values{
+		"new_name": {"RENAMED_MS_SECRET"},
+		"password": {password},
+	}); w.Code != http.StatusSeeOther || !strings.Contains(w.Header().Get("Location"), "/keys/RENAMED_MS_SECRET?done=renamed") {
+		t.Fatalf("rename microsoft secret: %d loc=%q", w.Code, w.Header().Get("Location"))
+	}
+
+	access, err := policy.LoadAccess(e.proxy.Config().AccessFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if access.GoogleClient == nil || access.GoogleClient.ClientSecretKey != "RENAMED_GOOGLE_SECRET" {
+		t.Fatalf("google_client after rename = %+v", access.GoogleClient)
+	}
+	if access.MicrosoftClient == nil || access.MicrosoftClient.ClientSecretKey != "RENAMED_MS_SECRET" {
+		t.Fatalf("microsoft_client after rename = %+v", access.MicrosoftClient)
+	}
+	keys, err := store.Load(e.backend.StorePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if keys["RENAMED_GOOGLE_SECRET"] != testGoogleClientSecret || keys[googleConnectSecretKey] != "" {
+		t.Fatalf("google secret store after rename: new=%q old=%q", keys["RENAMED_GOOGLE_SECRET"], keys[googleConnectSecretKey])
+	}
+	if keys["RENAMED_MS_SECRET"] != testMicrosoftClientSecret || keys[microsoftConnectSecretKey] != "" {
+		t.Fatalf("microsoft secret store after rename: new=%q old=%q", keys["RENAMED_MS_SECRET"], keys[microsoftConnectSecretKey])
+	}
+}
+
+func TestSaveOAuthClientCleansUpEarlierUnreferencedSecret(t *testing.T) {
+	e := newEnv(t)
+	enableConsent(t, e)
+	if w := e.request("POST", "/google/client", url.Values{
+		"client_id":     {testGoogleClientID},
+		"client_secret": {testGoogleClientSecret},
+		"password":      {password},
+	}); w.Code != http.StatusSeeOther {
+		t.Fatalf("set first client: %d %s", w.Code, w.Body.String())
+	}
+	// Replace with a different client while no service references the first secret.
+	const otherID, otherSecret = "999-other.apps.googleusercontent.com", "GOCSPX-other-client-secret"
+	if w := e.request("POST", "/google/client", url.Values{
+		"client_id":     {otherID},
+		"client_secret": {otherSecret},
+		"password":      {password},
+	}); w.Code != http.StatusSeeOther {
+		t.Fatalf("set second client: %d %s", w.Code, w.Body.String())
+	}
+	keys, err := store.Load(e.backend.StorePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if keys[googleConnectSecretKey] != "" {
+		t.Fatalf("unreferenced earlier secret %s was not cleaned up", googleConnectSecretKey)
+	}
+	if keys[googleConnectSecretKey+"_2"] != otherSecret {
+		t.Fatalf("new secret not stored under %s_2", googleConnectSecretKey)
 	}
 }

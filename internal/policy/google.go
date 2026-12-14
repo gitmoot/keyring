@@ -13,6 +13,9 @@ import (
 	"github.com/gitmoot/keyring/internal/store"
 )
 
+// GoogleTokenURL is Google's OAuth 2.0 token endpoint.
+const GoogleTokenURL = "https://oauth2.googleapis.com/token"
+
 // OAuthClient holds a default OAuth client used by the dashboard's provider
 // connect pages (Google, Microsoft 365). Services made by those pages copy the
 // full oauth2 block, so nothing at runtime reads these fields.
@@ -20,12 +23,6 @@ type OAuthClient struct {
 	ClientID        string `json:"client_id"`
 	ClientSecretKey string `json:"client_secret_key,omitempty"`
 }
-
-// GoogleClient is the default Google OAuth client stored in access.json.
-type GoogleClient = OAuthClient
-
-// MicrosoftClient is the default Microsoft Entra OAuth client stored in access.json.
-type MicrosoftClient = OAuthClient
 
 // placeholderClientID matches a complete template value for a client ID field,
 // such as PASTE_YOUR_CLIENT_ID_HERE, YOUR_CLIENT_ID or client_id, or explicit
@@ -99,31 +96,32 @@ func ValidMicrosoftTenant(s string) bool {
 	return true
 }
 
+func parseMicrosoftURL(rawURL string) (tenant, endpoint string, ok bool) {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Scheme != "https" || u.Host != "login.microsoftonline.com" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", "", false
+	}
+	parts := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
+	if len(parts) != 4 || parts[1] != "oauth2" || parts[2] != "v2.0" || !ValidMicrosoftTenant(parts[0]) {
+		return "", "", false
+	}
+	return parts[0], parts[3], true
+}
+
 // MicrosoftTenantFromURL extracts the tenant segment from a Microsoft Entra
 // v2.0 authorize, token or devicecode URL.
 func MicrosoftTenantFromURL(rawURL string) (string, bool) {
-	u, err := url.Parse(rawURL)
-	if err != nil || u.Scheme != "https" || u.Host != "login.microsoftonline.com" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+	tenant, endpoint, ok := parseMicrosoftURL(rawURL)
+	if !ok || (endpoint != "authorize" && endpoint != "token" && endpoint != "devicecode") {
 		return "", false
 	}
-	parts := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
-	if len(parts) != 4 || parts[1] != "oauth2" || parts[2] != "v2.0" || (parts[3] != "authorize" && parts[3] != "token" && parts[3] != "devicecode") {
-		return "", false
-	}
-	if !ValidMicrosoftTenant(parts[0]) {
-		return "", false
-	}
-	return parts[0], true
+	return tenant, true
 }
 
 // IsMicrosoftTokenURL reports whether rawURL is a Microsoft Entra v2.0 token endpoint.
 func IsMicrosoftTokenURL(rawURL string) bool {
-	u, err := url.Parse(rawURL)
-	if err != nil || u.Scheme != "https" || u.Host != "login.microsoftonline.com" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return false
-	}
-	parts := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
-	return len(parts) == 4 && parts[1] == "oauth2" && parts[2] == "v2.0" && parts[3] == "token" && ValidMicrosoftTenant(parts[0])
+	_, endpoint, ok := parseMicrosoftURL(rawURL)
+	return ok && endpoint == "token"
 }
 
 func (c *OAuthClient) validate(field string, idProblem func(string) string, allowEmptySecret bool) error {
@@ -172,6 +170,21 @@ func oidcOptionalScope(scope string) bool {
 	default:
 		return false
 	}
+}
+
+// UsableOAuthToken reports whether token is a non-empty printable ASCII string
+// without spaces (at most 8192 bytes), suitable for an OAuth2 access, refresh
+// or device token.
+func UsableOAuthToken(token string) bool {
+	if token == "" || len(token) > 8192 {
+		return false
+	}
+	for i := range len(token) {
+		if token[i] < 0x21 || token[i] > 0x7e {
+			return false
+		}
+	}
+	return true
 }
 
 // GoogleAccountNameLimit bounds labels stored in protected renewal history.

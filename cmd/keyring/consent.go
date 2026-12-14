@@ -102,14 +102,48 @@ func (k storeKeys) noteAll(names iter.Seq[string], deleted bool) error {
 	return nil
 }
 
+// RotateRefreshToken persists a rotated OAuth2 refresh token under keyName
+// through the same change lock and CommitStore fence as dashboard and consent
+// writes. It only replaces keyName when the store still holds oldToken and the
+// service's oauth2 block is unchanged.
+func (k storeKeys) RotateRefreshToken(service, keyName string, expected policy.OAuth2, oldToken, newToken string) (bool, error) {
+	if err := policy.RefuseStoredKeys(newToken); err != nil {
+		return false, err
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	var skipped bool
+	err := dashboardpkg.CommitStore(k.proxy, k.path, dashboardpkg.StoreChange{Edit: func(cfg *policy.Config, keys map[string]string) error {
+		cur, ok := cfg.Services[service]
+		if !ok || cur.Auth != policy.AuthOAuth2 || cur.Key != keyName || !cur.OAuth2.Equal(&expected) {
+			skipped = true
+			return store.ErrUnchanged
+		}
+		if keys[keyName] != oldToken {
+			skipped = true
+			return store.ErrUnchanged
+		}
+		keys[keyName] = newToken
+		return k.proxy.CheckStoredKeyChange(cfg.AccessList, keys)
+	}})
+	if err != nil {
+		return false, err
+	}
+	if skipped {
+		return false, nil
+	}
+	_ = k.noteAll(slices.Values([]string{keyName}), false)
+	return true, nil
+}
+
 // startConsent serves consent links when the rules turn them on: the pages
 // on consent.listen and the API on consent.api_listen. It returns the
 // servers to close, none when consent is off.
 func startConsent(cfg *policy.Config, c *consent.Server, stderr io.Writer) ([]*http.Server, error) {
-	k := cfg.Consent
-	if k == nil || c == nil {
+	if c == nil {
 		return nil, nil
 	}
+	k := cfg.Consent
 	var servers []*http.Server
 	for _, l := range []struct {
 		addr, what string

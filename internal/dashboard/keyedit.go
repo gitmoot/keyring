@@ -175,8 +175,7 @@ func (b *Backend) connectRedirect(w http.ResponseWriter, r *http.Request, _ stri
 // extra_headers, oauth2.client_secret_key) that moves to its new name, and
 // returns the services it changed, sorted. A key pool names the key itself,
 // so it follows a renamed key but not its plain value becoming KEY.1.
-func renameRefs(access *policy.AccessList, moves map[string]string) []string {
-	var changed []string
+func renameRefs(access *policy.AccessList, moves map[string]string) (services []string, accessChanged bool) {
 	for name, svc := range access.Services {
 		if len(svc.KeyNames()) == 0 {
 			continue // gcloud: no stored key
@@ -203,11 +202,22 @@ func renameRefs(access *policy.AccessList, moves map[string]string) []string {
 		}
 		if touched {
 			access.Services[name] = svc
-			changed = append(changed, name)
+			services = append(services, name)
+			accessChanged = true
 		}
 	}
-	sort.Strings(changed)
-	return changed
+	for _, op := range oauthProviders {
+		if c := op.GetClient(*access); c != nil && c.ClientSecretKey != "" {
+			if to, ok := moves[c.ClientSecretKey]; ok {
+				cp := *c
+				cp.ClientSecretKey = to
+				op.SetClient(access, &cp)
+				accessChanged = true
+			}
+		}
+	}
+	sort.Strings(services)
+	return services, accessChanged
 }
 
 // moveValues renames stored values (old name -> new name), adds new ones
@@ -234,8 +244,8 @@ func (b *Backend) moveValues(moves, add map[string]string, notes func(meta map[s
 	if err != nil {
 		return nil, err
 	}
-	services := renameRefs(&next, moves)
-	if len(services) > 0 {
+	services, accessChanged := renameRefs(&next, moves)
+	if accessChanged {
 		if err := (&policy.Config{Rules: b.rules(), AccessList: next}).Validate(); err != nil {
 			return nil, err
 		}
@@ -284,7 +294,7 @@ func (b *Backend) moveValues(moves, add map[string]string, notes func(meta map[s
 				put[to] = v
 			}
 		}
-		if len(services) == 0 {
+		if !accessChanged {
 			if err := store.MoveIn(keys, stored, add); err != nil {
 				return err
 			}
@@ -336,7 +346,7 @@ func (b *Backend) moveValues(moves, add map[string]string, notes func(meta map[s
 		if err != nil && !errors.Is(err, store.ErrUnchanged) {
 			return err
 		}
-		if len(services) > 0 {
+		if accessChanged {
 			if cfg, err = policy.SaveAccess(b.rules(), next); err != nil {
 				if len(put) > 0 {
 					if delErr := store.DeleteAll(b.StorePath, slices.Collect(maps.Keys(put))); delErr != nil {
@@ -805,6 +815,9 @@ func (b *Backend) removeValue(w http.ResponseWriter, r *http.Request, sid string
 		}
 		if isSeal && !confirmed {
 			return refuse("seal-remove-confirm")
+		}
+		if slices.Contains(cfg.AccessList.ClientSecretKeys(), full) {
+			return refuse("oauth-client")
 		}
 		for _, sname := range sortedNames(cfg.Services) {
 			svc := cfg.Services[sname]

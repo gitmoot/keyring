@@ -84,9 +84,19 @@ type Handler struct {
 	// Set before serving in the container: seals Google's answer to call
 	// seq (refused on 401, accepted below 400) with the login, within ctx.
 	googleRefusal func(ctx context.Context, a policy.GoogleAccount, refused bool, seq uint64)
+	// Set before serving: persists a rotated OAuth2 refresh token through
+	// the single store-writer lock and fence.
+	saveRefreshToken func(service, keyName string, expected policy.OAuth2, oldToken, newToken string) (bool, error)
 
 	auditMu   sync.Mutex
 	workspace workspace.Boundary // fixed before serving in container mode
+}
+
+// SetOAuthRefreshSaver installs the single-writer callback used to persist
+// rotated OAuth2 refresh tokens returned by a token endpoint. Must be set
+// before serving.
+func (h *Handler) SetOAuthRefreshSaver(fn func(service, keyName string, expected policy.OAuth2, oldToken, newToken string) (bool, error)) {
+	h.saveRefreshToken = fn
 }
 
 // SetGoogleCommand installs the container credential boundary before serving.
@@ -902,12 +912,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	upstreamKey, alsoRedact := key, []string(nil)
 	var googleSeq uint64 // orders Google's answer to this call
+	var oauthActiveRefresh string
 	if svc.Auth == policy.AuthOAuth2 {
 		refresh, secret := oauthSecrets(svc, snap.keys)
+		svcName := service
 		if selected != nil {
 			refresh, secret = selected.Refresh, selected.Secret
+			svcName = ""
 		}
-		token, err := h.accessToken(r.Context(), svc, refresh, secret)
+		token, activeRefresh, err := h.accessToken(r.Context(), svcName, svc, refresh, secret)
 		if err != nil {
 			h.refund(roleName, service, access.DailyRequests, day)
 			switch {
@@ -920,10 +933,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
+		oauthActiveRefresh = activeRefresh
 		current := h.snap.Load()
 		currentService, exists := current.config.Services[service]
 		if selected == nil && (!exists || currentService.Auth != policy.AuthOAuth2 || currentService.Key != svc.Key ||
-			!currentService.OAuth2.Equal(svc.OAuth2) || current.keys[svc.Key] != refresh ||
+			!currentService.OAuth2.Equal(svc.OAuth2) || (current.keys[svc.Key] != refresh && current.keys[svc.Key] != activeRefresh) ||
 			current.keys[svc.OAuth2.ClientSecretKey] != secret) {
 			h.refund(roleName, service, access.DailyRequests, day)
 			fail(http.StatusServiceUnavailable, "OAuth connection changed during renewal")
@@ -931,7 +945,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		// The refresh token and client secret never go upstream; they are
 		// masked too in case a service mirrors something unexpected.
-		upstreamKey, alsoRedact = token, []string{refresh, secret}
+		alsoRedact = []string{refresh, secret}
+		if activeRefresh != "" && activeRefresh != refresh {
+			alsoRedact = append(alsoRedact, activeRefresh)
+		}
+		upstreamKey = token
 	}
 	if svc.Auth == policy.AuthAPNs {
 		// The .p8 never leaves: Apple gets a provider token minted from it.
@@ -1099,6 +1117,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		refresh, secret := oauthSecrets(svc, snap.keys)
 		if selected != nil {
 			refresh, secret = selected.Refresh, selected.Secret
+		} else if oauthActiveRefresh != "" {
+			refresh = oauthActiveRefresh
 		}
 		h.dropAccessToken(svc, refresh, secret, upstreamKey)
 	}
@@ -1331,7 +1351,7 @@ func (h *Handler) testRequest(ctx context.Context, snap *snapshot, svc policy.Se
 	}
 	if svc.Auth == policy.AuthOAuth2 {
 		_, secret := oauthSecrets(svc, snap.keys)
-		token, err := h.accessToken(ctx, svc, key, secret)
+		token, _, err := h.accessToken(ctx, "", svc, key, secret)
 		if err != nil {
 			return nil, err
 		}
