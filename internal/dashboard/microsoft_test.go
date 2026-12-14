@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gitmoot/keyring/internal/consent"
 	"github.com/gitmoot/keyring/internal/policy"
 	"github.com/gitmoot/keyring/internal/store"
 )
@@ -493,6 +494,56 @@ func TestMicrosoftCreateReadWritePublicService(t *testing.T) {
 	}
 	if strings.Contains(body, "New link") {
 		t.Fatalf("GET /microsoft for public client should not offer New link:\n%s", body)
+	}
+}
+
+func TestMicrosoftLegacyPublicClientWithAuthURLNotLinkable(t *testing.T) {
+	e := newEnv(t)
+	c := enableConsent(t, e)
+	setupPublicMicrosoftService(t, e)
+
+	// Simulate an existing v0.17.13 public-client service that still carries
+	// auth_url and auth_params alongside device_auth_url with no client_secret_key.
+	access, err := policy.LoadAccess(e.proxy.Config().AccessFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := access.Services["msgraph-arcana"]
+	svc.OAuth2.AuthURL = "https://login.microsoftonline.com/arcana.ventures/oauth2/v2.0/authorize"
+	svc.OAuth2.AuthParams = map[string]string{"prompt": "select_account"}
+	access.Services["msgraph-arcana"] = svc
+	cfg, err := policy.SaveAccess(e.proxy.Config().Rules, access)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.proxy.Swap(cfg, mustKeys(t, e))
+
+	// Dashboard must not offer New link, and must still offer Sign in with a code.
+	listW := e.request("GET", "/microsoft", nil)
+	if listW.Code != http.StatusOK {
+		t.Fatalf("GET /microsoft: %d %s", listW.Code, listW.Body.String())
+	}
+	body := listW.Body.String()
+	if strings.Contains(body, "New link") {
+		t.Fatalf("GET /microsoft offered New link for secretless service with auth_url:\n%s", body)
+	}
+	if !strings.Contains(body, "Sign in with a code") {
+		t.Fatalf("GET /microsoft missing Sign in with a code:\n%s", body)
+	}
+
+	// Direct POST /microsoft/link must be refused.
+	linkW := e.request("POST", "/microsoft/link", url.Values{
+		"service":  {"msgraph-arcana"},
+		"label":    {"Jerry"},
+		"password": {password},
+	})
+	if linkW.Code != http.StatusBadRequest {
+		t.Fatalf("POST /microsoft/link for secretless service = %d, want 400:\n%s", linkW.Code, linkW.Body.String())
+	}
+
+	// Consent server must refuse to make a link for it.
+	if _, _, err := c.NewLink("msgraph-arcana", "Jerry", time.Hour); err != consent.ErrNotLinkable {
+		t.Fatalf("consent.NewLink for secretless service err = %v, want %v", err, consent.ErrNotLinkable)
 	}
 }
 

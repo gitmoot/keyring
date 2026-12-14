@@ -1014,18 +1014,6 @@ func (b *sealBook) ensureRemovedTicketsPersistedLocked(next []SealReveal) error 
 	if len(b.reveals) == 0 {
 		return nil
 	}
-	if len(next) >= len(b.reveals) {
-		unchangedPrefix := true
-		for i, r := range b.reveals {
-			if r.ID == "" || next[i].ID != r.ID {
-				unchangedPrefix = false
-				break
-			}
-		}
-		if unchangedPrefix {
-			return nil
-		}
-	}
 	keptIDs := make(map[string]bool, len(next))
 	for _, r := range next {
 		if r.ID != "" {

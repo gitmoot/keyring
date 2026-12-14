@@ -147,27 +147,19 @@ func (h *Handler) accessToken(ctx context.Context, service string, svc policy.Se
 
 		activeRefresh := refresh
 		if err == nil && newRefresh != "" && service != "" && h.saveRefreshToken != nil {
-			if refuseErr := policy.RefuseStoredKeys(newRefresh); refuseErr != nil {
-				h.writeAudit(auditRecord{
-					Time:    h.now().UTC().Format(time.RFC3339),
-					Service: service,
-					Key:     svc.Key,
-					Note:    "oauth2 rotated refresh token refused by stored-key policy",
-				})
-			} else if saved, saveErr := h.saveRefreshToken(service, svc.Key, cfg, refresh, newRefresh); saveErr != nil {
-				h.writeAudit(auditRecord{
-					Time:    h.now().UTC().Format(time.RFC3339),
-					Service: service,
-					Key:     svc.Key,
-					Note:    "oauth2 rotated refresh token save failed",
-				})
+			var note string
+			if saved, saveErr := h.saveRefreshToken(service, svc.Key, cfg, refresh, newRefresh); saveErr != nil {
+				note = "oauth2 rotated refresh token save failed"
 			} else if saved {
 				activeRefresh = newRefresh
+				note = "oauth2 refresh token rotated"
+			}
+			if note != "" {
 				h.writeAudit(auditRecord{
 					Time:    h.now().UTC().Format(time.RFC3339),
 					Service: service,
 					Key:     svc.Key,
-					Note:    "oauth2 refresh token rotated",
+					Note:    note,
 				})
 			}
 		}
@@ -181,7 +173,9 @@ func (h *Handler) accessToken(ctx context.Context, service string, svc policy.Se
 			e.token, e.rotatedRefresh, e.err, e.refreshAt = token, activeRefresh, nil, refreshAt
 			if activeRefresh != refresh {
 				nk := oauthKey(cfg, activeRefresh, secret)
-				c.entries[nk] = &oauthEntry{token: token, refreshAt: refreshAt}
+				if c.entries[nk] == nil {
+					c.entries[nk] = &oauthEntry{token: token, refreshAt: refreshAt}
+				}
 			}
 		}
 		e.refreshing = nil

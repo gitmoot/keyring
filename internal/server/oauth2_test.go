@@ -426,19 +426,20 @@ func TestOAuth2RotatedRefreshTokenStoredAndServed(t *testing.T) {
 		t.Fatalf("audit leaked rotated token on save failure: %s", audit2.String())
 	}
 
-	// Refused key (Bitcoin key) is never passed to saver and never logged.
+	// Refused key (Bitcoin key) returned by the saver keeps serving 200 and never leaks the token.
 	nextRefresh.Store(bitcointest.WIF)
 	h3, audit3, _ := newOAuthHandler(t, up.URL, te.URL, policy.Access{Paths: []string{"/"}})
-	var saverCalled bool
 	h3.SetOAuthRefreshSaver(func(service, keyName string, expected policy.OAuth2, oldToken, newToken string) (bool, error) {
-		saverCalled = true
+		if err := policy.RefuseStoredKeys(newToken); err != nil {
+			return false, err
+		}
 		return true, nil
 	})
 	if w3 := call(h3, "GET", "/api/v1/ok", testToken, nil); w3.Code != http.StatusOK {
 		t.Fatalf("call when rotated token refused = %d %s, want 200", w3.Code, w3.Body)
 	}
-	if saverCalled {
-		t.Fatal("saver was called with a token that policy.RefuseStoredKeys refuses")
+	if !strings.Contains(audit3.String(), "oauth2 rotated refresh token save failed") {
+		t.Fatalf("audit missing failed-save note: %s", audit3.String())
 	}
 	if strings.Contains(audit3.String(), bitcointest.WIF) {
 		t.Fatalf("audit leaked refused token: %s", audit3.String())

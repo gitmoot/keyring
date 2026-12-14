@@ -700,6 +700,11 @@ func (b *Backend) createOAuthService(w http.ResponseWriter, r *http.Request, sid
 			again(http.StatusBadRequest, "Enter the person's name.")
 			return
 		}
+		if !consent.ValidLabel(f.Label) {
+			b.Mu.Unlock()
+			again(http.StatusBadRequest, "Enter the person's name (at most 100 characters, no control characters).")
+			return
+		}
 	}
 	if _, taken := next.Services[f.Service]; taken {
 		b.Mu.Unlock()
@@ -820,6 +825,10 @@ func (b *Backend) newOAuthLink(w http.ResponseWriter, r *http.Request, sid strin
 	}
 	if label == "" {
 		again(http.StatusBadRequest, "Enter the person's name.")
+		return
+	}
+	if !consent.ValidLabel(label) {
+		again(http.StatusBadRequest, "Enter the person's name (at most 100 characters, no control characters).")
 		return
 	}
 	svc, ok := cfg.Services[service]
