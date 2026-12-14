@@ -1203,3 +1203,15 @@ func TestNewLink(t *testing.T) {
 		t.Fatalf("too many links err = %v, want %v", err, ErrTooManyLinks)
 	}
 }
+
+func TestValidLabelCountsRunes(t *testing.T) {
+	// 100 multi-byte runes (200 bytes) must be accepted; 101 runes must be refused.
+	okLabel := strings.Repeat("é", maxLabel)
+	if !validLabel(okLabel) {
+		t.Fatalf("validLabel(%d runes / %d bytes) = false, want true", maxLabel, len(okLabel))
+	}
+	tooLong := strings.Repeat("é", maxLabel+1)
+	if validLabel(tooLong) {
+		t.Fatalf("validLabel(%d runes) = true, want false", maxLabel+1)
+	}
+}

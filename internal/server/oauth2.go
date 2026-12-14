@@ -58,8 +58,9 @@ type oauthCache struct {
 }
 
 type oauthEntry struct {
-	token     string
-	refreshAt time.Time // replace the token from this time on
+	token          string
+	rotatedRefresh string
+	refreshAt      time.Time // replace the token from this time on
 	// refreshing is non-nil while one refresh runs; it is closed when the
 	// refresh ends, and every caller that found it waits for that one.
 	refreshing chan struct{}
@@ -93,9 +94,11 @@ func oauthSecrets(svc policy.Service, keys map[string]string) (refresh, secret s
 
 // accessToken returns a current access token for an oauth2 service, minting
 // one from the refresh token if the cached one is missing or about to expire.
-// Concurrent callers share one refresh. A failed refresh fails closed: callers
-// get its error until oauthRetry has passed, and nothing else is tried.
-func (h *Handler) accessToken(ctx context.Context, svc policy.Service, refresh, secret string) (string, error) {
+// It also returns the active refresh token (which is the rotated token if the
+// provider issued one and it was stored). Concurrent callers share one refresh.
+// A failed refresh fails closed: callers get its error until oauthRetry has
+// passed, and nothing else is tried.
+func (h *Handler) accessToken(ctx context.Context, service string, svc policy.Service, refresh, secret string) (string, string, error) {
 	cfg := *svc.OAuth2
 	k := oauthKey(cfg, refresh, secret)
 	c := &h.oauth
@@ -112,8 +115,12 @@ func (h *Handler) accessToken(ctx context.Context, svc policy.Service, refresh, 
 		now := h.now()
 		if e.token != "" && now.Before(e.refreshAt) {
 			token := e.token
+			activeRefresh := refresh
+			if e.rotatedRefresh != "" {
+				activeRefresh = e.rotatedRefresh
+			}
 			c.mu.Unlock()
-			return token, nil
+			return token, activeRefresh, nil
 		}
 		if wait := e.refreshing; wait != nil {
 			c.mu.Unlock()
@@ -121,13 +128,13 @@ func (h *Handler) accessToken(ctx context.Context, svc policy.Service, refresh, 
 			case <-wait:
 				continue
 			case <-ctx.Done():
-				return "", ctx.Err()
+				return "", "", ctx.Err()
 			}
 		}
 		if e.err != nil && now.Before(e.retryAt) {
 			err := e.err
 			c.mu.Unlock()
-			return "", err
+			return "", "", err
 		}
 		done := make(chan struct{})
 		e.refreshing = done
@@ -135,24 +142,55 @@ func (h *Handler) accessToken(ctx context.Context, svc policy.Service, refresh, 
 
 		// The refresh outlives a caller that gives up: others may be waiting.
 		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), oauthTimeout)
-		token, lifetime, err := h.fetchAccessToken(fetchCtx, cfg, refresh, secret)
+		token, newRefresh, lifetime, err := h.fetchAccessToken(fetchCtx, cfg, refresh, secret)
 		cancel()
+
+		activeRefresh := refresh
+		if err == nil && newRefresh != "" && service != "" && h.saveRefreshToken != nil {
+			if refuseErr := policy.RefuseStoredKeys(newRefresh); refuseErr != nil {
+				h.writeAudit(auditRecord{
+					Time:    h.now().UTC().Format(time.RFC3339),
+					Service: service,
+					Key:     svc.Key,
+					Note:    "oauth2 rotated refresh token refused by stored-key policy",
+				})
+			} else if saved, saveErr := h.saveRefreshToken(service, svc.Key, cfg, refresh, newRefresh); saveErr != nil {
+				h.writeAudit(auditRecord{
+					Time:    h.now().UTC().Format(time.RFC3339),
+					Service: service,
+					Key:     svc.Key,
+					Note:    "oauth2 rotated refresh token save failed",
+				})
+			} else if saved {
+				activeRefresh = newRefresh
+				h.writeAudit(auditRecord{
+					Time:    h.now().UTC().Format(time.RFC3339),
+					Service: service,
+					Key:     svc.Key,
+					Note:    "oauth2 refresh token rotated",
+				})
+			}
+		}
 
 		c.mu.Lock()
 		now = h.now()
 		if err != nil {
-			e.token, e.err, e.retryAt = "", err, now.Add(oauthRetry)
+			e.token, e.rotatedRefresh, e.err, e.retryAt = "", "", err, now.Add(oauthRetry)
 		} else {
-			e.token, e.err = token, nil
-			e.refreshAt = now.Add(lifetime - min(oauthEarly, lifetime/2))
+			refreshAt := now.Add(lifetime - min(oauthEarly, lifetime/2))
+			e.token, e.rotatedRefresh, e.err, e.refreshAt = token, activeRefresh, nil, refreshAt
+			if activeRefresh != refresh {
+				nk := oauthKey(cfg, activeRefresh, secret)
+				c.entries[nk] = &oauthEntry{token: token, refreshAt: refreshAt}
+			}
 		}
 		e.refreshing = nil
 		close(done)
 		c.mu.Unlock()
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
-		return token, nil
+		return token, activeRefresh, nil
 	}
 }
 
@@ -256,25 +294,12 @@ func oauthDescription(d, refresh, secret, clientID string) string {
 	return d
 }
 
-// usableAccessToken reports whether token may go into an Authorization
-// header: 1 to 8192 printable ASCII characters, no spaces.
-func usableAccessToken(token string) bool {
-	if token == "" || len(token) > 8192 {
-		return false
-	}
-	for i := range len(token) {
-		if token[i] < 0x21 || token[i] > 0x7e {
-			return false
-		}
-	}
-	return true
-}
-
 // fetchAccessToken asks the token endpoint for a new access token
-// (RFC 6749 section 6) and returns it with its lifetime.
-func (h *Handler) fetchAccessToken(ctx context.Context, cfg policy.OAuth2, refresh, secret string) (string, time.Duration, error) {
-	fail := func(rejected bool, format string, args ...any) (string, time.Duration, error) {
-		return "", 0, &oauthError{rejected: rejected, msg: "oauth2 refresh failed: " + fmt.Sprintf(format, args...)}
+// (RFC 6749 section 6) and returns it, any usable rotated refresh token, and
+// its lifetime.
+func (h *Handler) fetchAccessToken(ctx context.Context, cfg policy.OAuth2, refresh, secret string) (string, string, time.Duration, error) {
+	fail := func(rejected bool, format string, args ...any) (string, string, time.Duration, error) {
+		return "", "", 0, &oauthError{rejected: rejected, msg: "oauth2 refresh failed: " + fmt.Sprintf(format, args...)}
 	}
 	if refresh == "" {
 		return fail(true, "no refresh token stored")
@@ -309,10 +334,11 @@ func (h *Handler) fetchAccessToken(ctx context.Context, cfg policy.OAuth2, refre
 	}
 	defer resp.Body.Close()
 	var body struct {
-		AccessToken string          `json:"access_token"`
-		TokenType   string          `json:"token_type"`
-		ExpiresIn   json.RawMessage `json:"expires_in"`
-		Error       string          `json:"error"`
+		AccessToken  string          `json:"access_token"`
+		RefreshToken string          `json:"refresh_token"`
+		TokenType    string          `json:"token_type"`
+		ExpiresIn    json.RawMessage `json:"expires_in"`
+		Error        string          `json:"error"`
 		// Description tells cases apart that share one code (Google's
 		// invalid_client: "The OAuth client was not found." for the ID,
 		// "Unauthorized" for the secret).
@@ -333,7 +359,7 @@ func (h *Handler) fetchAccessToken(ctx context.Context, cfg policy.OAuth2, refre
 		if decodeErr == nil {
 			e.description = oauthDescription(body.Description, refresh, secret, cfg.ClientID)
 		}
-		return "", 0, e
+		return "", "", 0, e
 	}
 	if decodeErr != nil {
 		return fail(false, "token endpoint sent invalid JSON")
@@ -341,7 +367,7 @@ func (h *Handler) fetchAccessToken(ctx context.Context, cfg policy.OAuth2, refre
 	if !strings.EqualFold(body.TokenType, "bearer") {
 		return fail(false, "token endpoint sent a token that is not a bearer token")
 	}
-	if !usableAccessToken(body.AccessToken) {
+	if !policy.UsableOAuthToken(body.AccessToken) {
 		return fail(false, "token endpoint sent no usable access token")
 	}
 	lifetime := oauthNoExpiry
@@ -353,5 +379,9 @@ func (h *Handler) fetchAccessToken(ctx context.Context, cfg policy.OAuth2, refre
 		}
 		lifetime = time.Duration(seconds) * time.Second
 	}
-	return body.AccessToken, lifetime, nil
+	var rotated string
+	if body.RefreshToken != "" && body.RefreshToken != refresh && policy.UsableOAuthToken(body.RefreshToken) {
+		rotated = body.RefreshToken
+	}
+	return body.AccessToken, rotated, lifetime, nil
 }

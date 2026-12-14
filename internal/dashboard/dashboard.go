@@ -713,25 +713,15 @@ func visitKeyNames(cfg *policy.Config, keys map[string]string, keep func(base st
 			fn(name, base, part, true)
 		}
 	}
-	var seen map[string]bool
-	for _, svc := range cfg.Services {
-		for _, kn := range svc.KeyNames() {
-			if _, stored := keys[kn]; stored {
-				continue
-			}
-			base, part := store.SplitPart(kn)
-			if keep != nil && !keep(base) {
-				continue
-			}
-			if seen == nil {
-				seen = map[string]bool{}
-			}
-			if seen[kn] {
-				continue
-			}
-			seen[kn] = true
-			fn(kn, base, part, false)
+	for _, kn := range cfg.AccessList.KeyNames() {
+		if _, stored := keys[kn]; stored {
+			continue
 		}
+		base, part := store.SplitPart(kn)
+		if keep != nil && !keep(base) {
+			continue
+		}
+		fn(kn, base, part, false)
 	}
 }
 
@@ -2293,6 +2283,10 @@ func (b *Backend) deleteKey(w http.ResponseWriter, r *http.Request, sid string) 
 	}
 	b.Mu.Lock()
 	defer b.Mu.Unlock()
+	if slices.Contains(b.Proxy.Config().AccessList.ClientSecretKeys(), name) {
+		http.Redirect(w, r, "/keys/"+name+"?error=oauth-client", http.StatusSeeOther)
+		return
+	}
 	rows, err := b.rows()
 	if err != nil {
 		b.fail(w, sid, err)

@@ -325,8 +325,8 @@ func TestSealTicketAppendFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Encrypt append failure -> 503, ticket not consumed.
-	if w := sealPost(h, "encrypt", map[string]string{"plaintext": "Ada", "aad": "a", "ticket": "FAIL-1"}); w.Code != 503 || !strings.Contains(w.Body.String(), "seal tickets unavailable") {
+	// Encrypt append failure -> 503, generic text (no restart instruction), ticket not consumed.
+	if w := sealPost(h, "encrypt", map[string]string{"plaintext": "Ada", "aad": "a", "ticket": "FAIL-1"}); w.Code != 503 || !strings.Contains(w.Body.String(), "seal tickets unavailable") || strings.Contains(w.Body.String(), "restart") {
 		t.Fatalf("encrypt append failure: %d %s", w.Code, w.Body)
 	}
 	// Match append failure -> 503, ticket not consumed.
@@ -821,5 +821,25 @@ func TestSealTicketsPropertyPass(t *testing.T) {
 	}
 	if strings.Contains(string(raw), "PROP-") || strings.Contains(string(raw), "Ada") {
 		t.Fatal("tickets file leaked ticket text or plaintext")
+	}
+}
+
+func TestSealTicketsRefusedAtStartIncludesRestartInstruction(t *testing.T) {
+	k1, _ := seal.Generate()
+	keys := map[string]string{"NAMES.1": k1, "API_KEY": "sk"}
+	cfg := sealConfig(t, sealAll)
+	dir := t.TempDir()
+	base := filepath.Join(dir, "keys.json")
+	if err := os.WriteFile(SealTicketsPath(base), []byte("malformed line\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := New(cfg, keys, &bytes.Buffer{})
+	if err := h.OpenSeal(base); err == nil {
+		t.Fatal("OpenSeal accepted malformed tickets log")
+	}
+	defer h.CloseSeal()
+	w := sealPost(h, "encrypt", map[string]string{"plaintext": "Ada", "aad": "a", "ticket": "START-1"})
+	if w.Code != 503 || !strings.Contains(w.Body.String(), "seal tickets unavailable") || !strings.Contains(w.Body.String(), "restart") {
+		t.Fatalf("startup-refused tickets log = %d %s, want 503 with restart instruction", w.Code, w.Body)
 	}
 }

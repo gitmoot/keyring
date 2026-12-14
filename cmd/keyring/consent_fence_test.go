@@ -121,3 +121,68 @@ func TestConsentKeysWriteInsideTheFence(t *testing.T) {
 		}
 	}
 }
+
+func TestStoreKeysRotateRefreshTokenCASAndOAuthCheck(t *testing.T) {
+	dir := t.TempDir()
+	oauthCfg := policy.OAuth2{
+		TokenURL:      "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+		ClientID:      "14d82eec-204b-4c2f-b7e8-296a70dab67e",
+		DeviceAuthURL: "https://login.microsoftonline.com/common/oauth2/v2.0/devicecode",
+		Scopes:        []string{"https://graph.microsoft.com/User.Read", "offline_access"},
+	}
+	cfg, err := policy.SaveAccess(
+		policy.Rules{Listen: "127.0.0.1:7701", AllowSources: []string{"127.0.0.1"}, AuditLog: filepath.Join(dir, "audit.log"), AccessFile: filepath.Join(dir, "access.json")},
+		policy.AccessList{
+			Services: map[string]policy.Service{
+				"ms": {Base: "https://graph.microsoft.com", Key: "MS_REFRESH", Auth: policy.AuthOAuth2, OAuth2: &oauthCfg},
+			},
+			Roles: map[string]policy.Role{},
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	storePath := filepath.Join(dir, "keys.json")
+	if err := store.Set(storePath, "MS_REFRESH", "rt-1"); err != nil {
+		t.Fatal(err)
+	}
+	keys, err := store.Load(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k := storeKeys{path: storePath, metaPath: filepath.Join(dir, "keymeta.json"), mu: &sync.Mutex{}, proxy: server.New(cfg, keys, &bytes.Buffer{})}
+
+	// Happy path: matching old token and oauth2 block -> rotated token saved.
+	saved, err := k.RotateRefreshToken("ms", "MS_REFRESH", oauthCfg, "rt-1", "rt-2")
+	if err != nil || !saved {
+		t.Fatalf("RotateRefreshToken matching = (%v, %v), want (true, nil)", saved, err)
+	}
+	after, _ := store.Load(storePath)
+	if after["MS_REFRESH"] != "rt-2" {
+		t.Fatalf("store after rotation = %q, want rt-2", after["MS_REFRESH"])
+	}
+
+	// CAS mismatch (concurrent dashboard edit replaced rt-2 with rt-dashboard): must not overwrite.
+	if err := k.Set("MS_REFRESH", "rt-dashboard"); err != nil {
+		t.Fatal(err)
+	}
+	saved, err = k.RotateRefreshToken("ms", "MS_REFRESH", oauthCfg, "rt-2", "rt-stale")
+	if err != nil || saved {
+		t.Fatalf("RotateRefreshToken CAS mismatch = (%v, %v), want (false, nil)", saved, err)
+	}
+	after, _ = store.Load(storePath)
+	if after["MS_REFRESH"] != "rt-dashboard" {
+		t.Fatalf("CAS mismatch overwrote concurrent edit: %q", after["MS_REFRESH"])
+	}
+
+	// OAuth2 block changed: must not overwrite.
+	otherOAuth := oauthCfg
+	otherOAuth.ClientID = "00000000-0000-0000-0000-000000000001"
+	saved, err = k.RotateRefreshToken("ms", "MS_REFRESH", otherOAuth, "rt-dashboard", "rt-wrong-client")
+	if err != nil || saved {
+		t.Fatalf("RotateRefreshToken oauth mismatch = (%v, %v), want (false, nil)", saved, err)
+	}
+	after, _ = store.Load(storePath)
+	if after["MS_REFRESH"] != "rt-dashboard" {
+		t.Fatalf("oauth mismatch overwrote key: %q", after["MS_REFRESH"])
+	}
+}

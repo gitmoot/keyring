@@ -30,6 +30,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gitmoot/keyring/internal/policy"
 	"github.com/gitmoot/keyring/internal/seal"
@@ -320,7 +321,7 @@ func apiError(w http.ResponseWriter, status int, msg string) {
 }
 
 func validLabel(s string) bool {
-	if len(s) > maxLabel {
+	if utf8.RuneCountInString(s) > maxLabel {
 		return false
 	}
 	for _, r := range s {
@@ -845,7 +846,7 @@ func (s *Server) linkSubmit(w http.ResponseWriter, r *http.Request, id string, p
 	}
 	q.Set("response_type", "code")
 	q.Set("client_id", svc.OAuth2.ClientID)
-	q.Set("redirect_uri", callbackURL(public))
+	q.Set("redirect_uri", CallbackURL(public))
 	if len(svc.OAuth2.Scopes) > 0 {
 		q.Set("scope", strings.Join(svc.OAuth2.Scopes, " "))
 	}
@@ -867,7 +868,8 @@ func (s *Server) linkSubmit(w http.ResponseWriter, r *http.Request, id string, p
 	http.Redirect(w, r, auth.String(), http.StatusSeeOther)
 }
 
-func callbackURL(public *url.URL) string {
+// CallbackURL returns the OAuth redirect_uri for the given public consent base URL.
+func CallbackURL(public *url.URL) string {
 	u := *public
 	u.Path += "/callback"
 	return u.String()
@@ -949,7 +951,7 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request, public *url.UR
 	var refresh, email string
 	if err = s.refuseBitfinex(keys, secret); err == nil {
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-		refresh, email, err = s.exchange(ctx, f.oauth, code, f.verifier, callbackURL(public), secret, f.workspace != nil)
+		refresh, email, err = s.exchange(ctx, f.oauth, code, f.verifier, CallbackURL(public), secret, f.workspace != nil)
 		cancel()
 	}
 	if err != nil {
@@ -1052,12 +1054,12 @@ func (s *Server) exchange(ctx context.Context, cfg policy.OAuth2, code, verifier
 	if !policy.GrantedScopesCover(cfg.Scopes, body.Scope) {
 		return "", "", errors.New("the provider did not grant all required permissions")
 	}
-	if !usableToken(body.RefreshToken) {
+	if !policy.UsableOAuthToken(body.RefreshToken) {
 		return "", "", errors.New("the provider sent no refresh token (check the service's auth_params, e.g. access_type=offline and prompt=consent for Google)")
 	}
 	var email string
 	if verifyIdentity {
-		if !usableToken(body.AccessToken) {
+		if !policy.UsableOAuthToken(body.AccessToken) {
 			return "", "", errors.New("the provider sent no access token")
 		}
 		email, err = workspace.VerifiedEmail(ctx, s.client, body.AccessToken)
@@ -1066,18 +1068,6 @@ func (s *Server) exchange(ctx context.Context, cfg policy.OAuth2, code, verifier
 		}
 	}
 	return body.RefreshToken, email, nil
-}
-
-func usableToken(t string) bool {
-	if t == "" || len(t) > 8192 {
-		return false
-	}
-	for i := range len(t) {
-		if t[i] < 0x21 || t[i] > 0x7e {
-			return false
-		}
-	}
-	return true
 }
 
 func readValue(r *http.Request) (string, error) {

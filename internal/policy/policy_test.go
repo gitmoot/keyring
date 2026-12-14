@@ -855,7 +855,7 @@ func TestTestRequestMethod(t *testing.T) {
 
 func TestGoogleClientValidation(t *testing.T) {
 	cfg := validConfig()
-	cfg.GoogleClient = &GoogleClient{
+	cfg.GoogleClient = &OAuthClient{
 		ClientID:        "123456-abc.apps.googleusercontent.com",
 		ClientSecretKey: "GOOGLE_CONNECT_CLIENT_SECRET",
 	}
@@ -877,7 +877,7 @@ func TestGoogleClientValidation(t *testing.T) {
 		t.Fatalf("google_client with matching oauth2 service refused: %v", err)
 	}
 
-	for name, gc := range map[string]*GoogleClient{
+	for name, gc := range map[string]*OAuthClient{
 		"bad suffix":       {ClientID: "123456-abc.example.com", ClientSecretKey: "GOOGLE_CONNECT_CLIENT_SECRET"},
 		"suffix only":      {ClientID: ".apps.googleusercontent.com", ClientSecretKey: "GOOGLE_CONNECT_CLIENT_SECRET"},
 		"placeholder":      {ClientID: "<your>.apps.googleusercontent.com", ClientSecretKey: "GOOGLE_CONNECT_CLIENT_SECRET"},
@@ -893,7 +893,7 @@ func TestGoogleClientValidation(t *testing.T) {
 
 	// No service may send google_client's secret key upstream.
 	upstream := validConfig()
-	upstream.GoogleClient = &GoogleClient{
+	upstream.GoogleClient = &OAuthClient{
 		ClientID:        "123456-abc.apps.googleusercontent.com",
 		ClientSecretKey: "GOOGLE_CONNECT_CLIENT_SECRET",
 	}
@@ -909,7 +909,7 @@ func TestGoogleClientValidation(t *testing.T) {
 
 func TestMicrosoftClientValidation(t *testing.T) {
 	cfg := validConfig()
-	cfg.MicrosoftClient = &MicrosoftClient{
+	cfg.MicrosoftClient = &OAuthClient{
 		ClientID:        "12345678-90ab-cdef-1234-567890ABCDEF",
 		ClientSecretKey: "MICROSOFT_CONNECT_CLIENT_SECRET",
 	}
@@ -941,7 +941,7 @@ func TestMicrosoftClientValidation(t *testing.T) {
 		t.Fatalf("microsoft_client with matching multi-tenant oauth2 services refused: %v", err)
 	}
 
-	for name, mc := range map[string]*MicrosoftClient{
+	for name, mc := range map[string]*OAuthClient{
 		"non-GUID":        {ClientID: "not-a-guid", ClientSecretKey: "MICROSOFT_CONNECT_CLIENT_SECRET"},
 		"short GUID":      {ClientID: "12345678-90ab-cdef-1234-567890abcde", ClientSecretKey: "MICROSOFT_CONNECT_CLIENT_SECRET"},
 		"non-hex GUID":    {ClientID: "12345678-90ab-cdef-1234-567890abcdeg", ClientSecretKey: "MICROSOFT_CONNECT_CLIENT_SECRET"},
@@ -976,14 +976,14 @@ func TestMicrosoftClientValidation(t *testing.T) {
 			}
 		},
 		"shared with google_client": func(c *Config) {
-			c.GoogleClient = &GoogleClient{
+			c.GoogleClient = &OAuthClient{
 				ClientID:        "123456-abc.apps.googleusercontent.com",
 				ClientSecretKey: "MICROSOFT_CONNECT_CLIENT_SECRET",
 			}
 		},
 	} {
 		bad := validConfig()
-		bad.MicrosoftClient = &MicrosoftClient{
+		bad.MicrosoftClient = &OAuthClient{
 			ClientID:        "12345678-90ab-cdef-1234-567890abcdef",
 			ClientSecretKey: "MICROSOFT_CONNECT_CLIENT_SECRET",
 		}
@@ -997,7 +997,7 @@ func TestMicrosoftClientValidation(t *testing.T) {
 func TestOAuth2DeviceAuthURLAndPublicClient(t *testing.T) {
 	// Microsoft public client with no secret validates (and does not trip key-sharing guards).
 	pub := validConfig()
-	pub.MicrosoftClient = &MicrosoftClient{
+	pub.MicrosoftClient = &OAuthClient{
 		ClientID: "14d82eec-204b-4c2f-b7e8-296a70dab67e",
 	}
 	pub.Services["msgraph-arcana"] = Service{
@@ -1045,7 +1045,7 @@ func TestOAuth2DeviceAuthURLAndPublicClient(t *testing.T) {
 
 	// Google client without a secret is still refused.
 	badGoogle := validConfig()
-	badGoogle.GoogleClient = &GoogleClient{
+	badGoogle.GoogleClient = &OAuthClient{
 		ClientID:        "123456-abc.apps.googleusercontent.com",
 		ClientSecretKey: "",
 	}

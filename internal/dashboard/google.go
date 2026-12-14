@@ -2,6 +2,7 @@ package dashboard
 
 import (
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/url"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gitmoot/keyring/internal/consent"
 	"github.com/gitmoot/keyring/internal/policy"
 	"github.com/gitmoot/keyring/internal/store"
 )
@@ -18,11 +20,9 @@ const (
 	googleConnectSecretKey    = "GOOGLE_CONNECT_CLIENT_SECRET"
 	microsoftConnectSecretKey = "MICROSOFT_CONNECT_CLIENT_SECRET"
 	microsoftPublicClientID   = "14d82eec-204b-4c2f-b7e8-296a70dab67e"
-	googleTokenURL            = "https://oauth2.googleapis.com/token"
 	googleAuthURL             = "https://accounts.google.com/o/oauth2/v2/auth"
 	googleRevokeURL           = "https://oauth2.googleapis.com/revoke"
 	connectLinkTTL            = time.Hour
-	maxConnectLabel           = 100
 )
 
 type oauthTemplate struct {
@@ -45,6 +45,7 @@ type oauthProvider struct {
 	Templates               []oauthTemplate
 	NeedsTenant             bool
 	PublicClientID          string
+	VerificationHosts       []string
 	ClientIDPlaceholder     string
 	ClientSecretPlaceholder string
 	ServicePlaceholder      string
@@ -54,6 +55,7 @@ type oauthProvider struct {
 	AuthURL                 func(tenant string) string
 	DeviceAuthURL           func(tenant string) string
 	TokenURL                func(tenant string) string
+	AdminConsentURL         func(tenant, clientID string) string
 }
 
 var googleProvider = &oauthProvider{
@@ -114,7 +116,7 @@ var googleProvider = &oauthProvider{
 	SetClient:               func(a *policy.AccessList, c *policy.OAuthClient) { a.GoogleClient = c },
 	ClientIDProblem:         policy.GoogleClientIDProblem,
 	AuthURL:                 func(string) string { return googleAuthURL },
-	TokenURL:                func(string) string { return googleTokenURL },
+	TokenURL:                func(string) string { return policy.GoogleTokenURL },
 }
 
 var microsoftProvider = &oauthProvider{
@@ -166,6 +168,7 @@ var microsoftProvider = &oauthProvider{
 	},
 	NeedsTenant:             true,
 	PublicClientID:          microsoftPublicClientID,
+	VerificationHosts:       []string{"microsoft.com", "www.microsoft.com", "login.microsoft.com", "login.microsoftonline.com"},
 	ClientIDPlaceholder:     "00000000-0000-0000-0000-000000000000",
 	ClientSecretPlaceholder: "secret value (not Secret ID)",
 	ServicePlaceholder:      "msgraph-arcana",
@@ -181,6 +184,7 @@ var microsoftProvider = &oauthProvider{
 	TokenURL: func(tenant string) string {
 		return "https://login.microsoftonline.com/" + tenant + "/oauth2/v2.0/token"
 	},
+	AdminConsentURL: microsoftAdminConsentURL,
 }
 
 var oauthProviders = []*oauthProvider{googleProvider, microsoftProvider}
@@ -194,9 +198,27 @@ func (p *oauthProvider) templateByID(id string) (oauthTemplate, bool) {
 	return oauthTemplate{}, false
 }
 
+func (p *oauthProvider) adminConsentURL(tenant, clientID string) string {
+	if p.AdminConsentURL == nil {
+		return ""
+	}
+	return p.AdminConsentURL(tenant, clientID)
+}
+
+func (p *oauthProvider) isManagedSecretKey(name string) bool {
+	if name == p.DefaultSecretKey {
+		return true
+	}
+	suffix, ok := strings.CutPrefix(name, p.DefaultSecretKey+"_")
+	if !ok || suffix == "" {
+		return false
+	}
+	n, err := strconv.Atoi(suffix)
+	return err == nil && n >= 2
+}
+
 func registerOAuthProviders(b *Backend) {
 	for _, p := range oauthProviders {
-		p := p
 		b.Admin.Handle("GET /"+p.ID, func(w http.ResponseWriter, r *http.Request, sid string) {
 			b.oauthConnectPage(w, r, sid, p)
 		})
@@ -238,18 +260,6 @@ type oauthConnectForm struct {
 	Template string
 }
 
-func validConnectLabel(s string) bool {
-	if s == "" || len(s) > maxConnectLabel {
-		return false
-	}
-	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
-			return false
-		}
-	}
-	return true
-}
-
 func hasControlChar(s string) bool {
 	for _, r := range s {
 		if r < 0x20 || r == 0x7f {
@@ -269,19 +279,15 @@ func (p *oauthProvider) secretKeyFor(access policy.AccessList, keys map[string]s
 		return c.ClientSecretKey
 	}
 	used := map[string]bool{}
-	if access.GoogleClient != nil && access.GoogleClient.ClientSecretKey != "" {
-		used[access.GoogleClient.ClientSecretKey] = true
-	}
-	if access.MicrosoftClient != nil && access.MicrosoftClient.ClientSecretKey != "" {
-		used[access.MicrosoftClient.ClientSecretKey] = true
+	for _, op := range oauthProviders {
+		if c := op.GetClient(access); c != nil && c.ClientSecretKey != "" {
+			used[c.ClientSecretKey] = true
+		}
 	}
 	for _, svc := range access.Services {
 		for _, k := range svc.KeyNames() {
 			base, _ := store.SplitPart(k)
 			used[base] = true
-		}
-		if svc.OAuth2 != nil && svc.OAuth2.ClientSecretKey != "" {
-			used[svc.OAuth2.ClientSecretKey] = true
 		}
 	}
 	for n := 1; ; n++ {
@@ -355,9 +361,7 @@ func (b *Backend) renderOAuthConnect(w http.ResponseWriter, r *http.Request, sid
 		data["Notice"] = r.URL.Query().Get("done")
 	}
 	if consentOn {
-		u := cfg.Consent.PublicBase()
-		u.Path += "/callback"
-		data["RedirectURI"] = u.String()
+		data["RedirectURI"] = consent.CallbackURL(cfg.Consent.PublicBase())
 	}
 	if pageUsable {
 		client := p.GetClient(cfg.AccessList)
@@ -385,11 +389,11 @@ func (b *Backend) renderOAuthConnect(w http.ResponseWriter, r *http.Request, sid
 					Key:       svc.Key,
 					Scopes:    slices.Clone(svc.OAuth2.Scopes),
 					HasValue:  hasVal,
-					CanLink:   consentOn && svc.OAuth2.CanSignIn() && !(p.PublicClientID != "" && svc.OAuth2.ClientSecretKey == ""),
+					CanLink:   consentOn && svc.OAuth2.CanSignIn(),
 					CanDevice: p.DeviceAuthURL != nil && svc.OAuth2.CanDeviceSignIn(),
 				}
 				if p.DeviceAuthURL != nil {
-					if fv, ok := b.deviceFlowSnapshot(name); ok {
+					if fv, ok := b.deviceFlowSnapshot(name, svc, hasVal); ok {
 						switch fv.state {
 						case deviceFlowPending:
 							if !b.Now().Before(fv.expiresAt) {
@@ -397,8 +401,6 @@ func (b *Backend) renderOAuthConnect(w http.ResponseWriter, r *http.Request, sid
 							} else {
 								row.StatusText = "Waiting for sign-in (code " + fv.userCode + ", until " + fv.expiresAt.UTC().Format("15:04 UTC") + ")"
 							}
-						case deviceFlowConnected:
-							row.StatusText = "Connected"
 						case deviceFlowFailed:
 							row.StatusText = "Sign-in failed: " + fv.reason
 						}
@@ -419,7 +421,7 @@ func (b *Backend) renderOAuthConnect(w http.ResponseWriter, r *http.Request, sid
 					}
 					if ok {
 						row.Tenant = tenant
-						row.AdminConsentURL = microsoftAdminConsentURL(tenant, svc.OAuth2.ClientID)
+						row.AdminConsentURL = p.adminConsentURL(tenant, svc.OAuth2.ClientID)
 					}
 				}
 				rows = append(rows, row)
@@ -462,41 +464,23 @@ func (b *Backend) saveOAuthClient(w http.ResponseWriter, r *http.Request, sid st
 		again(http.StatusForbidden, "Enter your dashboard password to save the "+p.DisplayName+" client.")
 		return
 	}
-	if usePublic {
-		b.Mu.Lock()
-		defer b.Mu.Unlock()
-
-		next, err := policy.LoadAccess(b.rules().AccessFile)
-		if err != nil {
-			b.fail(w, sid, err)
+	if !usePublic {
+		if !b.consentOn(b.Proxy.Config()) {
+			again(http.StatusBadRequest, "Sign-in links are off. Use "+p.DisplayName+"'s public client, or add a consent block to rules.json to use your own app.")
 			return
 		}
-		p.SetClient(&next, &policy.OAuthClient{
-			ClientID: p.PublicClientID,
-		})
-		if err := (&policy.Config{Rules: b.rules(), AccessList: next}).Validate(); err != nil {
-			again(http.StatusBadRequest, err.Error())
+		if msg := p.ClientIDProblem(clientID); msg != "" {
+			again(http.StatusBadRequest, msg)
 			return
 		}
-		if err := b.saveAndApply(next); err != nil {
-			b.fail(w, sid, err)
+		if clientSecret == "" {
+			again(http.StatusBadRequest, "Enter the "+p.DisplayName+" client secret.")
 			return
 		}
-		b.Admin.Audit(p.ID+"_client_set", sid, map[string]any{"client_id": p.PublicClientID, "public": true})
-		http.Redirect(w, r, "/"+p.ID+"?done=client", http.StatusSeeOther)
-		return
-	}
-	if msg := p.ClientIDProblem(clientID); msg != "" {
-		again(http.StatusBadRequest, msg)
-		return
-	}
-	if clientSecret == "" {
-		again(http.StatusBadRequest, "Enter the "+p.DisplayName+" client secret.")
-		return
-	}
-	if hasControlChar(clientSecret) {
-		again(http.StatusBadRequest, "The client secret has a line break or control character inside it, so it was not saved.")
-		return
+		if hasControlChar(clientSecret) {
+			again(http.StatusBadRequest, "The client secret has a line break or control character inside it, so it was not saved.")
+			return
+		}
 	}
 
 	b.Mu.Lock()
@@ -507,34 +491,114 @@ func (b *Backend) saveOAuthClient(w http.ResponseWriter, r *http.Request, sid st
 		b.fail(w, sid, err)
 		return
 	}
-	keys, err := store.Load(b.StorePath)
-	if err != nil {
-		b.fail(w, sid, err)
-		return
-	}
-	secretKey := p.secretKeyFor(next, keys, clientID)
-	p.SetClient(&next, &policy.OAuthClient{
-		ClientID:        clientID,
-		ClientSecretKey: secretKey,
-	})
-	if err := (&policy.Config{Rules: b.rules(), AccessList: next}).Validate(); err != nil {
-		again(http.StatusBadRequest, err.Error())
-		return
+	var prevSecretKey string
+	if prev := p.GetClient(next); prev != nil {
+		prevSecretKey = prev.ClientSecretKey
 	}
 
-	var status int
-	var refusal string
-	err = CommitStore(b.Proxy, b.StorePath, StoreChange{
-		Edit: func(cfg *policy.Config, keys map[string]string) error {
-			// Held under Mu since the key was picked: only the dashboard
-			// and consent links write the store, and both take Mu.
-			keys[secretKey] = clientSecret
-			if err := b.Proxy.CheckStoredKeyChange(cfg.AccessList, keys); err != nil {
+	var (
+		secretKey string
+		status    int
+		refusal   string
+		cleaned   []string
+	)
+	err = b.Proxy.SealFence(func() error {
+		var (
+			keys      map[string]string
+			oldSecret string
+			hadOld    bool
+		)
+		if usePublic {
+			var err error
+			keys, err = store.Load(b.StorePath)
+			if err != nil {
+				return err
+			}
+			p.SetClient(&next, &policy.OAuthClient{
+				ClientID: p.PublicClientID,
+			})
+			if err := (&policy.Config{Rules: b.rules(), AccessList: next}).Validate(); err != nil {
 				status, refusal = http.StatusBadRequest, err.Error()
 				return errRefused
 			}
-			return nil
-		},
+			if err := b.Proxy.CheckStoredKeyChange(next, keys); err != nil {
+				status, refusal = http.StatusBadRequest, err.Error()
+				return errRefused
+			}
+		} else {
+			var err error
+			keys, err = store.Update(b.StorePath, func(keys map[string]string) error {
+				secretKey = p.secretKeyFor(next, keys, clientID)
+				p.SetClient(&next, &policy.OAuthClient{
+					ClientID:        clientID,
+					ClientSecretKey: secretKey,
+				})
+				if err := (&policy.Config{Rules: b.rules(), AccessList: next}).Validate(); err != nil {
+					status, refusal = http.StatusBadRequest, err.Error()
+					return errRefused
+				}
+				oldSecret, hadOld = keys[secretKey]
+				keys[secretKey] = clientSecret
+				if err := b.Proxy.CheckStoredKeyChange(next, keys); err != nil {
+					status, refusal = http.StatusBadRequest, err.Error()
+					return errRefused
+				}
+				return nil
+			})
+			if err != nil {
+				return err
+			}
+		}
+
+		saved, err := policy.SaveAccess(b.rules(), next)
+		if err != nil {
+			if !usePublic {
+				_, rbErr := store.Update(b.StorePath, func(keys map[string]string) error {
+					if hadOld {
+						keys[secretKey] = oldSecret
+					} else {
+						delete(keys, secretKey)
+					}
+					return nil
+				})
+				if rbErr != nil {
+					err = errors.Join(err, fmt.Errorf("rolling back the client secret failed too: %w", rbErr))
+				}
+			}
+			return err
+		}
+
+		// Remove secrets left by earlier clients of this provider once nothing
+		// in access.json references them.
+		referenced := map[string]bool{}
+		for _, k := range next.KeyNames() {
+			base, _ := store.SplitPart(k)
+			referenced[k] = true
+			referenced[base] = true
+		}
+		var stale []string
+		for k := range keys {
+			if k == secretKey || referenced[k] {
+				continue
+			}
+			if k == prevSecretKey || p.isManagedSecretKey(k) {
+				stale = append(stale, k)
+			}
+		}
+		if len(stale) > 0 {
+			if updated, cleanErr := store.Update(b.StorePath, func(keys map[string]string) error {
+				for _, k := range stale {
+					delete(keys, k)
+				}
+				return nil
+			}); cleanErr == nil {
+				keys = updated
+				cleaned = stale
+			}
+		}
+
+		b.Proxy.Swap(saved, keys)
+		return nil
 	})
 	if errors.Is(err, errRefused) {
 		again(status, refusal)
@@ -544,13 +608,17 @@ func (b *Backend) saveOAuthClient(w http.ResponseWriter, r *http.Request, sid st
 		b.fail(w, sid, err)
 		return
 	}
-	_ = NoteKeyChange(b.MetaPath, secretKey, false, b.Now())
-
-	if err := b.saveAndApply(next); err != nil {
-		b.fail(w, sid, err)
-		return
+	if !usePublic {
+		_ = NoteKeyChange(b.MetaPath, secretKey, false, b.Now())
 	}
-	b.Admin.Audit(p.ID+"_client_set", sid, map[string]any{"client_id": clientID})
+	for _, k := range cleaned {
+		_ = NoteKeyChange(b.MetaPath, k, true, b.Now())
+	}
+	if usePublic {
+		b.Admin.Audit(p.ID+"_client_set", sid, map[string]any{"client_id": p.PublicClientID, "public": true})
+	} else {
+		b.Admin.Audit(p.ID+"_client_set", sid, map[string]any{"client_id": clientID})
+	}
 	http.Redirect(w, r, "/"+p.ID+"?done=client", http.StatusSeeOther)
 }
 
@@ -605,12 +673,12 @@ func (b *Backend) createOAuthService(w http.ResponseWriter, r *http.Request, sid
 	if !isPublic {
 		if !b.consentOn(b.Proxy.Config()) {
 			b.Mu.Unlock()
-			b.renderOAuthConnect(w, r, sid, p, http.StatusServiceUnavailable, oauthConnectForm{}, "", "")
+			again(http.StatusBadRequest, "Sign-in links are off. Switch to "+p.DisplayName+"'s public client, or add a consent block to rules.json.")
 			return
 		}
-		if !validConnectLabel(f.Label) {
+		if f.Label == "" {
 			b.Mu.Unlock()
-			again(http.StatusBadRequest, "Enter the person's name (at most 100 characters, no control characters).")
+			again(http.StatusBadRequest, "Enter the person's name.")
 			return
 		}
 	}
@@ -630,13 +698,11 @@ func (b *Backend) createOAuthService(w http.ResponseWriter, r *http.Request, sid
 		again(http.StatusConflict, "The key "+keyName+" already holds a value. Pick another service name.")
 		return
 	}
-	for otherName, other := range next.Services {
-		for _, k := range other.KeyNames() {
-			if base, _ := store.SplitPart(k); k == keyName || base == keyName {
-				b.Mu.Unlock()
-				again(http.StatusConflict, "The key "+keyName+" is already used by service "+otherName+". Pick another service name.")
-				return
-			}
+	for _, k := range next.KeyNames() {
+		if base, _ := store.SplitPart(k); k == keyName || base == keyName {
+			b.Mu.Unlock()
+			again(http.StatusConflict, "The key "+keyName+" is already in use. Pick another service name.")
+			return
 		}
 	}
 	if !isPublic {
@@ -655,10 +721,12 @@ func (b *Backend) createOAuthService(w http.ResponseWriter, r *http.Request, sid
 		TokenURL:        p.TokenURL(f.Tenant),
 		ClientID:        client.ClientID,
 		ClientSecretKey: client.ClientSecretKey,
-		AuthURL:         p.AuthURL(f.Tenant),
 		RevokeURL:       p.RevokeURL,
 		Scopes:          slices.Clone(tmpl.Scopes),
-		AuthParams:      maps.Clone(p.AuthParams),
+	}
+	if !isPublic {
+		oauth.AuthURL = p.AuthURL(f.Tenant)
+		oauth.AuthParams = maps.Clone(p.AuthParams)
 	}
 	if p.DeviceAuthURL != nil {
 		oauth.DeviceAuthURL = p.DeviceAuthURL(f.Tenant)
@@ -702,6 +770,10 @@ func (b *Backend) createOAuthService(w http.ResponseWriter, r *http.Request, sid
 
 	linkURL, expires, err := b.Links.NewLink(f.Service, f.Label, connectLinkTTL)
 	if err != nil {
+		if errors.Is(err, consent.ErrBadLabel) {
+			b.renderOAuthConnect(w, r, sid, p, http.StatusBadRequest, oauthConnectForm{}, "Service "+f.Service+" was added and kept, but the person's name must be at most 100 characters without control characters. Use New link below to try again.", "")
+			return
+		}
 		b.renderOAuthConnect(w, r, sid, p, http.StatusServiceUnavailable, oauthConnectForm{}, "Service "+f.Service+" was added and kept, but the sign-in link could not be made: "+err.Error()+". Use New link below to try again.", "")
 		return
 	}
@@ -709,11 +781,7 @@ func (b *Backend) createOAuthService(w http.ResponseWriter, r *http.Request, sid
 		"service": f.Service,
 		"label":   f.Label,
 	})
-	var adminConsentURL string
-	if p.NeedsTenant {
-		adminConsentURL = microsoftAdminConsentURL(f.Tenant, client.ClientID)
-	}
-	b.renderOAuthLink(w, sid, p, f.Service, f.Label, linkURL, adminConsentURL, expires)
+	b.renderOAuthLink(w, sid, p, f.Service, f.Label, linkURL, p.adminConsentURL(f.Tenant, client.ClientID), expires)
 }
 
 func (b *Backend) newOAuthLink(w http.ResponseWriter, r *http.Request, sid string, p *oauthProvider) {
@@ -731,8 +799,8 @@ func (b *Backend) newOAuthLink(w http.ResponseWriter, r *http.Request, sid strin
 		again(http.StatusForbidden, "Enter your dashboard password to make a new link.")
 		return
 	}
-	if !validConnectLabel(label) {
-		again(http.StatusBadRequest, "Enter the person's name (at most 100 characters, no control characters).")
+	if label == "" {
+		again(http.StatusBadRequest, "Enter the person's name.")
 		return
 	}
 	svc, ok := cfg.Services[service]
@@ -740,12 +808,16 @@ func (b *Backend) newOAuthLink(w http.ResponseWriter, r *http.Request, sid strin
 		again(http.StatusNotFound, "Unknown "+p.DisplayName+" service.")
 		return
 	}
-	if p.PublicClientID != "" && svc.OAuth2.ClientSecretKey == "" {
-		again(http.StatusBadRequest, "This service uses Microsoft's public client and cannot use a sign-in link. Use Sign in with a code instead.")
+	if !svc.OAuth2.CanSignIn() {
+		again(http.StatusBadRequest, "This service cannot use a sign-in link. Use Sign in with a code instead.")
 		return
 	}
 	linkURL, expires, err := b.Links.NewLink(service, label, connectLinkTTL)
 	if err != nil {
+		if errors.Is(err, consent.ErrBadLabel) {
+			again(http.StatusBadRequest, "Enter the person's name (at most 100 characters, no control characters).")
+			return
+		}
 		again(http.StatusServiceUnavailable, "The sign-in link could not be made: "+err.Error()+".")
 		return
 	}
@@ -754,10 +826,8 @@ func (b *Backend) newOAuthLink(w http.ResponseWriter, r *http.Request, sid strin
 		"label":   label,
 	})
 	var adminConsentURL string
-	if p.NeedsTenant {
-		if tenant, ok := policy.MicrosoftTenantFromURL(svc.OAuth2.AuthURL); ok {
-			adminConsentURL = microsoftAdminConsentURL(tenant, svc.OAuth2.ClientID)
-		}
+	if tenant, ok := policy.MicrosoftTenantFromURL(svc.OAuth2.AuthURL); ok {
+		adminConsentURL = p.adminConsentURL(tenant, svc.OAuth2.ClientID)
 	}
 	b.renderOAuthLink(w, sid, p, service, label, linkURL, adminConsentURL, expires)
 }

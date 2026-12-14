@@ -312,7 +312,8 @@ func check(configPath, storePath string, stdout io.Writer) error {
 		return nil
 	}
 	if missing := missingKeys(cfg, keys); len(missing) > 0 {
-		return fmt.Errorf("keys not in the store: %s", strings.Join(missing, ", "))
+		fmt.Fprintf(stdout, "warning: keys not in the store (their services answer 503): %s\n", strings.Join(missing, ", "))
+		return nil
 	}
 	fmt.Fprintln(stdout, "every service's key is in the store")
 	return nil
@@ -407,22 +408,29 @@ func serve(configPath, storePath string, stderr io.Writer) error {
 	} else {
 		handler.SetValueMeta(order, labels)
 	}
+	keysWriter := storeKeys{path: storePath, metaPath: metaPath, mu: changes, proxy: handler}
+	handler.SetOAuthRefreshSaver(keysWriter.RotateRefreshToken)
 	var consentSrv *consent.Server
 	var links dashboardpkg.LinkMaker
 	if cfg.Consent != nil {
-		consentSrv = consent.New(handler.Config, storeKeys{path: storePath, metaPath: metaPath, mu: changes, proxy: handler}, audit)
+		consentSrv = consent.New(handler.Config, keysWriter, audit)
 		links = consentSrv
 	}
+	var dashBackend *dashboardpkg.Backend
 	dashboard, dashboardSrv, err := startDashboard(cfg, audit, stderr, func(a *admin.Server) {
 		reqs := requests.Open(filepath.Join(filepath.Dir(storePath), "requests.json"))
 		handler.SetRequests(reqs)
-		dashboardpkg.Register(&dashboardpkg.Backend{
+		dashBackend = &dashboardpkg.Backend{
 			Mu: changes, StorePath: storePath, MetaPath: metaPath, Requests: reqs,
 			Proxy: handler, Admin: a, Links: links, Version: version,
-		})
+		}
+		dashboardpkg.Register(dashBackend)
 	})
 	if err != nil {
 		return err
+	}
+	if dashBackend != nil {
+		defer dashBackend.StopDeviceFlows()
 	}
 	if dashboardSrv != nil {
 		defer dashboardSrv.Close()

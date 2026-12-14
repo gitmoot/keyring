@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -89,14 +90,10 @@ func (b *Backend) sleepDevice(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func (b *Backend) validDeviceVerificationURI(raw string) bool {
+func (b *Backend) validDeviceVerificationURI(p *oauthProvider, raw string) bool {
 	if b.deviceHostOK != nil {
 		return b.deviceHostOK(raw)
 	}
-	return validMicrosoftVerificationURI(raw)
-}
-
-func validMicrosoftVerificationURI(raw string) bool {
 	if raw == "" || len(raw) > 512 || hasControlChar(raw) {
 		return false
 	}
@@ -104,12 +101,7 @@ func validMicrosoftVerificationURI(raw string) bool {
 	if err != nil || u.Scheme != "https" || u.User != nil || u.Port() != "" {
 		return false
 	}
-	switch strings.ToLower(u.Hostname()) {
-	case "microsoft.com", "www.microsoft.com", "login.microsoft.com", "login.microsoftonline.com":
-		return true
-	default:
-		return false
-	}
+	return slices.Contains(p.VerificationHosts, strings.ToLower(u.Hostname()))
 }
 
 func validUserCode(s string) bool {
@@ -118,18 +110,6 @@ func validUserCode(s string) bool {
 	}
 	for i := 0; i < len(s); i++ {
 		if s[i] < 0x20 || s[i] > 0x7e {
-			return false
-		}
-	}
-	return true
-}
-
-func usableOAuthToken(t string) bool {
-	if t == "" || len(t) > 8192 {
-		return false
-	}
-	for i := 0; i < len(t); i++ {
-		if t[i] < 0x21 || t[i] > 0x7e {
 			return false
 		}
 	}
@@ -158,34 +138,62 @@ func (b *Backend) StopDeviceFlows() {
 	}
 }
 
-func (b *Backend) deviceFlowSnapshot(service string) (deviceFlowView, bool) {
+func (b *Backend) deviceFlowSnapshot(service string, svc policy.Service, hasVal bool) (deviceFlowView, bool) {
 	b.deviceMu.Lock()
 	defer b.deviceMu.Unlock()
 	f, ok := b.deviceFlows[service]
 	if !ok {
 		return deviceFlowView{}, false
 	}
-	return deviceFlowView{
-		state:     f.state,
-		userCode:  f.userCode,
-		expiresAt: f.expiresAt,
-		reason:    f.reason,
-	}, true
+	matches := svc.Auth == policy.AuthOAuth2 && svc.Key == f.key && svc.OAuth2.Equal(&f.oauth)
+	switch f.state {
+	case deviceFlowPending:
+		if !matches {
+			return deviceFlowView{}, false
+		}
+		return deviceFlowView{
+			state:     f.state,
+			userCode:  f.userCode,
+			expiresAt: f.expiresAt,
+		}, true
+	case deviceFlowFailed:
+		if !matches {
+			delete(b.deviceFlows, service)
+			return deviceFlowView{}, false
+		}
+		return deviceFlowView{
+			state:  f.state,
+			reason: f.reason,
+		}, true
+	default:
+		// "Connected" comes only from the key being stored; drop finished
+		// connected entries once the service or stored key no longer matches.
+		if !matches || !hasVal {
+			delete(b.deviceFlows, service)
+		}
+		return deviceFlowView{}, false
+	}
 }
 
-func (b *Backend) deviceFlowCapacityOK(service string) bool {
-	b.deviceMu.Lock()
-	defer b.deviceMu.Unlock()
+// countActiveDeviceFlowsLocked counts pending flows for services other than exclude.
+// Callers hold b.deviceMu.
+func (b *Backend) countActiveDeviceFlowsLocked(exclude string) int {
 	active := 0
 	for name, f := range b.deviceFlows {
-		if name == service {
+		if name == exclude {
 			continue
 		}
 		if f.state == deviceFlowPending {
 			active++
 		}
 	}
-	return active < maxDeviceFlows
+	return active
+}
+
+func (b *Backend) deviceFlowCapacityOK(service string) bool {
+	b.deviceMu.Lock()
+	defer b.deviceMu.Unlock()
+	return b.countActiveDeviceFlowsLocked(service) < maxDeviceFlows
 }
 
 func (b *Backend) registerDeviceFlow(f *deviceFlow) bool {
@@ -194,16 +202,7 @@ func (b *Backend) registerDeviceFlow(f *deviceFlow) bool {
 	if b.deviceFlows == nil {
 		b.deviceFlows = map[string]*deviceFlow{}
 	}
-	active := 0
-	for name, existing := range b.deviceFlows {
-		if name == f.service {
-			continue
-		}
-		if existing.state == deviceFlowPending {
-			active++
-		}
-	}
-	if active >= maxDeviceFlows {
+	if b.countActiveDeviceFlowsLocked(f.service) >= maxDeviceFlows {
 		return false
 	}
 	if old, ok := b.deviceFlows[f.service]; ok && old.cancel != nil {
@@ -321,7 +320,7 @@ func (b *Backend) startDeviceSignIn(w http.ResponseWriter, r *http.Request, sid 
 		again(http.StatusBadGateway, "The provider sent an invalid response for device sign-in.")
 		return
 	}
-	if !usableOAuthToken(body.DeviceCode) || !validUserCode(body.UserCode) || !b.validDeviceVerificationURI(body.VerificationURI) || body.ExpiresIn <= 0 {
+	if !policy.UsableOAuthToken(body.DeviceCode) || !validUserCode(body.UserCode) || !b.validDeviceVerificationURI(p, body.VerificationURI) || body.ExpiresIn <= 0 {
 		b.Admin.Audit("device_failed", sid, map[string]any{"service": service, "reason": "invalid_response"})
 		again(http.StatusBadGateway, "The provider sent an unusable device sign-in response (code, link, or expiry refused).")
 		return
@@ -486,7 +485,7 @@ func (b *Backend) pollDeviceFlow(ctx context.Context, flow *deviceFlow, deviceCo
 			fail("scope_missing")
 			return
 		}
-		if !usableOAuthToken(body.RefreshToken) {
+		if !policy.UsableOAuthToken(body.RefreshToken) {
 			fail("no_refresh_token")
 			return
 		}
