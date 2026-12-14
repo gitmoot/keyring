@@ -236,6 +236,14 @@ func registerOAuthProviders(b *Backend) {
 				b.startDeviceSignIn(w, r, sid, p)
 			})
 		}
+		if p.PublicClientID != "" {
+			b.Admin.Handle("POST /"+p.ID+"/link-start", func(w http.ResponseWriter, r *http.Request, sid string) {
+				b.startLinkSignIn(w, r, sid, p)
+			})
+			b.Admin.Handle("POST /"+p.ID+"/link-finish", func(w http.ResponseWriter, r *http.Request, sid string) {
+				b.finishLinkSignIn(w, r, sid, p)
+			})
+		}
 	}
 }
 
@@ -246,6 +254,7 @@ type oauthServiceRow struct {
 	AdminConsentURL string
 	Scopes          []string
 	HasValue        bool
+	CanPKCELink     bool
 	CanLink         bool
 	CanDevice       bool
 	StatusText      string
@@ -384,15 +393,22 @@ func (b *Backend) renderOAuthConnect(w http.ResponseWriter, r *http.Request, sid
 					continue
 				}
 				hasVal := keyStored(keys, svc.Key)
+				_, canPKCELink := microsoftPublicLinkTenant(svc)
 				row := oauthServiceRow{
-					Name:      name,
-					Key:       svc.Key,
-					Scopes:    slices.Clone(svc.OAuth2.Scopes),
-					HasValue:  hasVal,
-					CanLink:   consentOn && svc.OAuth2.CanSignIn(),
-					CanDevice: p.DeviceAuthURL != nil && svc.OAuth2.CanDeviceSignIn(),
+					Name:        name,
+					Key:         svc.Key,
+					Scopes:      slices.Clone(svc.OAuth2.Scopes),
+					HasValue:    hasVal,
+					CanPKCELink: p.PublicClientID != "" && canPKCELink,
+					CanLink:     consentOn && svc.OAuth2.CanSignIn(),
+					CanDevice:   p.DeviceAuthURL != nil && svc.OAuth2.CanDeviceSignIn(),
 				}
-				if p.DeviceAuthURL != nil {
+				if p.PublicClientID != "" {
+					if exp, ok := b.linkFlowSnapshot(name, svc); ok {
+						row.StatusText = "Waiting for sign-in (link, until " + exp.UTC().Format("15:04 UTC") + ")"
+					}
+				}
+				if row.StatusText == "" && p.DeviceAuthURL != nil {
 					if fv, ok := b.deviceFlowSnapshot(name, svc, hasVal); ok {
 						switch fv.state {
 						case deviceFlowPending:
@@ -418,6 +434,9 @@ func (b *Backend) renderOAuthConnect(w http.ResponseWriter, r *http.Request, sid
 					tenant, ok := policy.MicrosoftTenantFromURL(svc.OAuth2.AuthURL)
 					if !ok {
 						tenant, ok = policy.MicrosoftTenantFromURL(svc.OAuth2.DeviceAuthURL)
+					}
+					if !ok {
+						tenant, ok = policy.MicrosoftTenantFromURL(svc.OAuth2.TokenURL)
 					}
 					if ok {
 						row.Tenant = tenant

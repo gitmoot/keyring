@@ -63,9 +63,10 @@ type Backend struct {
 	// settingsAndStore acquires Mu.
 	beforeSettingsAndStore func()
 
-	// Device sign-in flows (in memory only; a restart ends them).
+	// Device and PKCE link sign-in flows (in memory only; a restart ends them).
 	deviceMu          sync.Mutex
 	deviceFlows       map[string]*deviceFlow
+	linkFlows         map[string]*linkFlow
 	deviceDefaultHTTP *http.Client
 	deviceClient      *http.Client                                     // test hook
 	deviceSleep       func(ctx context.Context, d time.Duration) error // test hook

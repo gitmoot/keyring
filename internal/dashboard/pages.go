@@ -13,7 +13,7 @@ var pages = template.Must(template.New("pages").Parse(`
 <a href="/access" class="nav{{if or (eq .Page "access") (eq .Page "cell") (eq .Page "agent") (eq .Page "newagent") (eq .Page "token")}} on{{end}}">Agents<span class="n">{{.Nav.Agents}}</span></a>
 <a href="/projects" class="nav{{if or (eq .Page "projects") (eq .Page "project")}} on{{end}}">Projects<span class="n">{{.Nav.Projects}}</span></a>
 <a href="/google" class="nav{{if or (eq .Page "google") (eq .Page "googlelink")}} on{{end}}">Google</a>
-<a href="/microsoft" class="nav{{if or (eq .Page "microsoft") (eq .Page "microsoftlink") (eq .Page "microsoftdevice")}} on{{end}}">Microsoft 365</a>
+<a href="/microsoft" class="nav{{if or (eq .Page "microsoft") (eq .Page "microsoftlink") (eq .Page "microsoftdevice") (eq .Page "microsoftlinksignin") (eq .Page "microsoftlinkdone")}} on{{end}}">Microsoft 365</a>
 <a href="/activity" class="nav{{if eq .Page "activity"}} on{{end}}">Activity</a>
 <a href="/access#requests" class="nav">Requests<span class="n{{if .PendingCount}} hot{{end}}">{{.PendingCount}}</span></a>
 </nav>
@@ -596,7 +596,7 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 </div>
 {{else}}
 {{if eq .Notice "client"}}<p class="notice">{{.Provider.DisplayName}} client saved.</p>{{end}}
-{{if eq .Notice "service"}}<p class="notice">Service added. Use Sign in with a code below to connect it.</p>{{end}}
+{{if eq .Notice "service"}}<p class="notice">Service added. Use Sign in with a link or Sign in with a code below to connect it.</p>{{end}}
 {{with .Error}}<p class="error">{{.}}</p>{{end}}
 {{if not .Client}}
 <div class="card">
@@ -609,7 +609,7 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 <li>Enable the Gmail, Calendar and Drive APIs as needed.</li>
 </ol>
 {{else}}
-<p><strong>Public client (no Entra app registration):</strong> uses Microsoft's first-party <em>Microsoft Graph Command Line Tools</em> (<code class="mono">{{.Provider.PublicClientID}}</code>) and signs in with a device code on any device.</p>
+<p><strong>Public client (no Entra app registration):</strong> uses Microsoft's first-party <em>Microsoft Graph Command Line Tools</em> (<code class="mono">{{.Provider.PublicClientID}}</code>) and signs in with a link or device code on any device. If your organisation uses security defaults, use Sign in with a link.</p>
 {{with .ClientError}}<p class="error">{{.}}</p>{{end}}
 <form method="post" action="/{{.Provider.ID}}/client"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="public" value="1">
 {{template "password" .}}
@@ -643,6 +643,7 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 </div>
 <div class="card">
 <h2>{{.Provider.DisplayName}} accounts</h2>
+{{if .Provider.PublicClientID}}<p class="hint">If your organisation uses security defaults, use Sign in with a link.</p>{{end}}
 {{if .Services}}
 <div class="tablewrap"><table class="t">
 <thead><tr><th>Service</th>{{if .Provider.NeedsTenant}}<th>Tenant</th>{{end}}<th>Scopes</th><th>Status</th><th>Reconnect</th></tr></thead>
@@ -652,7 +653,11 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 {{if $.Provider.NeedsTenant}}<td><span class="mono">{{.Tenant}}</span>{{with .AdminConsentURL}}<div class="sub">Admin consent: <code class="mono">{{.}}</code></div>{{end}}</td>{{end}}
 <td class="mono">{{range $i, $s := .Scopes}}{{if $i}}<br>{{end}}{{$s}}{{end}}</td>
 <td>{{if .StatusMuted}}<span class="mute">{{.StatusText}}</span>{{else}}{{.StatusText}}{{end}}</td>
-<td>{{if .CanDevice}}<details><summary>Sign in with a code</summary>
+<td>{{if .CanPKCELink}}<details><summary>Sign in with a link</summary>
+<form method="post" action="/{{$.Provider.ID}}/link-start"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="service" value="{{.Name}}">
+{{template "password" $}}
+<div class="actions"><button>Sign in with a link</button></div>
+</form></details>{{end}}{{if .CanDevice}}<details><summary>Sign in with a code</summary>
 <form method="post" action="/{{$.Provider.ID}}/device"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="service" value="{{.Name}}">
 {{template "password" $}}
 <div class="actions"><button>Sign in with a code</button></div>
@@ -682,6 +687,8 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 {{define "googlelink"}}{{template "oauthlink" .}}{{end}}
 {{define "microsoftlink"}}{{template "oauthlink" .}}{{end}}
 {{define "microsoftdevice"}}{{template "oauthdevice" .}}{{end}}
+{{define "microsoftlinksignin"}}{{template "oauthlinksignin" .}}{{end}}
+{{define "microsoftlinkdone"}}{{template "oauthlinkdone" .}}{{end}}
 
 {{define "oauthlink"}}{{template "top" .}}
 <div class="head"><a class="back" href="/{{.Provider.ID}}">{{.Provider.DisplayName}}</a><h1>Sign-in link for {{.Service}}</h1></div>
@@ -703,6 +710,36 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 <p class="hint">Expires {{.Expires}}.</p>
 <p>Open the link on any device, enter the code, sign in, accept.</p>
 <p class="hint">Refresh the {{.Provider.DisplayName}} page to see the status. After sign-in completes, grant an agent access on the <a href="/access">Agents</a> page.</p>
+<div class="actions"><a class="btn ghost" href="/{{.Provider.ID}}">Back to {{.Provider.DisplayName}}</a></div>
+</div>
+{{template "bottom"}}{{end}}
+
+{{define "oauthlinksignin"}}{{template "top" .}}
+<div class="head"><a class="back" href="/{{.Provider.ID}}">{{.Provider.DisplayName}}</a><h1>Sign in with a link for {{.Service}}</h1></div>
+<div class="card">
+<label>Sign-in link<input type="text" readonly value="{{.AuthURL}}" class="mono"></label>
+<p><a href="{{.AuthURL}}" target="_blank" rel="noopener noreferrer">Open sign-in link in a new tab</a></p>
+<p class="hint">Expires {{.Expires}}.</p>
+<ol>
+<li>Open the link in a new tab on any device, sign in to your account, and accept.</li>
+<li>Your browser will end on a "can't connect" page at an address starting with <code>http://localhost/?code=…</code>.</li>
+<li>Copy that full address from the browser's address bar and paste it below.</li>
+</ol>
+<form method="post" action="/{{.Provider.ID}}/link-finish"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="service" value="{{.Service}}">
+<label>Paste the address from the page that would not load<textarea name="redirect_url" rows="3" required class="mono" placeholder="http://localhost/?code=…&amp;state=…" autocapitalize="none" autocomplete="off" spellcheck="false"></textarea></label>
+{{template "password" .}}
+<div class="actions"><button>Finish sign-in</button></div>
+</form>
+<div class="actions"><a class="btn ghost" href="/{{.Provider.ID}}">Back to {{.Provider.DisplayName}}</a></div>
+</div>
+{{template "bottom"}}{{end}}
+
+{{define "oauthlinkdone"}}{{template "top" .}}
+<div class="head"><a class="back" href="/{{.Provider.ID}}">{{.Provider.DisplayName}}</a><h1>Sign in with a link for {{.Service}}</h1></div>
+<div class="card">
+{{if .Connected}}<p class="notice">Connected</p>
+<p>After sign-in completes, grant an agent access on the <a href="/access">Agents</a> page.</p>
+{{else}}<p class="error">Sign-in failed: {{.Reason}}</p>{{end}}
 <div class="actions"><a class="btn ghost" href="/{{.Provider.ID}}">Back to {{.Provider.DisplayName}}</a></div>
 </div>
 {{template "bottom"}}{{end}}

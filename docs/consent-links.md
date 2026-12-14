@@ -66,13 +66,18 @@ Submitting adds the service and returns a one-time link valid for one hour (serv
 
 ## From the dashboard: Connect a Microsoft 365 account
 
-The dashboard's **Microsoft 365** page (`/microsoft`) lets the owner add per-account Microsoft Graph services and connect them either with Microsoft's public client (device code sign-in, no app registration) or with their own multi-tenant Microsoft Entra app (one-time sign-in links and device code sign-in).
+The dashboard's **Microsoft 365** page (`/microsoft`) lets the owner add per-account Microsoft Graph services and connect them either with Microsoft's public client (link sign-in with PKCE or device code sign-in, no app registration) or with their own multi-tenant Microsoft Entra app (one-time sign-in links and device code sign-in).
 
 **Option 1 — Public client (no Entra app registration):**
 1. On `/microsoft`, click **Use Microsoft's public client (Graph Command Line Tools)**. This saves `microsoft_client` with Microsoft's first-party public client ID (`14d82eec-204b-4c2f-b7e8-296a70dab67e`) and no client secret.
 2. Add a service (tenant, service name, template).
-3. In the accounts table, click **Sign in with a code**. Open the verification link on any device, enter the code, sign in, and accept. Refresh `/microsoft` to see the status change to **Connected**.
-4. **Risks to know:** the tenant may block user consent or device code sign-in (via Conditional Access or consent settings); Microsoft may restrict first-party client use at any time.
+3. In the accounts table, click **Sign in with a link** (recommended — Entra security defaults block device code sign-in with `AADSTS530035`):
+   - Open the sign-in link in a new tab on any device, sign in, and accept.
+   - The browser ends on a "can't connect" page at `http://localhost/?code=…&state=…`.
+   - Copy that full address and paste it into the dashboard's **Paste the address from the page that would not load** field, enter the dashboard password, and submit.
+   - The sign-in attempt and code are single-use and expire in 10 minutes. The pasted address holds a one-time authorization code, so paste it only into the keyring dashboard.
+4. For tenants that allow device code sign-in, you can also click **Sign in with a code**, open the verification link on any device, enter the code, sign in, and accept, then refresh `/microsoft` to see the status change to **Connected**.
+5. **Risks to know:** the tenant may block user consent or device code sign-in (via Conditional Access, security defaults, or consent settings); Microsoft may restrict first-party client use at any time.
 
 **Option 2 — Your own Entra app (when `consent` is enabled in `rules.json`):**
 1. In the Microsoft Entra admin center, open *App registrations* > *New registration*.
@@ -87,7 +92,7 @@ The dashboard's **Microsoft 365** page (`/microsoft`) lets the owner add per-acc
 - **Files and sites, read and write** (`Files.ReadWrite.All`, `Sites.ReadWrite.All`, `User.Read`, `offline_access`, test `/v1.0/me`). Grant agents `GET` only if they should only read.
 - **Mail, read only** (`Mail.Read`, `User.Read`, `offline_access`, test `/v1.0/me`)
 
-Submitting adds the service with `https://login.microsoftonline.com/<tenant>/oauth2/v2.0/authorize`, `https://login.microsoftonline.com/<tenant>/oauth2/v2.0/devicecode`, `https://login.microsoftonline.com/<tenant>/oauth2/v2.0/token`, and `prompt=select_account`. With a public client, the page offers **Sign in with a code**; with an own app, it offers both **New link** (valid for one hour, `Cache-Control: no-store`) and **Sign in with a code**.
+Submitting adds the service with `https://login.microsoftonline.com/<tenant>/oauth2/v2.0/authorize` (own app only), `https://login.microsoftonline.com/<tenant>/oauth2/v2.0/devicecode`, `https://login.microsoftonline.com/<tenant>/oauth2/v2.0/token`, and `prompt=select_account`. With a public client, the page offers **Sign in with a link** (auth code + PKCE) and **Sign in with a code**; with an own app, it offers both **New link** (valid for one hour, `Cache-Control: no-store`) and **Sign in with a code**.
 
 **Admin consent, guests and limits to know:**
 - **Admin consent:** if an organisation requires admin approval for outside apps, its admin opens `https://login.microsoftonline.com/<tenant>/adminconsent?client_id=<client id>` (shown on `/microsoft` with the real client ID and tenant once a service exists). After approving, the admin can close the page that follows (Entra redirects to `/callback` with `admin_consent=True` and no code, which shows an error page).

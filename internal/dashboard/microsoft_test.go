@@ -2,7 +2,10 @@ package dashboard
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
+	"html"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -974,5 +977,564 @@ func TestMicrosoftConsentOffPublicOnlyAndRefusesOwnSecret(t *testing.T) {
 	afterBody := e.request("GET", "/microsoft", nil).Body.String()
 	if strings.Contains(afterBody, `name="client_secret"`) {
 		t.Fatalf("change-client card still shows client_secret form with consent off:\n%s", afterBody)
+	}
+}
+
+func extractAuthURLFromInput(t *testing.T, body string) string {
+	t.Helper()
+	const prefix = `value="https://login.microsoftonline.com/`
+	i := strings.Index(body, prefix)
+	if i < 0 {
+		t.Fatalf("authorize URL not found in response:\n%s", body)
+	}
+	rest := body[i+len(`value="`):]
+	j := strings.IndexByte(rest, '"')
+	if j < 0 {
+		t.Fatalf("unterminated authorize URL attribute:\n%s", body)
+	}
+	return html.UnescapeString(rest[:j])
+}
+
+func TestMicrosoftLinkStartBuildsAuthorizeURL(t *testing.T) {
+	e := newEnv(t)
+	setupPublicMicrosoftService(t, e)
+
+	// /microsoft offers "Sign in with a link" before "Sign in with a code" and mentions security defaults.
+	listW := e.request("GET", "/microsoft", nil)
+	if listW.Code != http.StatusOK {
+		t.Fatalf("GET /microsoft: %d %s", listW.Code, listW.Body.String())
+	}
+	listBody := listW.Body.String()
+	idxLink := strings.Index(listBody, "Sign in with a link")
+	idxCode := strings.Index(listBody, "Sign in with a code")
+	if idxLink < 0 || idxCode < 0 || idxLink > idxCode {
+		t.Fatalf("expected Sign in with a link before Sign in with a code:\n%s", listBody)
+	}
+	if !strings.Contains(listBody, "If your organisation uses security defaults, use Sign in with a link.") {
+		t.Fatalf("GET /microsoft missing security defaults guidance:\n%s", listBody)
+	}
+
+	w := e.request("POST", "/microsoft/link-start", url.Values{
+		"service":  {"msgraph-arcana"},
+		"password": {password},
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("POST /microsoft/link-start: %d %s", w.Code, w.Body.String())
+	}
+	if got := w.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", got)
+	}
+	body := w.Body.String()
+	for _, want := range []string{
+		`action="/microsoft/link-finish"`,
+		"Paste the address from the page that would not load",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("link-start page missing %q:\n%s", want, body)
+		}
+	}
+
+	rawAuth := extractAuthURLFromInput(t, body)
+	u, err := url.Parse(rawAuth)
+	if err != nil {
+		t.Fatalf("parse authorize URL %q: %v", rawAuth, err)
+	}
+	if u.Scheme != "https" || u.Host != "login.microsoftonline.com" || u.Path != "/arcana.ventures/oauth2/v2.0/authorize" {
+		t.Fatalf("authorize URL base = %s://%s%s", u.Scheme, u.Host, u.Path)
+	}
+
+	e.backend.deviceMu.Lock()
+	flow := e.backend.linkFlows["msgraph-arcana"]
+	e.backend.deviceMu.Unlock()
+	if flow == nil {
+		t.Fatalf("no pending link flow stored")
+	}
+	sum := sha256.Sum256([]byte(flow.verifier))
+	wantChallenge := base64.RawURLEncoding.EncodeToString(sum[:])
+
+	q := u.Query()
+	wantScopes := "https://graph.microsoft.com/Files.ReadWrite.All https://graph.microsoft.com/Sites.ReadWrite.All https://graph.microsoft.com/User.Read offline_access"
+	if q.Get("client_id") != microsoftPublicClientID ||
+		q.Get("response_type") != "code" ||
+		q.Get("redirect_uri") != "http://localhost" ||
+		q.Get("response_mode") != "query" ||
+		q.Get("scope") != wantScopes ||
+		q.Get("state") != flow.state ||
+		q.Get("code_challenge") != wantChallenge ||
+		q.Get("code_challenge_method") != "S256" ||
+		q.Get("prompt") != "select_account" {
+		t.Fatalf("unexpected authorize query: %v", q)
+	}
+	if len(flow.state) < 22 {
+		t.Fatalf("state too short: %d chars", len(flow.state))
+	}
+}
+
+func TestMicrosoftLinkSignInHappyPath(t *testing.T) {
+	e := newEnv(t)
+	setupPublicMicrosoftService(t, e)
+
+	now := time.Date(2026, 12, 14, 14, 0, 0, 0, time.UTC)
+	e.backend.Now = func() time.Time { return now }
+
+	startW := e.request("POST", "/microsoft/link-start", url.Values{
+		"service":  {"msgraph-arcana"},
+		"password": {password},
+	})
+	if startW.Code != http.StatusOK {
+		t.Fatalf("POST /microsoft/link-start: %d %s", startW.Code, startW.Body.String())
+	}
+	e.backend.deviceMu.Lock()
+	flow := e.backend.linkFlows["msgraph-arcana"]
+	e.backend.deviceMu.Unlock()
+	if flow == nil {
+		t.Fatal("missing pending link flow")
+	}
+	savedState := flow.state
+	savedVerifier := flow.verifier
+
+	// While pending, /microsoft shows pending status with expiry time.
+	if pendingBody := e.request("GET", "/microsoft", nil).Body.String(); !strings.Contains(pendingBody, "Waiting for sign-in (link, until 14:10 UTC)") {
+		t.Fatalf("GET /microsoft while pending missing link status:\n%s", pendingBody)
+	}
+
+	const (
+		fakeAuthCode     = "ms-auth-code-secret-999"
+		fakeRefreshToken = "ms-pkce-refresh-token-secret-xyz"
+	)
+	var tokenHits atomic.Int32
+	attachFakeEntra(t, e, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tokenHits.Add(1)
+		if r.URL.Path != "/arcana.ventures/oauth2/v2.0/token" {
+			http.NotFound(w, r)
+			return
+		}
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if r.PostForm.Get("grant_type") != "authorization_code" ||
+			r.PostForm.Get("client_id") != microsoftPublicClientID ||
+			r.PostForm.Get("code") != fakeAuthCode ||
+			r.PostForm.Get("redirect_uri") != "http://localhost" ||
+			r.PostForm.Get("code_verifier") != savedVerifier ||
+			r.PostForm.Get("client_secret") != "" ||
+			!strings.Contains(r.PostForm.Get("scope"), "https://graph.microsoft.com/Files.ReadWrite.All") {
+			t.Errorf("unexpected token POST form: %v", r.PostForm)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"refresh_token": fakeRefreshToken,
+			"scope":         "https://graph.microsoft.com/Files.ReadWrite.All https://graph.microsoft.com/Sites.ReadWrite.All https://graph.microsoft.com/User.Read",
+		})
+	}))
+
+	pasted := "http://localhost:53682/?code=" + fakeAuthCode + "&state=" + savedState + "#ignored"
+	finishW := e.request("POST", "/microsoft/link-finish", url.Values{
+		"service":      {"msgraph-arcana"},
+		"redirect_url": {pasted},
+		"password":     {password},
+	})
+	if finishW.Code != http.StatusOK {
+		t.Fatalf("POST /microsoft/link-finish: %d %s", finishW.Code, finishW.Body.String())
+	}
+	if got := finishW.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", got)
+	}
+	if !strings.Contains(finishW.Body.String(), "Connected") {
+		t.Fatalf("finish page missing Connected:\n%s", finishW.Body.String())
+	}
+	if tokenHits.Load() != 1 {
+		t.Fatalf("token endpoint hits = %d, want 1", tokenHits.Load())
+	}
+
+	keys, err := store.Load(e.backend.StorePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if keys["MSGRAPH_ARCANA_REFRESH_TOKEN"] != fakeRefreshToken {
+		t.Fatalf("stored refresh token = %q, want %q", keys["MSGRAPH_ARCANA_REFRESH_TOKEN"], fakeRefreshToken)
+	}
+
+	listBody := e.request("GET", "/microsoft", nil).Body.String()
+	if !strings.Contains(listBody, "<td>Connected</td>") {
+		t.Fatalf("GET /microsoft after link connect missing Connected:\n%s", listBody)
+	}
+
+	auditText := e.audit.String()
+	if !strings.Contains(auditText, `"admin":"link_sign_in_started"`) || !strings.Contains(auditText, `"admin":"link_connected"`) {
+		t.Fatalf("audit missing link events: %s", auditText)
+	}
+	for _, secret := range []string{fakeAuthCode, savedState, savedVerifier, fakeRefreshToken, pasted} {
+		if strings.Contains(auditText, secret) {
+			t.Fatalf("audit leaked secret %q: %s", secret, auditText)
+		}
+	}
+}
+
+func TestMicrosoftLinkSignInWrongState(t *testing.T) {
+	e := newEnv(t)
+	setupPublicMicrosoftService(t, e)
+
+	if w := e.request("POST", "/microsoft/link-start", url.Values{
+		"service":  {"msgraph-arcana"},
+		"password": {password},
+	}); w.Code != http.StatusOK {
+		t.Fatalf("link-start: %d %s", w.Code, w.Body.String())
+	}
+
+	var hits atomic.Int32
+	attachFakeEntra(t, e, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.Error(w, "should not be called", http.StatusInternalServerError)
+	}))
+
+	w := e.request("POST", "/microsoft/link-finish", url.Values{
+		"service":      {"msgraph-arcana"},
+		"redirect_url": {"http://localhost/?code=some-code&state=wrong-state-value"},
+		"password":     {password},
+	})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("wrong state status = %d, want 400: %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "Sign-in failed: state_mismatch") {
+		t.Fatalf("wrong state body:\n%s", w.Body.String())
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("token endpoint called despite wrong state (%d hits)", hits.Load())
+	}
+	keys, err := store.Load(e.backend.StorePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := keys["MSGRAPH_ARCANA_REFRESH_TOKEN"]; ok {
+		t.Fatalf("key stored despite wrong state")
+	}
+}
+
+func TestMicrosoftLinkSignInExpired(t *testing.T) {
+	e := newEnv(t)
+	setupPublicMicrosoftService(t, e)
+
+	now := time.Date(2026, 12, 14, 14, 0, 0, 0, time.UTC)
+	e.backend.Now = func() time.Time { return now }
+
+	if w := e.request("POST", "/microsoft/link-start", url.Values{
+		"service":  {"msgraph-arcana"},
+		"password": {password},
+	}); w.Code != http.StatusOK {
+		t.Fatalf("link-start: %d %s", w.Code, w.Body.String())
+	}
+	e.backend.deviceMu.Lock()
+	savedState := e.backend.linkFlows["msgraph-arcana"].state
+	e.backend.deviceMu.Unlock()
+
+	// Advance past the 10-minute window.
+	now = now.Add(10*time.Minute + time.Second)
+
+	var hits atomic.Int32
+	attachFakeEntra(t, e, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.Error(w, "should not be called", http.StatusInternalServerError)
+	}))
+
+	w := e.request("POST", "/microsoft/link-finish", url.Values{
+		"service":      {"msgraph-arcana"},
+		"redirect_url": {"http://localhost/?code=late-code&state=" + savedState},
+		"password":     {password},
+	})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expired status = %d, want 400: %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "Sign-in failed: expired") {
+		t.Fatalf("expired body:\n%s", w.Body.String())
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("token endpoint called despite expired attempt (%d hits)", hits.Load())
+	}
+	keys, err := store.Load(e.backend.StorePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := keys["MSGRAPH_ARCANA_REFRESH_TOKEN"]; ok {
+		t.Fatalf("key stored despite expired attempt")
+	}
+}
+
+func TestMicrosoftLinkSignInReuse(t *testing.T) {
+	e := newEnv(t)
+	setupPublicMicrosoftService(t, e)
+
+	if w := e.request("POST", "/microsoft/link-start", url.Values{
+		"service":  {"msgraph-arcana"},
+		"password": {password},
+	}); w.Code != http.StatusOK {
+		t.Fatalf("link-start: %d %s", w.Code, w.Body.String())
+	}
+	e.backend.deviceMu.Lock()
+	savedState := e.backend.linkFlows["msgraph-arcana"].state
+	e.backend.deviceMu.Unlock()
+
+	var hits atomic.Int32
+	attachFakeEntra(t, e, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"refresh_token": "ms-refresh-once",
+			"scope":         "https://graph.microsoft.com/Files.ReadWrite.All https://graph.microsoft.com/Sites.ReadWrite.All https://graph.microsoft.com/User.Read",
+		})
+	}))
+
+	pasted := "http://localhost/?code=one-time-code&state=" + savedState
+	first := e.request("POST", "/microsoft/link-finish", url.Values{
+		"service":      {"msgraph-arcana"},
+		"redirect_url": {pasted},
+		"password":     {password},
+	})
+	if first.Code != http.StatusOK {
+		t.Fatalf("first finish: %d %s", first.Code, first.Body.String())
+	}
+
+	second := e.request("POST", "/microsoft/link-finish", url.Values{
+		"service":      {"msgraph-arcana"},
+		"redirect_url": {pasted},
+		"password":     {password},
+	})
+	if second.Code != http.StatusBadRequest {
+		t.Fatalf("second finish status = %d, want 400: %s", second.Code, second.Body.String())
+	}
+	if !strings.Contains(second.Body.String(), "Sign-in failed:") {
+		t.Fatalf("second finish missing failure message:\n%s", second.Body.String())
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("token endpoint hits = %d, want 1", hits.Load())
+	}
+}
+
+func TestMicrosoftLinkSignInNonLocalhostPaste(t *testing.T) {
+	e := newEnv(t)
+	setupPublicMicrosoftService(t, e)
+
+	if w := e.request("POST", "/microsoft/link-start", url.Values{
+		"service":  {"msgraph-arcana"},
+		"password": {password},
+	}); w.Code != http.StatusOK {
+		t.Fatalf("link-start: %d %s", w.Code, w.Body.String())
+	}
+	e.backend.deviceMu.Lock()
+	savedState := e.backend.linkFlows["msgraph-arcana"].state
+	e.backend.deviceMu.Unlock()
+
+	var hits atomic.Int32
+	attachFakeEntra(t, e, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.Error(w, "should not be called", http.StatusInternalServerError)
+	}))
+
+	for _, bad := range []string{
+		"http://evil.example/?code=abc&state=" + savedState,
+		"https://localhost/?code=abc&state=" + savedState,
+		"http://localhost/other?code=abc&state=" + savedState,
+	} {
+		w := e.request("POST", "/microsoft/link-finish", url.Values{
+			"service":      {"msgraph-arcana"},
+			"redirect_url": {bad},
+			"password":     {password},
+		})
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("bad paste %q status = %d, want 400", bad, w.Code)
+		}
+		if !strings.Contains(w.Body.String(), "Sign-in failed: invalid_redirect_url") {
+			t.Fatalf("bad paste %q body:\n%s", bad, w.Body.String())
+		}
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("token endpoint called despite non-localhost paste (%d hits)", hits.Load())
+	}
+	if strings.Contains(e.audit.String(), "evil.example") {
+		t.Fatalf("audit leaked pasted URL: %s", e.audit.String())
+	}
+}
+
+func TestMicrosoftLinkSignInErrorPasteWithAADSTS(t *testing.T) {
+	e := newEnv(t)
+	setupPublicMicrosoftService(t, e)
+
+	if w := e.request("POST", "/microsoft/link-start", url.Values{
+		"service":  {"msgraph-arcana"},
+		"password": {password},
+	}); w.Code != http.StatusOK {
+		t.Fatalf("link-start: %d %s", w.Code, w.Body.String())
+	}
+	e.backend.deviceMu.Lock()
+	savedState := e.backend.linkFlows["msgraph-arcana"].state
+	e.backend.deviceMu.Unlock()
+
+	var hits atomic.Int32
+	attachFakeEntra(t, e, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.Error(w, "should not be called", http.StatusInternalServerError)
+	}))
+
+	pasted := "http://localhost/?error=access_denied&error_description=" +
+		url.QueryEscape("AADSTS530035: private tenant detail do-not-show") +
+		"&state=" + savedState
+	w := e.request("POST", "/microsoft/link-finish", url.Values{
+		"service":      {"msgraph-arcana"},
+		"redirect_url": {pasted},
+		"password":     {password},
+	})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("error paste status = %d, want 400: %s", w.Code, w.Body.String())
+	}
+	body := w.Body.String()
+	if !strings.Contains(body, "Sign-in failed: access_denied (AADSTS530035)") {
+		t.Fatalf("error paste body missing sanitized error + AADSTS:\n%s", body)
+	}
+	if strings.Contains(body, "private tenant detail") || strings.Contains(e.audit.String(), "private tenant detail") {
+		t.Fatalf("error_description free text leaked")
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("token endpoint called despite error paste (%d hits)", hits.Load())
+	}
+}
+
+func TestMicrosoftLinkSignInMissingScope(t *testing.T) {
+	e := newEnv(t)
+	setupPublicMicrosoftService(t, e)
+
+	if w := e.request("POST", "/microsoft/link-start", url.Values{
+		"service":  {"msgraph-arcana"},
+		"password": {password},
+	}); w.Code != http.StatusOK {
+		t.Fatalf("link-start: %d %s", w.Code, w.Body.String())
+	}
+	e.backend.deviceMu.Lock()
+	savedState := e.backend.linkFlows["msgraph-arcana"].state
+	e.backend.deviceMu.Unlock()
+
+	attachFakeEntra(t, e, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"refresh_token": "should-not-store-missing-scope",
+			"scope":         "https://graph.microsoft.com/Files.ReadWrite.All https://graph.microsoft.com/User.Read",
+		})
+	}))
+
+	w := e.request("POST", "/microsoft/link-finish", url.Values{
+		"service":      {"msgraph-arcana"},
+		"redirect_url": {"http://localhost/?code=scope-code&state=" + savedState},
+		"password":     {password},
+	})
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("missing scope status = %d, want 502: %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "Sign-in failed: scope_missing") {
+		t.Fatalf("missing scope body:\n%s", w.Body.String())
+	}
+	keys, err := store.Load(e.backend.StorePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := keys["MSGRAPH_ARCANA_REFRESH_TOKEN"]; ok {
+		t.Fatalf("refresh token stored despite missing resource scope")
+	}
+}
+
+func TestMicrosoftLinkSignInServiceChanged(t *testing.T) {
+	e := newEnv(t)
+	setupPublicMicrosoftService(t, e)
+
+	if w := e.request("POST", "/microsoft/link-start", url.Values{
+		"service":  {"msgraph-arcana"},
+		"password": {password},
+	}); w.Code != http.StatusOK {
+		t.Fatalf("link-start: %d %s", w.Code, w.Body.String())
+	}
+	e.backend.deviceMu.Lock()
+	savedState := e.backend.linkFlows["msgraph-arcana"].state
+	e.backend.deviceMu.Unlock()
+
+	// Change the service's scopes between start and finish.
+	e.backend.Mu.Lock()
+	access, err := policy.LoadAccess(e.proxy.Config().AccessFile)
+	if err != nil {
+		e.backend.Mu.Unlock()
+		t.Fatal(err)
+	}
+	svc := access.Services["msgraph-arcana"]
+	svc.OAuth2.Scopes = []string{"https://graph.microsoft.com/User.Read", "offline_access"}
+	access.Services["msgraph-arcana"] = svc
+	if err := e.backend.saveAndApply(access); err != nil {
+		e.backend.Mu.Unlock()
+		t.Fatal(err)
+	}
+	e.backend.Mu.Unlock()
+
+	attachFakeEntra(t, e, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"refresh_token": "should-not-store-changed",
+			"scope":         "https://graph.microsoft.com/Files.ReadWrite.All https://graph.microsoft.com/Sites.ReadWrite.All https://graph.microsoft.com/User.Read",
+		})
+	}))
+
+	w := e.request("POST", "/microsoft/link-finish", url.Values{
+		"service":      {"msgraph-arcana"},
+		"redirect_url": {"http://localhost/?code=changed-code&state=" + savedState},
+		"password":     {password},
+	})
+	if w.Code != http.StatusConflict {
+		t.Fatalf("service changed status = %d, want 409: %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "Sign-in failed: service_changed") {
+		t.Fatalf("service changed body:\n%s", w.Body.String())
+	}
+	keys, err := store.Load(e.backend.StorePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := keys["MSGRAPH_ARCANA_REFRESH_TOKEN"]; ok {
+		t.Fatalf("refresh token stored despite service changing between start and finish")
+	}
+}
+
+func TestMicrosoftLinkSignInWrongPassword(t *testing.T) {
+	e := newEnv(t)
+	setupPublicMicrosoftService(t, e)
+
+	if w := e.request("POST", "/microsoft/link-start", url.Values{
+		"service":  {"msgraph-arcana"},
+		"password": {password},
+	}); w.Code != http.StatusOK {
+		t.Fatalf("link-start: %d %s", w.Code, w.Body.String())
+	}
+	e.backend.deviceMu.Lock()
+	savedState := e.backend.linkFlows["msgraph-arcana"].state
+	e.backend.deviceMu.Unlock()
+
+	var hits atomic.Int32
+	attachFakeEntra(t, e, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.Error(w, "should not be called", http.StatusInternalServerError)
+	}))
+
+	w := e.request("POST", "/microsoft/link-finish", url.Values{
+		"service":      {"msgraph-arcana"},
+		"redirect_url": {"http://localhost/?code=pw-code&state=" + savedState},
+		"password":     {"wrong-password"},
+	})
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("wrong password status = %d, want 403: %s", w.Code, w.Body.String())
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("token endpoint called despite wrong password (%d hits)", hits.Load())
+	}
+	// Pending attempt must remain intact after wrong password.
+	e.backend.deviceMu.Lock()
+	stillPending := e.backend.linkFlows["msgraph-arcana"] != nil
+	e.backend.deviceMu.Unlock()
+	if !stillPending {
+		t.Fatalf("pending link flow consumed despite wrong password")
 	}
 }
