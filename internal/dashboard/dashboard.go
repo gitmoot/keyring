@@ -62,6 +62,14 @@ type Backend struct {
 	// beforeSettingsAndStore is an optional test hook called right before
 	// settingsAndStore acquires Mu.
 	beforeSettingsAndStore func()
+
+	// Device sign-in flows (in memory only; a restart ends them).
+	deviceMu          sync.Mutex
+	deviceFlows       map[string]*deviceFlow
+	deviceDefaultHTTP *http.Client
+	deviceClient      *http.Client                                     // test hook
+	deviceSleep       func(ctx context.Context, d time.Duration) error // test hook
+	deviceHostOK      func(rawURL string) bool                         // test hook
 }
 
 // navProject is one project in the sidebar.
@@ -294,7 +302,7 @@ func Register(b *Backend) {
 	registerSeal(b)
 	registerProjects(b)
 	registerActivity(b)
-	registerGoogle(b)
+	registerOAuthProviders(b)
 	registerAccess(b)
 }
 
@@ -1633,8 +1641,13 @@ func clientIDProblem(o *policy.OAuth2) string {
 	if policy.PlaceholderClientID(o.ClientID) {
 		return "The OAuth client ID looks like a placeholder. Copy the real one from the provider (Google: Clients > your client > Client ID)."
 	}
-	if u, err := url.Parse(o.TokenURL); err == nil && (u.Hostname() == "oauth2.googleapis.com" || u.Hostname() == "accounts.google.com") {
-		return policy.GoogleClientIDProblem(o.ClientID)
+	if u, err := url.Parse(o.TokenURL); err == nil {
+		switch u.Hostname() {
+		case "oauth2.googleapis.com", "accounts.google.com":
+			return policy.GoogleClientIDProblem(o.ClientID)
+		case "login.microsoftonline.com":
+			return policy.MicrosoftClientIDProblem(o.ClientID)
+		}
 	}
 	return ""
 }

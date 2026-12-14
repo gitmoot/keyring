@@ -255,6 +255,10 @@ type AccessList struct {
 	// GoogleClient holds the default Google OAuth client for the dashboard's
 	// "Connect a Google account" page (#263). Nothing at runtime reads it.
 	GoogleClient *GoogleClient `json:"google_client,omitempty"`
+	// MicrosoftClient holds the default Microsoft Entra OAuth client for the
+	// dashboard's "Connect a Microsoft 365 account" page (#267). Nothing at
+	// runtime reads it.
+	MicrosoftClient *MicrosoftClient `json:"microsoft_client,omitempty"`
 }
 
 func (a AccessList) googleClientSecretKey() string {
@@ -262,6 +266,13 @@ func (a AccessList) googleClientSecretKey() string {
 		return ""
 	}
 	return a.GoogleClient.ClientSecretKey
+}
+
+func (a AccessList) microsoftClientSecretKey() string {
+	if a.MicrosoftClient == nil {
+		return ""
+	}
+	return a.MicrosoftClient.ClientSecretKey
 }
 
 // Project groups services that belong to one client or engagement. Pausing it,
@@ -823,9 +834,12 @@ type OAuth2 struct {
 	// authorization endpoint; Scopes and AuthParams are added to it (for
 	// Google, auth_params {"access_type": "offline", "prompt": "consent"}
 	// so that a refresh token is returned). The link never chooses them.
-	AuthURL    string            `json:"auth_url,omitempty"`
-	Scopes     []string          `json:"scopes,omitempty"`
-	AuthParams map[string]string `json:"auth_params,omitempty"`
+	AuthURL string `json:"auth_url,omitempty"`
+	// DeviceAuthURL is the provider's RFC 8628 device authorization endpoint
+	// (optional), used by the dashboard's device code sign-in.
+	DeviceAuthURL string            `json:"device_auth_url,omitempty"`
+	Scopes        []string          `json:"scopes,omitempty"`
+	AuthParams    map[string]string `json:"auth_params,omitempty"`
 	// RevokeURL, when set, is told about a refresh token being deleted
 	// through the consent API (RFC 7009).
 	RevokeURL string `json:"revoke_url,omitempty"`
@@ -837,7 +851,8 @@ func (o *OAuth2) Equal(p *OAuth2) bool {
 		return o == p
 	}
 	return o.TokenURL == p.TokenURL && o.ClientID == p.ClientID && o.ClientSecretKey == p.ClientSecretKey &&
-		o.AuthURL == p.AuthURL && slices.Equal(o.Scopes, p.Scopes) && maps.Equal(o.AuthParams, p.AuthParams) && o.RevokeURL == p.RevokeURL
+		o.AuthURL == p.AuthURL && o.DeviceAuthURL == p.DeviceAuthURL &&
+		slices.Equal(o.Scopes, p.Scopes) && maps.Equal(o.AuthParams, p.AuthParams) && o.RevokeURL == p.RevokeURL
 }
 
 // reservedAuthParams are set by the keyring on every sign-in.
@@ -849,13 +864,25 @@ var reservedAuthParams = map[string]bool{
 // CanSignIn reports whether a consent link can run the provider sign-in.
 func (o *OAuth2) CanSignIn() bool { return o != nil && o.AuthURL != "" }
 
+// CanDeviceSignIn reports whether the dashboard can run RFC 8628 device sign-in.
+func (o *OAuth2) CanDeviceSignIn() bool { return o != nil && o.DeviceAuthURL != "" }
+
 func (o *OAuth2) validateSignIn() error {
-	if o.AuthURL == "" {
-		if len(o.Scopes) > 0 || len(o.AuthParams) > 0 {
-			return errors.New("oauth2 scopes and auth_params need auth_url")
+	if o.AuthURL != "" {
+		if _, err := upstreamURL("oauth2 auth_url", o.AuthURL); err != nil {
+			return err
 		}
-	} else if _, err := upstreamURL("oauth2 auth_url", o.AuthURL); err != nil {
-		return err
+	}
+	if o.DeviceAuthURL != "" {
+		if _, err := upstreamURL("oauth2 device_auth_url", o.DeviceAuthURL); err != nil {
+			return err
+		}
+	}
+	if o.AuthURL == "" && len(o.AuthParams) > 0 {
+		return errors.New("oauth2 auth_params need auth_url")
+	}
+	if o.AuthURL == "" && o.DeviceAuthURL == "" && len(o.Scopes) > 0 {
+		return errors.New("oauth2 scopes need auth_url or device_auth_url")
 	}
 	for _, s := range o.Scopes {
 		if !printableToken(s, 512) {
@@ -1380,11 +1407,16 @@ func (c *Config) Validate() error {
 		c.Services[name] = svc
 	}
 	if c.GoogleClient != nil {
-		if err := c.GoogleClient.validate(); err != nil {
+		if err := c.GoogleClient.validate("google_client", GoogleClientIDProblem, false); err != nil {
 			return err
 		}
 	}
-	if err := checkKeySharing(c.Services, c.NotifyTokenKey(), c.googleClientSecretKey()); err != nil {
+	if c.MicrosoftClient != nil {
+		if err := c.MicrosoftClient.validate("microsoft_client", MicrosoftClientIDProblem, true); err != nil {
+			return err
+		}
+	}
+	if err := checkKeySharing(c.Services, c.NotifyTokenKey(), c.googleClientSecretKey(), c.microsoftClientSecretKey()); err != nil {
 		return err
 	}
 	// Every mainnet signature notifies the owner (#187): a mainnet service
@@ -2017,12 +2049,12 @@ func (a AccessList) CheckKeySharing(name string, svc Service, notifyToken string
 		services = map[string]Service{}
 	}
 	services[name] = svc
-	return checkKeySharing(services, notifyToken, a.googleClientSecretKey())
+	return checkKeySharing(services, notifyToken, a.googleClientSecretKey(), a.microsoftClientSecretKey())
 }
 
 // checkKeySharing refuses keys that services may not share; see
 // CheckKeySharing.
-func checkKeySharing(services map[string]Service, notifyToken, googleSecret string) error {
+func checkKeySharing(services map[string]Service, notifyToken, googleSecret, microsoftSecret string) error {
 	for poolName, pool := range services {
 		if !pool.KeyPool {
 			continue
@@ -2097,10 +2129,13 @@ func checkKeySharing(services map[string]Service, notifyToken, googleSecret stri
 			if secret != "" && (svc.Key == secret || svc.OAuth2 == nil && slices.Contains(svc.KeyNames(), secret)) {
 				return errors.New("an oauth2 client secret cannot be a service's key")
 			}
-			if secret != "" && svc.OAuth2 != nil && svc.OAuth2.ClientSecretKey == secret && svc.OAuth2.TokenURL != oauth.OAuth2.TokenURL {
+			if secret != "" && svc.OAuth2 != nil && svc.OAuth2.ClientSecretKey == secret && svc.OAuth2.TokenURL != oauth.OAuth2.TokenURL && !(IsMicrosoftTokenURL(svc.OAuth2.TokenURL) && IsMicrosoftTokenURL(oauth.OAuth2.TokenURL)) {
 				return errors.New("an oauth2 client secret can be shared only by services with the same token_url")
 			}
 		}
+	}
+	if googleSecret != "" && microsoftSecret != "" && googleSecret == microsoftSecret {
+		return fmt.Errorf("google_client and microsoft_client cannot share client_secret_key %s", googleSecret)
 	}
 	if googleSecret != "" {
 		// The default Google OAuth client secret must never be sent upstream
@@ -2117,6 +2152,24 @@ func checkKeySharing(services map[string]Service, notifyToken, googleSecret stri
 			}
 			if svc.OAuth2 != nil && svc.OAuth2.ClientSecretKey == googleSecret && svc.OAuth2.TokenURL != "https://oauth2.googleapis.com/token" {
 				return fmt.Errorf("service %s: google_client client_secret_key %s can be shared only by services with Google's token_url", name, googleSecret)
+			}
+		}
+	}
+	if microsoftSecret != "" {
+		// The default Microsoft OAuth client secret must never be sent upstream
+		// as a service's key or extra header, nor to a non-Microsoft token URL.
+		for _, name := range slices.Sorted(maps.Keys(services)) {
+			svc := services[name]
+			if base, _ := store.SplitPart(svc.Key); svc.Key == microsoftSecret || base == microsoftSecret {
+				return fmt.Errorf("service %s: microsoft_client client_secret_key %s cannot be a service's key", name, microsoftSecret)
+			}
+			for _, k := range svc.ExtraHeaders {
+				if base, _ := store.SplitPart(k); k == microsoftSecret || base == microsoftSecret {
+					return fmt.Errorf("service %s: microsoft_client client_secret_key %s cannot be sent upstream", name, microsoftSecret)
+				}
+			}
+			if svc.OAuth2 != nil && svc.OAuth2.ClientSecretKey == microsoftSecret && !IsMicrosoftTokenURL(svc.OAuth2.TokenURL) {
+				return fmt.Errorf("service %s: microsoft_client client_secret_key %s can be shared only by services with Microsoft's token_url", name, microsoftSecret)
 			}
 		}
 	}

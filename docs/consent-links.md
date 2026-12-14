@@ -63,3 +63,34 @@ Submitting adds the service and returns a one-time link valid for one hour (serv
 - **Testing mode expiry:** if the Google OAuth consent screen is left in *Testing*, Google expires refresh tokens after 7 days. Publish it to *In production* so tokens keep working.
 - **Unverified app screen:** Gmail and Calendar scopes on an app Google has not verified show Google's "unverified app" warning; the person can continue via *Advanced*.
 - **Google Workspace:** a Workspace administrator can block unverified or third-party OAuth apps for accounts in their domain; those accounts need the app allowlisted by their admin.
+
+## From the dashboard: Connect a Microsoft 365 account
+
+The dashboard's **Microsoft 365** page (`/microsoft`) lets the owner add per-account Microsoft Graph services and connect them either with Microsoft's public client (device code sign-in, no app registration) or with their own multi-tenant Microsoft Entra app (one-time sign-in links and device code sign-in).
+
+**Option 1 — Public client (no Entra app registration):**
+1. On `/microsoft`, click **Use Microsoft's public client (Graph Command Line Tools)**. This saves `microsoft_client` with Microsoft's first-party public client ID (`14d82eec-204b-4c2f-b7e8-296a70dab67e`) and no client secret.
+2. Add a service (tenant, service name, template).
+3. In the accounts table, click **Sign in with a code**. Open the verification link on any device, enter the code, sign in, and accept. Refresh `/microsoft` to see the status change to **Connected**.
+4. **Risks to know:** the tenant may block user consent or device code sign-in (via Conditional Access or consent settings); Microsoft may restrict first-party client use at any time.
+
+**Option 2 — Your own Entra app (when `consent` is enabled in `rules.json`):**
+1. In the Microsoft Entra admin center, open *App registrations* > *New registration*.
+2. Set the supported account type to *Accounts in any organizational directory (multitenant)*, platform *Web*, and redirect URI to the exact `<consent public_url>/callback` shown on `/microsoft`.
+3. If the portal refuses an `http://127.0.0.1` redirect URI for Web (for local tests), add it in the app's *Manifest* under `redirectUris` (or `web.redirectUris`).
+4. Under *API permissions*, add *Microsoft Graph* > *Delegated permissions* for the template you will use (`Files.Read.All`, `Sites.Read.All`, `Files.ReadWrite.All`, `Sites.ReadWrite.All`, `Mail.Read`, `User.Read`, `offline_access`).
+5. Under *Certificates & secrets* > *New client secret*, copy the secret's *Value* (not its Secret ID).
+6. Paste the Application (client) ID (a GUID) and secret value into `/microsoft`. The secret is stored under `MICROSOFT_CONNECT_CLIENT_SECRET` and the client settings are saved as `microsoft_client` in `access.json`. Changing to a different client later allocates `MICROSOFT_CONNECT_CLIENT_SECRET_2`, ... so services made earlier keep their client, secret, and listing.
+
+**Tenant field and templates:** pick the **Tenant** (an organisation's DNS domain such as `arcana.ventures`, a tenant GUID, `organizations`, or `common`), a new service name (refresh token stored under `<SERVICE>_REFRESH_TOKEN`), and one of the fixed templates:
+- **Files and sites, read only** (`Files.Read.All`, `Sites.Read.All`, `User.Read`, `offline_access`, test `/v1.0/me`)
+- **Files and sites, read and write** (`Files.ReadWrite.All`, `Sites.ReadWrite.All`, `User.Read`, `offline_access`, test `/v1.0/me`). Grant agents `GET` only if they should only read.
+- **Mail, read only** (`Mail.Read`, `User.Read`, `offline_access`, test `/v1.0/me`)
+
+Submitting adds the service with `https://login.microsoftonline.com/<tenant>/oauth2/v2.0/authorize`, `https://login.microsoftonline.com/<tenant>/oauth2/v2.0/devicecode`, `https://login.microsoftonline.com/<tenant>/oauth2/v2.0/token`, and `prompt=select_account`. With a public client, the page offers **Sign in with a code**; with an own app, it offers both **New link** (valid for one hour, `Cache-Control: no-store`) and **Sign in with a code**.
+
+**Admin consent, guests and limits to know:**
+- **Admin consent:** if an organisation requires admin approval for outside apps, its admin opens `https://login.microsoftonline.com/<tenant>/adminconsent?client_id=<client id>` (shown on `/microsoft` with the real client ID and tenant once a service exists). After approving, the admin can close the page that follows (Entra redirects to `/callback` with `admin_consent=True` and no code, which shows an error page).
+- **Guest accounts:** Microsoft Graph tokens must come from the resource tenant, not the guest's home tenant. Enter the resource tenant's domain in the **Tenant** field.
+- **Conditional Access:** the initial token exchange and every subsequent refresh come from the keyring machine's network, so Conditional Access policies that restrict IP addresses or require compliant devices must allow it.
+- **Refresh token lifetime (~90 days):** each Microsoft connection needs a new sign-in about every 90 days (rotated refresh tokens are not stored yet). Reconnect the account with **Sign in with a code** or **New link** on `/microsoft`.

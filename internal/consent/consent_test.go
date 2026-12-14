@@ -794,6 +794,7 @@ func (f consentTransportFunc) RoundTrip(r *http.Request) (*http.Response, error)
 func TestOAuthGrantedScopes(t *testing.T) {
 	for _, tc := range []struct {
 		name, scope string
+		requested   []string
 		omitted     bool
 		accepted    bool
 	}{
@@ -802,10 +803,25 @@ func TestOAuthGrantedScopes(t *testing.T) {
 		{name: "empty"},
 		// RFC 6749 section 5.1 permits omission only for unchanged scopes.
 		{name: "unchanged omitted", omitted: true, accepted: true},
+		{
+			name:      "oidc scopes omitted by provider",
+			requested: []string{"https://graph.microsoft.com/Files.Read.All", "https://graph.microsoft.com/User.Read", "openid", "profile", "email", "offline_access"},
+			scope:     "https://graph.microsoft.com/Files.Read.All https://graph.microsoft.com/User.Read",
+			accepted:  true,
+		},
+		{
+			name:      "missing resource scope refused even with offline_access",
+			requested: []string{"https://graph.microsoft.com/Files.Read.All", "https://graph.microsoft.com/Sites.Read.All", "offline_access"},
+			scope:     "https://graph.microsoft.com/Files.Read.All offline_access",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newEnv(t)
-			e.cfg.Services["gmail"].OAuth2.Scopes = []string{"gmail.modify", "calendar.events"}
+			req := tc.requested
+			if req == nil {
+				req = []string{"gmail.modify", "calendar.events"}
+			}
+			e.cfg.Services["gmail"].OAuth2.Scopes = req
 			if !tc.omitted {
 				e.prov.scope = &tc.scope
 			}
