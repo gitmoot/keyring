@@ -942,12 +942,11 @@ func TestMicrosoftClientValidation(t *testing.T) {
 	}
 
 	for name, mc := range map[string]*MicrosoftClient{
-		"non-GUID":         {ClientID: "not-a-guid", ClientSecretKey: "MICROSOFT_CONNECT_CLIENT_SECRET"},
-		"short GUID":       {ClientID: "12345678-90ab-cdef-1234-567890abcde", ClientSecretKey: "MICROSOFT_CONNECT_CLIENT_SECRET"},
-		"non-hex GUID":     {ClientID: "12345678-90ab-cdef-1234-567890abcdeg", ClientSecretKey: "MICROSOFT_CONNECT_CLIENT_SECRET"},
-		"placeholder":      {ClientID: "<client_id>", ClientSecretKey: "MICROSOFT_CONNECT_CLIENT_SECRET"},
-		"part secret key":  {ClientID: "12345678-90ab-cdef-1234-567890abcdef", ClientSecretKey: "MICROSOFT_CONNECT_CLIENT_SECRET.1"},
-		"empty secret key": {ClientID: "12345678-90ab-cdef-1234-567890abcdef", ClientSecretKey: ""},
+		"non-GUID":        {ClientID: "not-a-guid", ClientSecretKey: "MICROSOFT_CONNECT_CLIENT_SECRET"},
+		"short GUID":      {ClientID: "12345678-90ab-cdef-1234-567890abcde", ClientSecretKey: "MICROSOFT_CONNECT_CLIENT_SECRET"},
+		"non-hex GUID":    {ClientID: "12345678-90ab-cdef-1234-567890abcdeg", ClientSecretKey: "MICROSOFT_CONNECT_CLIENT_SECRET"},
+		"placeholder":     {ClientID: "<client_id>", ClientSecretKey: "MICROSOFT_CONNECT_CLIENT_SECRET"},
+		"part secret key": {ClientID: "12345678-90ab-cdef-1234-567890abcdef", ClientSecretKey: "MICROSOFT_CONNECT_CLIENT_SECRET.1"},
 	} {
 		bad := validConfig()
 		bad.MicrosoftClient = mc
@@ -992,5 +991,65 @@ func TestMicrosoftClientValidation(t *testing.T) {
 		if err := bad.Validate(); err == nil {
 			t.Errorf("%s: Validate succeeded, want error", name)
 		}
+	}
+}
+
+func TestOAuth2DeviceAuthURLAndPublicClient(t *testing.T) {
+	// Microsoft public client with no secret validates (and does not trip key-sharing guards).
+	pub := validConfig()
+	pub.MicrosoftClient = &MicrosoftClient{
+		ClientID: "14d82eec-204b-4c2f-b7e8-296a70dab67e",
+	}
+	pub.Services["msgraph-arcana"] = Service{
+		Base: "https://graph.microsoft.com",
+		Key:  "MSGRAPH_ARCANA_REFRESH_TOKEN",
+		Auth: AuthOAuth2,
+		OAuth2: &OAuth2{
+			TokenURL:      "https://login.microsoftonline.com/arcana.ventures/oauth2/v2.0/token",
+			AuthURL:       "https://login.microsoftonline.com/arcana.ventures/oauth2/v2.0/authorize",
+			DeviceAuthURL: "https://login.microsoftonline.com/arcana.ventures/oauth2/v2.0/devicecode",
+			ClientID:      "14d82eec-204b-4c2f-b7e8-296a70dab67e",
+			Scopes:        []string{"https://graph.microsoft.com/Files.ReadWrite.All", "offline_access"},
+		},
+	}
+	if err := pub.Validate(); err != nil {
+		t.Fatalf("Microsoft public client + device_auth_url refused: %v", err)
+	}
+	if !pub.Services["msgraph-arcana"].OAuth2.CanDeviceSignIn() {
+		t.Fatal("CanDeviceSignIn() = false, want true")
+	}
+
+	// Equal compares DeviceAuthURL.
+	a := *pub.Services["msgraph-arcana"].OAuth2
+	b := a
+	b.DeviceAuthURL = "https://login.microsoftonline.com/other.example/oauth2/v2.0/devicecode"
+	if a.Equal(&b) {
+		t.Fatal("OAuth2.Equal returned true for differing DeviceAuthURL")
+	}
+
+	// HTTP device_auth_url to a non-loopback host is refused.
+	badURL := validConfig()
+	badURL.Services["msgraph-http"] = Service{
+		Base: "https://graph.microsoft.com",
+		Key:  "MSGRAPH_HTTP_REFRESH_TOKEN",
+		Auth: AuthOAuth2,
+		OAuth2: &OAuth2{
+			TokenURL:      "https://login.microsoftonline.com/arcana.ventures/oauth2/v2.0/token",
+			DeviceAuthURL: "http://login.microsoftonline.com/arcana.ventures/oauth2/v2.0/devicecode",
+			ClientID:      "14d82eec-204b-4c2f-b7e8-296a70dab67e",
+		},
+	}
+	if err := badURL.Validate(); err == nil {
+		t.Fatal("http non-loopback device_auth_url succeeded, want error")
+	}
+
+	// Google client without a secret is still refused.
+	badGoogle := validConfig()
+	badGoogle.GoogleClient = &GoogleClient{
+		ClientID:        "123456-abc.apps.googleusercontent.com",
+		ClientSecretKey: "",
+	}
+	if err := badGoogle.Validate(); err == nil {
+		t.Fatal("Google client without client_secret_key succeeded, want error")
 	}
 }

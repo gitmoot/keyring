@@ -17,6 +17,7 @@ import (
 const (
 	googleConnectSecretKey    = "GOOGLE_CONNECT_CLIENT_SECRET"
 	microsoftConnectSecretKey = "MICROSOFT_CONNECT_CLIENT_SECRET"
+	microsoftPublicClientID   = "14d82eec-204b-4c2f-b7e8-296a70dab67e"
 	googleTokenURL            = "https://oauth2.googleapis.com/token"
 	googleAuthURL             = "https://accounts.google.com/o/oauth2/v2/auth"
 	googleRevokeURL           = "https://oauth2.googleapis.com/revoke"
@@ -43,6 +44,7 @@ type oauthProvider struct {
 	AuthParams              map[string]string
 	Templates               []oauthTemplate
 	NeedsTenant             bool
+	PublicClientID          string
 	ClientIDPlaceholder     string
 	ClientSecretPlaceholder string
 	ServicePlaceholder      string
@@ -50,6 +52,7 @@ type oauthProvider struct {
 	SetClient               func(*policy.AccessList, *policy.OAuthClient)
 	ClientIDProblem         func(string) string
 	AuthURL                 func(tenant string) string
+	DeviceAuthURL           func(tenant string) string
 	TokenURL                func(tenant string) string
 }
 
@@ -138,6 +141,18 @@ var microsoftProvider = &oauthProvider{
 			TestPath: "/v1.0/me",
 		},
 		{
+			ID:    "graph-files-readwrite",
+			Label: "Files and sites, read and write",
+			Base:  "https://graph.microsoft.com",
+			Scopes: []string{
+				"https://graph.microsoft.com/Files.ReadWrite.All",
+				"https://graph.microsoft.com/Sites.ReadWrite.All",
+				"https://graph.microsoft.com/User.Read",
+				"offline_access",
+			},
+			TestPath: "/v1.0/me",
+		},
+		{
 			ID:    "graph-mail-read",
 			Label: "Mail, read only",
 			Base:  "https://graph.microsoft.com",
@@ -150,6 +165,7 @@ var microsoftProvider = &oauthProvider{
 		},
 	},
 	NeedsTenant:             true,
+	PublicClientID:          microsoftPublicClientID,
 	ClientIDPlaceholder:     "00000000-0000-0000-0000-000000000000",
 	ClientSecretPlaceholder: "secret value (not Secret ID)",
 	ServicePlaceholder:      "msgraph-arcana",
@@ -158,6 +174,9 @@ var microsoftProvider = &oauthProvider{
 	ClientIDProblem:         policy.MicrosoftClientIDProblem,
 	AuthURL: func(tenant string) string {
 		return "https://login.microsoftonline.com/" + tenant + "/oauth2/v2.0/authorize"
+	},
+	DeviceAuthURL: func(tenant string) string {
+		return "https://login.microsoftonline.com/" + tenant + "/oauth2/v2.0/devicecode"
 	},
 	TokenURL: func(tenant string) string {
 		return "https://login.microsoftonline.com/" + tenant + "/oauth2/v2.0/token"
@@ -190,6 +209,11 @@ func registerOAuthProviders(b *Backend) {
 		b.Admin.Handle("POST /"+p.ID+"/link", func(w http.ResponseWriter, r *http.Request, sid string) {
 			b.newOAuthLink(w, r, sid, p)
 		})
+		if p.DeviceAuthURL != nil {
+			b.Admin.Handle("POST /"+p.ID+"/device", func(w http.ResponseWriter, r *http.Request, sid string) {
+				b.startDeviceSignIn(w, r, sid, p)
+			})
+		}
 	}
 }
 
@@ -200,6 +224,10 @@ type oauthServiceRow struct {
 	AdminConsentURL string
 	Scopes          []string
 	HasValue        bool
+	CanLink         bool
+	CanDevice       bool
+	StatusText      string
+	StatusMuted     bool
 }
 
 type oauthConnectForm struct {
@@ -237,7 +265,7 @@ func hasControlChar(s string) bool {
 // holds no value and no service names, so services made with an earlier client
 // keep that client's secret.
 func (p *oauthProvider) secretKeyFor(access policy.AccessList, keys map[string]string, clientID string) string {
-	if c := p.GetClient(access); c != nil && c.ClientID == clientID {
+	if c := p.GetClient(access); c != nil && c.ClientID == clientID && c.ClientSecretKey != "" {
 		return c.ClientSecretKey
 	}
 	used := map[string]bool{}
@@ -280,13 +308,19 @@ func oauthURLHost(raw string) string {
 }
 
 // matchesService reports whether svc was made for this provider, matched by
-// auth host and token host with any client ID so changing the default client
-// never hides earlier services.
+// auth/device host and token host with any client ID so changing the default
+// client never hides earlier services.
 func (p *oauthProvider) matchesService(svc policy.Service) bool {
-	return svc.Auth == policy.AuthOAuth2 &&
-		svc.OAuth2 != nil &&
-		oauthURLHost(svc.OAuth2.AuthURL) == p.AuthHost &&
-		oauthURLHost(svc.OAuth2.TokenURL) == p.TokenHost
+	if svc.Auth != policy.AuthOAuth2 || svc.OAuth2 == nil {
+		return false
+	}
+	if oauthURLHost(svc.OAuth2.TokenURL) != p.TokenHost {
+		return false
+	}
+	if oauthURLHost(svc.OAuth2.AuthURL) == p.AuthHost {
+		return true
+	}
+	return p.DeviceAuthURL != nil && oauthURLHost(svc.OAuth2.DeviceAuthURL) == p.AuthHost
 }
 
 func microsoftAdminConsentURL(tenant, clientID string) string {
@@ -305,9 +339,12 @@ func (b *Backend) renderOAuthConnect(w http.ResponseWriter, r *http.Request, sid
 	if f.Template == "" {
 		f.Template = p.Templates[0].ID
 	}
+	consentOn := b.consentOn(cfg)
+	pageUsable := consentOn || p.DeviceAuthURL != nil
 	data := map[string]any{
 		"Provider":    p,
-		"ConsentOn":   b.consentOn(cfg),
+		"ConsentOn":   consentOn,
+		"PageUsable":  pageUsable,
 		"Templates":   p.Templates,
 		"Form":        f,
 		"Error":       errMsg,
@@ -317,13 +354,16 @@ func (b *Backend) renderOAuthConnect(w http.ResponseWriter, r *http.Request, sid
 	if r != nil {
 		data["Notice"] = r.URL.Query().Get("done")
 	}
-	if b.consentOn(cfg) {
+	if consentOn {
 		u := cfg.Consent.PublicBase()
 		u.Path += "/callback"
 		data["RedirectURI"] = u.String()
+	}
+	if pageUsable {
 		client := p.GetClient(cfg.AccessList)
 		if client != nil {
 			data["Client"] = client
+			data["ClientIsPublic"] = client.ClientSecretKey == ""
 			if f.ClientID == "" {
 				f.ClientID = client.ClientID
 				data["Form"] = f
@@ -339,14 +379,45 @@ func (b *Backend) renderOAuthConnect(w http.ResponseWriter, r *http.Request, sid
 				if !p.matchesService(svc) {
 					continue
 				}
+				hasVal := keyStored(keys, svc.Key)
 				row := oauthServiceRow{
-					Name:     name,
-					Key:      svc.Key,
-					Scopes:   slices.Clone(svc.OAuth2.Scopes),
-					HasValue: keyStored(keys, svc.Key),
+					Name:      name,
+					Key:       svc.Key,
+					Scopes:    slices.Clone(svc.OAuth2.Scopes),
+					HasValue:  hasVal,
+					CanLink:   consentOn && svc.OAuth2.CanSignIn() && !(p.PublicClientID != "" && svc.OAuth2.ClientSecretKey == ""),
+					CanDevice: p.DeviceAuthURL != nil && svc.OAuth2.CanDeviceSignIn(),
+				}
+				if p.DeviceAuthURL != nil {
+					if fv, ok := b.deviceFlowSnapshot(name); ok {
+						switch fv.state {
+						case deviceFlowPending:
+							if !b.Now().Before(fv.expiresAt) {
+								row.StatusText = "Sign-in failed: expired_token"
+							} else {
+								row.StatusText = "Waiting for sign-in (code " + fv.userCode + ", until " + fv.expiresAt.UTC().Format("15:04 UTC") + ")"
+							}
+						case deviceFlowConnected:
+							row.StatusText = "Connected"
+						case deviceFlowFailed:
+							row.StatusText = "Sign-in failed: " + fv.reason
+						}
+					}
+				}
+				if row.StatusText == "" {
+					if hasVal {
+						row.StatusText = "Connected"
+					} else {
+						row.StatusText = "Waiting for sign-in"
+						row.StatusMuted = true
+					}
 				}
 				if p.NeedsTenant {
-					if tenant, ok := policy.MicrosoftTenantFromURL(svc.OAuth2.AuthURL); ok {
+					tenant, ok := policy.MicrosoftTenantFromURL(svc.OAuth2.AuthURL)
+					if !ok {
+						tenant, ok = policy.MicrosoftTenantFromURL(svc.OAuth2.DeviceAuthURL)
+					}
+					if ok {
 						row.Tenant = tenant
 						row.AdminConsentURL = microsoftAdminConsentURL(tenant, svc.OAuth2.ClientID)
 					}
@@ -376,10 +447,11 @@ func (b *Backend) oauthConnectPage(w http.ResponseWriter, r *http.Request, sid s
 }
 
 func (b *Backend) saveOAuthClient(w http.ResponseWriter, r *http.Request, sid string, p *oauthProvider) {
-	if !b.consentOn(b.Proxy.Config()) {
+	if !b.consentOn(b.Proxy.Config()) && p.DeviceAuthURL == nil {
 		b.renderOAuthConnect(w, r, sid, p, http.StatusServiceUnavailable, oauthConnectForm{}, "", "")
 		return
 	}
+	usePublic := p.PublicClientID != "" && r.PostFormValue("public") == "1"
 	clientID := strings.TrimSpace(r.PostFormValue("client_id"))
 	clientSecret := strings.TrimSpace(r.PostFormValue("client_secret"))
 	f := oauthConnectForm{ClientID: clientID}
@@ -388,6 +460,30 @@ func (b *Backend) saveOAuthClient(w http.ResponseWriter, r *http.Request, sid st
 	}
 	if !b.Admin.Confirm(sid, r.PostFormValue("password")) {
 		again(http.StatusForbidden, "Enter your dashboard password to save the "+p.DisplayName+" client.")
+		return
+	}
+	if usePublic {
+		b.Mu.Lock()
+		defer b.Mu.Unlock()
+
+		next, err := policy.LoadAccess(b.rules().AccessFile)
+		if err != nil {
+			b.fail(w, sid, err)
+			return
+		}
+		p.SetClient(&next, &policy.OAuthClient{
+			ClientID: p.PublicClientID,
+		})
+		if err := (&policy.Config{Rules: b.rules(), AccessList: next}).Validate(); err != nil {
+			again(http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := b.saveAndApply(next); err != nil {
+			b.fail(w, sid, err)
+			return
+		}
+		b.Admin.Audit(p.ID+"_client_set", sid, map[string]any{"client_id": p.PublicClientID, "public": true})
+		http.Redirect(w, r, "/"+p.ID+"?done=client", http.StatusSeeOther)
 		return
 	}
 	if msg := p.ClientIDProblem(clientID); msg != "" {
@@ -459,13 +555,13 @@ func (b *Backend) saveOAuthClient(w http.ResponseWriter, r *http.Request, sid st
 }
 
 func (b *Backend) createOAuthService(w http.ResponseWriter, r *http.Request, sid string, p *oauthProvider) {
-	if !b.consentOn(b.Proxy.Config()) {
+	if !b.consentOn(b.Proxy.Config()) && p.DeviceAuthURL == nil {
 		b.renderOAuthConnect(w, r, sid, p, http.StatusServiceUnavailable, oauthConnectForm{}, "", "")
 		return
 	}
 	f := oauthConnectForm{
 		Label:    strings.TrimSpace(r.PostFormValue("label")),
-		Tenant:   strings.TrimSpace(r.PostFormValue("tenant")),
+		Tenant:   strings.ToLower(strings.TrimSpace(r.PostFormValue("tenant"))),
 		Service:  strings.TrimSpace(r.PostFormValue("service")),
 		Template: strings.TrimSpace(r.PostFormValue("template")),
 	}
@@ -473,11 +569,7 @@ func (b *Backend) createOAuthService(w http.ResponseWriter, r *http.Request, sid
 		b.renderOAuthConnect(w, r, sid, p, status, f, msg, "")
 	}
 	if !b.Admin.Confirm(sid, r.PostFormValue("password")) {
-		again(http.StatusForbidden, "Enter your dashboard password to create a "+p.DisplayName+" sign-in link.")
-		return
-	}
-	if !validConnectLabel(f.Label) {
-		again(http.StatusBadRequest, "Enter the person's name (at most 100 characters, no control characters).")
+		again(http.StatusForbidden, "Enter your dashboard password to create a "+p.DisplayName+" service.")
 		return
 	}
 	if p.NeedsTenant && !policy.ValidMicrosoftTenant(f.Tenant) {
@@ -509,6 +601,19 @@ func (b *Backend) createOAuthService(w http.ResponseWriter, r *http.Request, sid
 		again(http.StatusBadRequest, "Set up a "+p.DisplayName+" OAuth client first.")
 		return
 	}
+	isPublic := client.ClientSecretKey == ""
+	if !isPublic {
+		if !b.consentOn(b.Proxy.Config()) {
+			b.Mu.Unlock()
+			b.renderOAuthConnect(w, r, sid, p, http.StatusServiceUnavailable, oauthConnectForm{}, "", "")
+			return
+		}
+		if !validConnectLabel(f.Label) {
+			b.Mu.Unlock()
+			again(http.StatusBadRequest, "Enter the person's name (at most 100 characters, no control characters).")
+			return
+		}
+	}
 	if _, taken := next.Services[f.Service]; taken {
 		b.Mu.Unlock()
 		again(http.StatusConflict, "A service named "+f.Service+" exists already. Pick another name.")
@@ -534,30 +639,36 @@ func (b *Backend) createOAuthService(w http.ResponseWriter, r *http.Request, sid
 			}
 		}
 	}
-	stored := map[string]bool{}
-	for k := range keys {
-		stored[k] = true
-	}
-	if msg := storedKeyRef(stored, p.ClientField+".client_secret_key", client.ClientSecretKey); msg != "" {
-		b.Mu.Unlock()
-		again(http.StatusBadRequest, msg)
-		return
+	if !isPublic {
+		stored := map[string]bool{}
+		for k := range keys {
+			stored[k] = true
+		}
+		if msg := storedKeyRef(stored, p.ClientField+".client_secret_key", client.ClientSecretKey); msg != "" {
+			b.Mu.Unlock()
+			again(http.StatusBadRequest, msg)
+			return
+		}
 	}
 
+	oauth := &policy.OAuth2{
+		TokenURL:        p.TokenURL(f.Tenant),
+		ClientID:        client.ClientID,
+		ClientSecretKey: client.ClientSecretKey,
+		AuthURL:         p.AuthURL(f.Tenant),
+		RevokeURL:       p.RevokeURL,
+		Scopes:          slices.Clone(tmpl.Scopes),
+		AuthParams:      maps.Clone(p.AuthParams),
+	}
+	if p.DeviceAuthURL != nil {
+		oauth.DeviceAuthURL = p.DeviceAuthURL(f.Tenant)
+	}
 	svc := policy.Service{
 		Base:     tmpl.Base,
 		Key:      keyName,
 		Auth:     policy.AuthOAuth2,
 		TestPath: tmpl.TestPath,
-		OAuth2: &policy.OAuth2{
-			TokenURL:        p.TokenURL(f.Tenant),
-			ClientID:        client.ClientID,
-			ClientSecretKey: client.ClientSecretKey,
-			AuthURL:         p.AuthURL(f.Tenant),
-			RevokeURL:       p.RevokeURL,
-			Scopes:          slices.Clone(tmpl.Scopes),
-			AuthParams:      maps.Clone(p.AuthParams),
-		},
+		OAuth2:   oauth,
 	}
 	if next.Services == nil {
 		next.Services = map[string]policy.Service{}
@@ -583,6 +694,11 @@ func (b *Backend) createOAuthService(w http.ResponseWriter, r *http.Request, sid
 		"key":     keyName,
 		"scopes":  slices.Clone(tmpl.Scopes),
 	})
+
+	if isPublic {
+		http.Redirect(w, r, "/"+p.ID+"?done=service", http.StatusSeeOther)
+		return
+	}
 
 	linkURL, expires, err := b.Links.NewLink(f.Service, f.Label, connectLinkTTL)
 	if err != nil {
@@ -622,6 +738,10 @@ func (b *Backend) newOAuthLink(w http.ResponseWriter, r *http.Request, sid strin
 	svc, ok := cfg.Services[service]
 	if !ok || !p.matchesService(svc) {
 		again(http.StatusNotFound, "Unknown "+p.DisplayName+" service.")
+		return
+	}
+	if p.PublicClientID != "" && svc.OAuth2.ClientSecretKey == "" {
+		again(http.StatusBadRequest, "This service uses Microsoft's public client and cannot use a sign-in link. Use Sign in with a code instead.")
 		return
 	}
 	linkURL, expires, err := b.Links.NewLink(service, label, connectLinkTTL)

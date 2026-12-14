@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/gitmoot/keyring/internal/store"
@@ -17,7 +18,7 @@ import (
 // full oauth2 block, so nothing at runtime reads these fields.
 type OAuthClient struct {
 	ClientID        string `json:"client_id"`
-	ClientSecretKey string `json:"client_secret_key"`
+	ClientSecretKey string `json:"client_secret_key,omitempty"`
 }
 
 // GoogleClient is the default Google OAuth client stored in access.json.
@@ -99,14 +100,14 @@ func ValidMicrosoftTenant(s string) bool {
 }
 
 // MicrosoftTenantFromURL extracts the tenant segment from a Microsoft Entra
-// v2.0 authorize or token URL.
+// v2.0 authorize, token or devicecode URL.
 func MicrosoftTenantFromURL(rawURL string) (string, bool) {
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Scheme != "https" || u.Host != "login.microsoftonline.com" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return "", false
 	}
 	parts := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
-	if len(parts) != 4 || parts[1] != "oauth2" || parts[2] != "v2.0" || (parts[3] != "authorize" && parts[3] != "token") {
+	if len(parts) != 4 || parts[1] != "oauth2" || parts[2] != "v2.0" || (parts[3] != "authorize" && parts[3] != "token" && parts[3] != "devicecode") {
 		return "", false
 	}
 	if !ValidMicrosoftTenant(parts[0]) {
@@ -125,15 +126,52 @@ func IsMicrosoftTokenURL(rawURL string) bool {
 	return len(parts) == 4 && parts[1] == "oauth2" && parts[2] == "v2.0" && parts[3] == "token" && ValidMicrosoftTenant(parts[0])
 }
 
-func (c *OAuthClient) validate(field string, idProblem func(string) string) error {
+func (c *OAuthClient) validate(field string, idProblem func(string) string, allowEmptySecret bool) error {
 	if msg := idProblem(c.ClientID); msg != "" {
 		return fmt.Errorf("%s client_id: %s", field, msg)
+	}
+	if c.ClientSecretKey == "" {
+		if allowEmptySecret {
+			return nil
+		}
+		return fmt.Errorf("%s client_secret_key %q must be a valid key name without a .part", field, c.ClientSecretKey)
 	}
 	base, part := store.SplitPart(c.ClientSecretKey)
 	if part != "" || !store.ValidName(base) {
 		return fmt.Errorf("%s client_secret_key %q must be a valid key name without a .part", field, c.ClientSecretKey)
 	}
 	return nil
+}
+
+// GrantedScopesCover reports whether a token response's granted scope string
+// covers every required resource scope. A nil granted pointer means the
+// provider omitted the scope field (RFC 6749 §5.1: granted equals requested).
+// OpenID Connect meta-scopes (openid, profile, email, offline_access) are
+// optional because providers such as Microsoft Entra may omit them even when
+// granted; callers still check for a usable refresh token separately.
+func GrantedScopesCover(required []string, granted *string) bool {
+	if granted == nil {
+		return true
+	}
+	got := strings.Fields(*granted)
+	for _, req := range required {
+		if oidcOptionalScope(req) {
+			continue
+		}
+		if !slices.Contains(got, req) {
+			return false
+		}
+	}
+	return true
+}
+
+func oidcOptionalScope(scope string) bool {
+	switch scope {
+	case "openid", "profile", "email", "offline_access":
+		return true
+	default:
+		return false
+	}
 }
 
 // GoogleAccountNameLimit bounds labels stored in protected renewal history.

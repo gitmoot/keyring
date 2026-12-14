@@ -834,9 +834,12 @@ type OAuth2 struct {
 	// authorization endpoint; Scopes and AuthParams are added to it (for
 	// Google, auth_params {"access_type": "offline", "prompt": "consent"}
 	// so that a refresh token is returned). The link never chooses them.
-	AuthURL    string            `json:"auth_url,omitempty"`
-	Scopes     []string          `json:"scopes,omitempty"`
-	AuthParams map[string]string `json:"auth_params,omitempty"`
+	AuthURL string `json:"auth_url,omitempty"`
+	// DeviceAuthURL is the provider's RFC 8628 device authorization endpoint
+	// (optional), used by the dashboard's device code sign-in.
+	DeviceAuthURL string            `json:"device_auth_url,omitempty"`
+	Scopes        []string          `json:"scopes,omitempty"`
+	AuthParams    map[string]string `json:"auth_params,omitempty"`
 	// RevokeURL, when set, is told about a refresh token being deleted
 	// through the consent API (RFC 7009).
 	RevokeURL string `json:"revoke_url,omitempty"`
@@ -848,7 +851,8 @@ func (o *OAuth2) Equal(p *OAuth2) bool {
 		return o == p
 	}
 	return o.TokenURL == p.TokenURL && o.ClientID == p.ClientID && o.ClientSecretKey == p.ClientSecretKey &&
-		o.AuthURL == p.AuthURL && slices.Equal(o.Scopes, p.Scopes) && maps.Equal(o.AuthParams, p.AuthParams) && o.RevokeURL == p.RevokeURL
+		o.AuthURL == p.AuthURL && o.DeviceAuthURL == p.DeviceAuthURL &&
+		slices.Equal(o.Scopes, p.Scopes) && maps.Equal(o.AuthParams, p.AuthParams) && o.RevokeURL == p.RevokeURL
 }
 
 // reservedAuthParams are set by the keyring on every sign-in.
@@ -860,13 +864,25 @@ var reservedAuthParams = map[string]bool{
 // CanSignIn reports whether a consent link can run the provider sign-in.
 func (o *OAuth2) CanSignIn() bool { return o != nil && o.AuthURL != "" }
 
+// CanDeviceSignIn reports whether the dashboard can run RFC 8628 device sign-in.
+func (o *OAuth2) CanDeviceSignIn() bool { return o != nil && o.DeviceAuthURL != "" }
+
 func (o *OAuth2) validateSignIn() error {
-	if o.AuthURL == "" {
-		if len(o.Scopes) > 0 || len(o.AuthParams) > 0 {
-			return errors.New("oauth2 scopes and auth_params need auth_url")
+	if o.AuthURL != "" {
+		if _, err := upstreamURL("oauth2 auth_url", o.AuthURL); err != nil {
+			return err
 		}
-	} else if _, err := upstreamURL("oauth2 auth_url", o.AuthURL); err != nil {
-		return err
+	}
+	if o.DeviceAuthURL != "" {
+		if _, err := upstreamURL("oauth2 device_auth_url", o.DeviceAuthURL); err != nil {
+			return err
+		}
+	}
+	if o.AuthURL == "" && len(o.AuthParams) > 0 {
+		return errors.New("oauth2 auth_params need auth_url")
+	}
+	if o.AuthURL == "" && o.DeviceAuthURL == "" && len(o.Scopes) > 0 {
+		return errors.New("oauth2 scopes need auth_url or device_auth_url")
 	}
 	for _, s := range o.Scopes {
 		if !printableToken(s, 512) {
@@ -1391,12 +1407,12 @@ func (c *Config) Validate() error {
 		c.Services[name] = svc
 	}
 	if c.GoogleClient != nil {
-		if err := c.GoogleClient.validate("google_client", GoogleClientIDProblem); err != nil {
+		if err := c.GoogleClient.validate("google_client", GoogleClientIDProblem, false); err != nil {
 			return err
 		}
 	}
 	if c.MicrosoftClient != nil {
-		if err := c.MicrosoftClient.validate("microsoft_client", MicrosoftClientIDProblem); err != nil {
+		if err := c.MicrosoftClient.validate("microsoft_client", MicrosoftClientIDProblem, true); err != nil {
 			return err
 		}
 	}

@@ -13,7 +13,7 @@ var pages = template.Must(template.New("pages").Parse(`
 <a href="/access" class="nav{{if or (eq .Page "access") (eq .Page "cell") (eq .Page "agent") (eq .Page "newagent") (eq .Page "token")}} on{{end}}">Agents<span class="n">{{.Nav.Agents}}</span></a>
 <a href="/projects" class="nav{{if or (eq .Page "projects") (eq .Page "project")}} on{{end}}">Projects<span class="n">{{.Nav.Projects}}</span></a>
 <a href="/google" class="nav{{if or (eq .Page "google") (eq .Page "googlelink")}} on{{end}}">Google</a>
-<a href="/microsoft" class="nav{{if or (eq .Page "microsoft") (eq .Page "microsoftlink")}} on{{end}}">Microsoft 365</a>
+<a href="/microsoft" class="nav{{if or (eq .Page "microsoft") (eq .Page "microsoftlink") (eq .Page "microsoftdevice")}} on{{end}}">Microsoft 365</a>
 <a href="/activity" class="nav{{if eq .Page "activity"}} on{{end}}">Activity</a>
 <a href="/access#requests" class="nav">Requests<span class="n{{if .PendingCount}} hot{{end}}">{{.PendingCount}}</span></a>
 </nav>
@@ -590,12 +590,13 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 
 {{define "oauthconnect"}}{{template "top" .}}
 <div class="head"><h1>Connect a {{.Provider.DisplayName}} account</h1></div>
-{{if not .ConsentOn}}
+{{if not .PageUsable}}
 <div class="card">
 <p>Sign-in links are off. Add a <code>consent</code> block to <code>rules.json</code> and restart the keyring to turn them on. See <a href="https://github.com/gitmoot/keyring/blob/main/docs/consent-links.md">docs/consent-links.md</a>.</p>
 </div>
 {{else}}
 {{if eq .Notice "client"}}<p class="notice">{{.Provider.DisplayName}} client saved.</p>{{end}}
+{{if eq .Notice "service"}}<p class="notice">Service added. Use Sign in with a code below to connect it.</p>{{end}}
 {{with .Error}}<p class="error">{{.}}</p>{{end}}
 {{if not .Client}}
 <div class="card">
@@ -608,29 +609,36 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 <li>Enable the Gmail, Calendar and Drive APIs as needed.</li>
 </ol>
 {{else}}
+<p><strong>Public client (no Entra app registration):</strong> uses Microsoft's first-party <em>Microsoft Graph Command Line Tools</em> (<code class="mono">{{.Provider.PublicClientID}}</code>) and signs in with a device code on any device.</p>
+{{with .ClientError}}<p class="error">{{.}}</p>{{end}}
+<form method="post" action="/{{.Provider.ID}}/client"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="public" value="1">
+{{template "password" .}}
+<div class="actions"><button>Use Microsoft's public client (Graph Command Line Tools)</button></div>
+</form>
+<p><strong>Or paste your own Entra app:</strong></p>
 <ol>
-<li>In the Entra admin center, open <em>App registrations</em> &gt; <em>New registration</em>. Choose account type <em>Accounts in any organizational directory (multitenant)</em>, platform <em>Web</em>, and redirect URI <code class="mono">{{.RedirectURI}}</code>.</li>
+<li>In the Entra admin center, open <em>App registrations</em> &gt; <em>New registration</em>. Choose account type <em>Accounts in any organizational directory (multitenant)</em>, platform <em>Web</em>{{with .RedirectURI}}, and redirect URI <code class="mono">{{.}}</code>{{end}}.</li>
 <li>If the portal refuses an <code>http://127.0.0.1</code> redirect URI for Web, add it in the app's <em>Manifest</em> under <code>redirectUris</code> (or <code>web.redirectUris</code>).</li>
 <li>Under <em>API permissions</em>, add <em>Microsoft Graph</em>, <em>Delegated</em>, and the template's permissions.</li>
 <li>Under <em>Certificates &amp; secrets</em> &gt; <em>New client secret</em>, paste its <em>Value</em>, not its ID.</li>
-<li>If an organisation must approve outside apps, its admin opens <code class="mono">https://login.microsoftonline.com/&lt;tenant&gt;/adminconsent?client_id=&lt;client id&gt;</code>.</li>
+<li>If an organisation must approve outside apps, its admin opens <code class="mono">https://login.microsoftonline.com/&lt;tenant&gt;/adminconsent?client_id=&lt;client id&gt;</code>; after approving, they can close the page that follows (Entra sends them to <code>/callback</code> with <code>admin_consent=True</code> and no code, which shows an error page).</li>
 </ol>
 {{end}}
-{{with .ClientError}}<p class="error">{{.}}</p>{{end}}
+{{if eq .Provider.ID "google"}}{{with .ClientError}}<p class="error">{{.}}</p>{{end}}{{end}}
 <form method="post" action="/{{.Provider.ID}}/client">{{template "oauthclientfields" .}}</form>
 </div>
 {{else}}
 <div class="card">
-<h2>Make a sign-in link</h2>
+{{if .ClientIsPublic}}<h2>Add a {{.Provider.DisplayName}} account</h2>{{else}}<h2>Make a sign-in link</h2>{{end}}
 <form method="post" action="/{{.Provider.ID}}/create"><input type="hidden" name="csrf" value="{{.CSRF}}">
-<label>Person's name<input name="label" value="{{.Form.Label}}" required maxlength="100" placeholder="Alex" autocomplete="off"></label>
+{{if not .ClientIsPublic}}<label>Person's name<input name="label" value="{{.Form.Label}}" required maxlength="100" placeholder="Alex" autocomplete="off"></label>{{end}}
 {{if .Provider.NeedsTenant}}<label>Tenant<input name="tenant" value="{{.Form.Tenant}}" required placeholder="arcana.ventures" autocapitalize="none" autocomplete="off" spellcheck="false"></label>
 <p class="hint">Organisation domain (for example <code>arcana.ventures</code>), tenant GUID, <code>organizations</code>, or <code>common</code>.</p>{{end}}
 <label>Service name<input name="service" value="{{.Form.Service}}" required pattern="[a-z0-9][a-z0-9\-]*" placeholder="{{.Provider.ServicePlaceholder}}" autocapitalize="none" autocomplete="off" spellcheck="false"></label>
 <p class="lbl">Access template</p>
 {{range .Templates}}<label class="check"><input type="radio" name="template" value="{{.ID}}"{{if eq $.Form.Template .ID}} checked{{end}}> {{.Label}} <span class="mute mono">{{range $i, $s := .Scopes}}{{if $i}}, {{end}}{{$s}}{{end}}</span></label>{{end}}
 {{template "password" .}}
-<div class="actions"><button>Create service and link</button></div>
+<div class="actions"><button>{{if .ClientIsPublic}}Create service{{else}}Create service and link{{end}}</button></div>
 </form>
 </div>
 <div class="card">
@@ -643,20 +651,28 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 <td class="first"><a class="kname" href="/services/{{.Name}}">{{.Name}}</a><div class="sub mono">{{.Key}}</div></td>
 {{if $.Provider.NeedsTenant}}<td><span class="mono">{{.Tenant}}</span>{{with .AdminConsentURL}}<div class="sub">Admin consent: <code class="mono">{{.}}</code></div>{{end}}</td>{{end}}
 <td class="mono">{{range $i, $s := .Scopes}}{{if $i}}<br>{{end}}{{$s}}{{end}}</td>
-<td>{{if .HasValue}}Connected{{else}}<span class="mute">Waiting for sign-in</span>{{end}}</td>
-<td><details><summary>New link</summary>
+<td>{{if .StatusMuted}}<span class="mute">{{.StatusText}}</span>{{else}}{{.StatusText}}{{end}}</td>
+<td>{{if .CanDevice}}<details><summary>Sign in with a code</summary>
+<form method="post" action="/{{$.Provider.ID}}/device"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="service" value="{{.Name}}">
+{{template "password" $}}
+<div class="actions"><button>Sign in with a code</button></div>
+</form></details>{{end}}{{if .CanLink}}<details><summary>New link</summary>
 <form method="post" action="/{{$.Provider.ID}}/link"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="service" value="{{.Name}}">
 <label>Person's name<input name="label" required maxlength="100" placeholder="Alex" autocomplete="off"></label>
 {{template "password" $}}
 <div class="actions"><button>New link</button></div>
-</form></details></td>
+</form></details>{{end}}</td>
 </tr>{{end}}
 </tbody></table></div>
 {{else}}<p class="mute">No {{.Provider.DisplayName}} services yet.</p>{{end}}
 </div>
 <details class="card"{{if .ClientOpen}} open{{end}}><summary>Change {{.Provider.DisplayName}} client</summary>
-<p class="hint">Current client: <code class="mono">{{.Client.ClientID}}</code>. Redirect URI: <code class="mono">{{.RedirectURI}}</code>. Replacing it affects only services made afterwards.</p>
+<p class="hint">Current client: <code class="mono">{{.Client.ClientID}}</code>{{if .ClientIsPublic}} (public client){{end}}.{{with .RedirectURI}} Redirect URI: <code class="mono">{{.}}</code>.{{end}} Replacing it affects only services made afterwards.</p>
 {{with .ClientError}}<p class="error">{{.}}</p>{{end}}
+{{if .Provider.PublicClientID}}<form method="post" action="/{{.Provider.ID}}/client"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="public" value="1">
+{{template "password" .}}
+<div class="actions"><button>Use Microsoft's public client (Graph Command Line Tools)</button></div>
+</form>{{end}}
 <form method="post" action="/{{.Provider.ID}}/client">{{template "oauthclientfields" .}}</form>
 </details>
 {{end}}
@@ -665,6 +681,7 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 
 {{define "googlelink"}}{{template "oauthlink" .}}{{end}}
 {{define "microsoftlink"}}{{template "oauthlink" .}}{{end}}
+{{define "microsoftdevice"}}{{template "oauthdevice" .}}{{end}}
 
 {{define "oauthlink"}}{{template "top" .}}
 <div class="head"><a class="back" href="/{{.Provider.ID}}">{{.Provider.DisplayName}}</a><h1>Sign-in link for {{.Service}}</h1></div>
@@ -672,7 +689,20 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 <label>One-time sign-in link<input type="text" readonly value="{{.Link}}" class="mono"></label>
 <p class="hint">Expires {{.Expires}}.</p>
 <p>Send it only to {{.Label}}: whoever opens it connects their account.</p>
-{{if eq .Provider.ID "google"}}<p>After they connect, grant an agent access on the <a href="/access">Agents</a> page; gmail.send has no test request, so the first send is the test.</p>{{else}}<p>After they connect, grant an agent access on the <a href="/access">Agents</a> page.</p>{{with .AdminConsentURL}}<p class="hint">If the organisation must approve outside apps, its admin opens <code class="mono">{{.}}</code>.</p>{{end}}{{end}}
+{{if eq .Provider.ID "google"}}<p>After they connect, grant an agent access on the <a href="/access">Agents</a> page; gmail.send has no test request, so the first send is the test.</p>{{else}}<p>After they connect, grant an agent access on the <a href="/access">Agents</a> page.</p>{{with .AdminConsentURL}}<p class="hint">If the organisation must approve outside apps, its admin opens <code class="mono">{{.}}</code>; after approving, they can close the page that follows (Entra sends them to <code>/callback</code> with <code>admin_consent=True</code> and no code, which shows an error page).</p>{{end}}{{end}}
+<div class="actions"><a class="btn ghost" href="/{{.Provider.ID}}">Back to {{.Provider.DisplayName}}</a></div>
+</div>
+{{template "bottom"}}{{end}}
+
+{{define "oauthdevice"}}{{template "top" .}}
+<div class="head"><a class="back" href="/{{.Provider.ID}}">{{.Provider.DisplayName}}</a><h1>Sign in with a code for {{.Service}}</h1></div>
+<div class="card">
+<label>Code<input type="text" readonly value="{{.UserCode}}" class="mono"></label>
+<label>Verification link<input type="text" readonly value="{{.VerificationURI}}" class="mono"></label>
+<p><a href="{{.VerificationURI}}" target="_blank" rel="noopener noreferrer">{{.VerificationURI}}</a></p>
+<p class="hint">Expires {{.Expires}}.</p>
+<p>Open the link on any device, enter the code, sign in, accept.</p>
+<p class="hint">Refresh the {{.Provider.DisplayName}} page to see the status. After sign-in completes, grant an agent access on the <a href="/access">Agents</a> page.</p>
 <div class="actions"><a class="btn ghost" href="/{{.Provider.ID}}">Back to {{.Provider.DisplayName}}</a></div>
 </div>
 {{template "bottom"}}{{end}}

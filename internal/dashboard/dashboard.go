@@ -62,6 +62,14 @@ type Backend struct {
 	// beforeSettingsAndStore is an optional test hook called right before
 	// settingsAndStore acquires Mu.
 	beforeSettingsAndStore func()
+
+	// Device sign-in flows (in memory only; a restart ends them).
+	deviceMu          sync.Mutex
+	deviceFlows       map[string]*deviceFlow
+	deviceDefaultHTTP *http.Client
+	deviceClient      *http.Client                                     // test hook
+	deviceSleep       func(ctx context.Context, d time.Duration) error // test hook
+	deviceHostOK      func(rawURL string) bool                         // test hook
 }
 
 // navProject is one project in the sidebar.
