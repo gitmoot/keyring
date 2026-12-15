@@ -1589,3 +1589,397 @@ func TestMicrosoftLinkSignInWrongPassword(t *testing.T) {
 		t.Fatalf("pending link flow consumed despite wrong password")
 	}
 }
+
+func TestOAuthChangeScopesKeepsKeyTokenAndGrants(t *testing.T) {
+	e := newEnv(t)
+	enableConsent(t, e)
+	setupPublicMicrosoftService(t, e)
+
+	// Store a refresh token and add an agent grant for msgraph-arcana.
+	if _, err := store.Update(e.backend.StorePath, func(keys map[string]string) error {
+		keys["MSGRAPH_ARCANA_REFRESH_TOKEN"] = "existing-refresh-token"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.backend.Mu.Lock()
+	accessBefore, err := policy.LoadAccess(e.proxy.Config().AccessFile)
+	if err != nil {
+		e.backend.Mu.Unlock()
+		t.Fatal(err)
+	}
+	if accessBefore.Roles == nil {
+		accessBefore.Roles = map[string]policy.Role{}
+	}
+	wantGrant := policy.Access{
+		Methods: []string{"GET"},
+		Paths:   []string{"/v1.0/me/messages"},
+	}
+	accessBefore.Roles["alice"] = policy.Role{
+		TokenSHA256: strings.Repeat("a", 64),
+		Access: map[string]policy.Access{
+			"msgraph-arcana": wantGrant,
+		},
+	}
+	if err := e.backend.saveAndApply(accessBefore); err != nil {
+		e.backend.Mu.Unlock()
+		t.Fatal(err)
+	}
+	e.backend.Mu.Unlock()
+
+	origSvc := accessBefore.Services["msgraph-arcana"]
+
+	// Change permissions to graph-files-mail.
+	w := e.request("POST", "/microsoft/scopes", url.Values{
+		"service":  {"msgraph-arcana"},
+		"template": {"graph-files-mail"},
+		"password": {password},
+	})
+	wantLoc := "/microsoft?done=scopes&service=msgraph-arcana"
+	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != wantLoc {
+		t.Fatalf("POST /microsoft/scopes: %d loc=%q %s", w.Code, w.Header().Get("Location"), w.Body.String())
+	}
+
+	// Follow redirect and verify re-sign-in prompt, admin consent hint, and new templates.
+	pageW := e.request("GET", wantLoc, nil)
+	if pageW.Code != http.StatusOK {
+		t.Fatalf("GET %s: %d %s", wantLoc, pageW.Code, pageW.Body.String())
+	}
+	body := pageW.Body.String()
+	wantAdminConsent := "https://login.microsoftonline.com/arcana.ventures/adminconsent?client_id=" + microsoftPublicClientID
+	for _, want := range []string{
+		"Sign in again to use the new permissions",
+		wantAdminConsent,
+		"admin must approve again",
+		"Files, sites and mail (read and send)",
+		"Mail, read and send",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("GET %s missing %q:\n%s", wantLoc, want, body)
+		}
+	}
+
+	// Verify scopes updated and all other service fields, stored token, and grants kept.
+	accessAfter, err := policy.LoadAccess(e.proxy.Config().AccessFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := accessAfter.Services["msgraph-arcana"]
+	wantScopes := []string{
+		"https://graph.microsoft.com/Files.ReadWrite.All",
+		"https://graph.microsoft.com/Sites.ReadWrite.All",
+		"https://graph.microsoft.com/Mail.Read",
+		"https://graph.microsoft.com/Mail.Send",
+		"https://graph.microsoft.com/User.Read",
+		"offline_access",
+	}
+	if !slices.Equal(svc.OAuth2.Scopes, wantScopes) {
+		t.Fatalf("scopes = %v, want %v", svc.OAuth2.Scopes, wantScopes)
+	}
+	if svc.Base != origSvc.Base ||
+		svc.Key != origSvc.Key ||
+		svc.TestPath != "/v1.0/me" ||
+		svc.OAuth2.TokenURL != origSvc.OAuth2.TokenURL ||
+		svc.OAuth2.DeviceAuthURL != origSvc.OAuth2.DeviceAuthURL ||
+		svc.OAuth2.AuthURL != origSvc.OAuth2.AuthURL ||
+		svc.OAuth2.ClientID != origSvc.OAuth2.ClientID ||
+		svc.OAuth2.ClientSecretKey != origSvc.OAuth2.ClientSecretKey {
+		t.Fatalf("service fields changed unexpectedly: got %+v (oauth %+v), orig %+v (oauth %+v)", svc, svc.OAuth2, origSvc, origSvc.OAuth2)
+	}
+	gotGrant, ok := accessAfter.Roles["alice"].Access["msgraph-arcana"]
+	if !ok || !slices.Equal(gotGrant.Methods, wantGrant.Methods) || !slices.Equal(gotGrant.Paths, wantGrant.Paths) {
+		t.Fatalf("agent grant modified: got %+v, want %+v", gotGrant, wantGrant)
+	}
+	keys, err := store.Load(e.backend.StorePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if keys["MSGRAPH_ARCANA_REFRESH_TOKEN"] != "existing-refresh-token" {
+		t.Fatalf("stored refresh token = %q, want existing-refresh-token", keys["MSGRAPH_ARCANA_REFRESH_TOKEN"])
+	}
+	auditText := e.audit.String()
+	if !strings.Contains(auditText, `"admin":"oauth_scopes_changed"`) ||
+		!strings.Contains(auditText, `"service":"msgraph-arcana"`) ||
+		!strings.Contains(auditText, `"template":"graph-files-mail"`) {
+		t.Fatalf("audit missing oauth_scopes_changed: %s", auditText)
+	}
+
+	// Also verify graph-mail-send template works.
+	w2 := e.request("POST", "/microsoft/scopes", url.Values{
+		"service":  {"msgraph-arcana"},
+		"template": {"graph-mail-send"},
+		"password": {password},
+	})
+	if w2.Code != http.StatusSeeOther {
+		t.Fatalf("POST /microsoft/scopes (graph-mail-send): %d %s", w2.Code, w2.Body.String())
+	}
+	accessMail, err := policy.LoadAccess(e.proxy.Config().AccessFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantMailScopes := []string{
+		"https://graph.microsoft.com/Mail.Read",
+		"https://graph.microsoft.com/Mail.Send",
+		"https://graph.microsoft.com/User.Read",
+		"offline_access",
+	}
+	if !slices.Equal(accessMail.Services["msgraph-arcana"].OAuth2.Scopes, wantMailScopes) {
+		t.Fatalf("graph-mail-send scopes = %v, want %v", accessMail.Services["msgraph-arcana"].OAuth2.Scopes, wantMailScopes)
+	}
+
+	// Also verify Google provider supports /google/scopes and sets test_path when template has one.
+	if gw := e.request("POST", "/google/client", url.Values{
+		"client_id":     {"1234567890-abc.apps.googleusercontent.com"},
+		"client_secret": {"GOCSPX-test-secret"},
+		"password":      {password},
+	}); gw.Code != http.StatusSeeOther {
+		t.Fatalf("google setup: %d %s", gw.Code, gw.Body.String())
+	}
+	if gw := e.request("POST", "/google/create", url.Values{
+		"label":    {"Alex"},
+		"service":  {"gmail-alex"},
+		"template": {"gmail-send"},
+		"password": {password},
+	}); gw.Code != http.StatusOK {
+		t.Fatalf("google create: %d %s", gw.Code, gw.Body.String())
+	}
+	gw := e.request("POST", "/google/scopes", url.Values{
+		"service":  {"gmail-alex"},
+		"template": {"gmail-read-send"},
+		"password": {password},
+	})
+	if gw.Code != http.StatusSeeOther || gw.Header().Get("Location") != "/google?done=scopes&service=gmail-alex" {
+		t.Fatalf("POST /google/scopes: %d loc=%q %s", gw.Code, gw.Header().Get("Location"), gw.Body.String())
+	}
+	accessGoogle, err := policy.LoadAccess(e.proxy.Config().AccessFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gsvc := accessGoogle.Services["gmail-alex"]
+	wantGoogleScopes := []string{"https://www.googleapis.com/auth/gmail.readonly", "https://www.googleapis.com/auth/gmail.send"}
+	if !slices.Equal(gsvc.OAuth2.Scopes, wantGoogleScopes) || gsvc.TestPath != "/gmail/v1/users/me/profile" {
+		t.Fatalf("google service after scopes change: scopes=%v test_path=%q", gsvc.OAuth2.Scopes, gsvc.TestPath)
+	}
+
+	// Narrowing back to send-only drops the test path send-only scopes cannot call.
+	if gw := e.request("POST", "/google/scopes", url.Values{
+		"service":  {"gmail-alex"},
+		"template": {"gmail-send"},
+		"password": {password},
+	}); gw.Code != http.StatusSeeOther {
+		t.Fatalf("POST /google/scopes (gmail-send): %d %s", gw.Code, gw.Body.String())
+	}
+	accessNarrow, err := policy.LoadAccess(e.proxy.Config().AccessFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := accessNarrow.Services["gmail-alex"].TestPath; got != "" {
+		t.Fatalf("test_path after narrowing to gmail-send = %q, want none", got)
+	}
+
+	// A template for another API host (Calendar is on www.googleapis.com) is
+	// refused: the service would keep calling gmail.googleapis.com.
+	gw = e.request("POST", "/google/scopes", url.Values{
+		"service":  {"gmail-alex"},
+		"template": {"calendar"},
+		"password": {password},
+	})
+	if gw.Code != http.StatusBadRequest {
+		t.Fatalf("POST /google/scopes (calendar on a Gmail service) = %d, want 400: %s", gw.Code, gw.Body.String())
+	}
+	accessCal, err := policy.LoadAccess(e.proxy.Config().AccessFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := accessCal.Services["gmail-alex"]; !slices.Equal(got.OAuth2.Scopes, []string{"https://www.googleapis.com/auth/gmail.send"}) || got.Base != "https://gmail.googleapis.com" {
+		t.Fatalf("gmail-alex after refused calendar change: base=%q scopes=%v", got.Base, got.OAuth2.Scopes)
+	}
+}
+
+func TestOAuthChangeScopesWrongPasswordRefused(t *testing.T) {
+	e := newEnv(t)
+	setupPublicMicrosoftService(t, e)
+
+	accessBefore, err := policy.LoadAccess(e.proxy.Config().AccessFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origScopes := slices.Clone(accessBefore.Services["msgraph-arcana"].OAuth2.Scopes)
+
+	w := e.request("POST", "/microsoft/scopes", url.Values{
+		"service":  {"msgraph-arcana"},
+		"template": {"graph-files-mail"},
+		"password": {"wrong-password"},
+	})
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("wrong password status = %d, want 403: %s", w.Code, w.Body.String())
+	}
+	accessAfter, err := policy.LoadAccess(e.proxy.Config().AccessFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(accessAfter.Services["msgraph-arcana"].OAuth2.Scopes, origScopes) {
+		t.Fatalf("scopes changed despite wrong password: got %v, want %v", accessAfter.Services["msgraph-arcana"].OAuth2.Scopes, origScopes)
+	}
+	if strings.Contains(e.audit.String(), `"oauth_scopes_changed"`) {
+		t.Fatalf("audit logged oauth_scopes_changed despite wrong password: %s", e.audit.String())
+	}
+}
+
+func TestOAuthChangeScopesOtherProviderTemplateRefused(t *testing.T) {
+	e := newEnv(t)
+	enableConsent(t, e)
+	setupPublicMicrosoftService(t, e)
+
+	accessBefore, err := policy.LoadAccess(e.proxy.Config().AccessFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origScopes := slices.Clone(accessBefore.Services["msgraph-arcana"].OAuth2.Scopes)
+
+	// Google template on Microsoft service is refused.
+	w := e.request("POST", "/microsoft/scopes", url.Values{
+		"service":  {"msgraph-arcana"},
+		"template": {"gmail-readonly"},
+		"password": {password},
+	})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("other provider template status = %d, want 400: %s", w.Code, w.Body.String())
+	}
+	accessAfter, err := policy.LoadAccess(e.proxy.Config().AccessFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(accessAfter.Services["msgraph-arcana"].OAuth2.Scopes, origScopes) {
+		t.Fatalf("scopes changed despite other provider template: got %v, want %v", accessAfter.Services["msgraph-arcana"].OAuth2.Scopes, origScopes)
+	}
+
+	// Microsoft service on Google endpoint is refused.
+	w2 := e.request("POST", "/google/scopes", url.Values{
+		"service":  {"msgraph-arcana"},
+		"template": {"gmail-readonly"},
+		"password": {password},
+	})
+	if w2.Code != http.StatusNotFound {
+		t.Fatalf("other provider service status = %d, want 404: %s", w2.Code, w2.Body.String())
+	}
+}
+
+func TestOAuthChangeScopesInvalidatesInFlightSignIn(t *testing.T) {
+	e := newEnv(t)
+	setupPublicMicrosoftService(t, e)
+
+	// 1. In-flight PKCE link flow started before /microsoft/scopes change.
+	if w := e.request("POST", "/microsoft/link-start", url.Values{
+		"service":  {"msgraph-arcana"},
+		"password": {password},
+	}); w.Code != http.StatusOK {
+		t.Fatalf("link-start: %d %s", w.Code, w.Body.String())
+	}
+	e.backend.deviceMu.Lock()
+	savedState := e.backend.linkFlows["msgraph-arcana"].state
+	e.backend.deviceMu.Unlock()
+
+	if w := e.request("POST", "/microsoft/scopes", url.Values{
+		"service":  {"msgraph-arcana"},
+		"template": {"graph-files-mail"},
+		"password": {password},
+	}); w.Code != http.StatusSeeOther {
+		t.Fatalf("scopes change: %d %s", w.Code, w.Body.String())
+	}
+
+	var linkTokenHits atomic.Int32
+	attachFakeEntra(t, e, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		linkTokenHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"refresh_token": "stale-link-refresh-token",
+			"scope":         "https://graph.microsoft.com/Files.ReadWrite.All https://graph.microsoft.com/Sites.ReadWrite.All https://graph.microsoft.com/User.Read",
+		})
+	}))
+
+	finW := e.request("POST", "/microsoft/link-finish", url.Values{
+		"service":      {"msgraph-arcana"},
+		"redirect_url": {"http://localhost/?code=stale-code&state=" + savedState},
+		"password":     {password},
+	})
+	if finW.Code != http.StatusConflict || !strings.Contains(finW.Body.String(), "Sign-in failed: service_changed") {
+		t.Fatalf("link-finish after scopes change: %d %s", finW.Code, finW.Body.String())
+	}
+	if linkTokenHits.Load() != 0 {
+		t.Fatalf("token endpoint called for stale link flow (%d hits)", linkTokenHits.Load())
+	}
+	keys, err := store.Load(e.backend.StorePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := keys["MSGRAPH_ARCANA_REFRESH_TOKEN"]; ok {
+		t.Fatalf("refresh token stored from stale link flow")
+	}
+
+	// 2. In-flight device flow started before /microsoft/scopes change.
+	pollReady := make(chan struct{})
+	e.backend.deviceSleep = func(ctx context.Context, _ time.Duration) error {
+		select {
+		case <-pollReady:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	attachFakeEntra(t, e, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/devicecode") {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"device_code":      "dev-code-stale",
+				"user_code":        "STALE-123",
+				"verification_uri": "https://microsoft.com/devicelogin",
+				"expires_in":       600,
+				"interval":         5,
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"refresh_token": "stale-device-refresh-token",
+			"scope":         "https://graph.microsoft.com/Files.ReadWrite.All https://graph.microsoft.com/Sites.ReadWrite.All https://graph.microsoft.com/Mail.Read https://graph.microsoft.com/Mail.Send https://graph.microsoft.com/User.Read",
+		})
+	}))
+
+	devW := e.request("POST", "/microsoft/device", url.Values{
+		"service":  {"msgraph-arcana"},
+		"password": {password},
+	})
+	if devW.Code != http.StatusOK {
+		t.Fatalf("device start: %d %s", devW.Code, devW.Body.String())
+	}
+	e.backend.deviceMu.Lock()
+	devFlow := e.backend.deviceFlows["msgraph-arcana"]
+	e.backend.deviceMu.Unlock()
+
+	if w := e.request("POST", "/microsoft/scopes", url.Values{
+		"service":  {"msgraph-arcana"},
+		"template": {"graph-mail-send"},
+		"password": {password},
+	}); w.Code != http.StatusSeeOther {
+		t.Fatalf("scopes change during device flow: %d %s", w.Code, w.Body.String())
+	}
+	close(pollReady)
+	select {
+	case <-devFlow.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("device poller did not finish")
+	}
+	e.backend.deviceMu.Lock()
+	gotState, gotReason := devFlow.state, devFlow.reason
+	e.backend.deviceMu.Unlock()
+	if gotState != deviceFlowFailed || gotReason != "service_changed" {
+		t.Fatalf("device flow after scopes change: state=%q reason=%q, want failed/service_changed", gotState, gotReason)
+	}
+	keys, err = store.Load(e.backend.StorePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := keys["MSGRAPH_ARCANA_REFRESH_TOKEN"]; ok {
+		t.Fatalf("refresh token stored from stale device flow")
+	}
+}

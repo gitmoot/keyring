@@ -597,6 +597,7 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 {{else}}
 {{if eq .Notice "client"}}<p class="notice">{{.Provider.DisplayName}} client saved.</p>{{end}}
 {{if eq .Notice "service"}}<p class="notice">Service added. Use Sign in with a link or Sign in with a code below to connect it.</p>{{end}}
+{{if eq .Notice "scopes"}}<p class="notice">Permissions updated{{with .NoticeService}} for {{.}}{{end}}. Sign in again to use the new permissions.{{with .NoticeAdminConsentURL}} If the organisation blocks user consent, its admin must approve again: <code class="mono">{{.}}</code>.{{end}}</p>{{end}}
 {{with .Error}}<p class="error">{{.}}</p>{{end}}
 {{if not .Client}}
 <div class="card">
@@ -666,7 +667,12 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 <label>Person's name<input name="label" required maxlength="100" placeholder="Alex" autocomplete="off"></label>
 {{template "password" $}}
 <div class="actions"><button>New link</button></div>
-</form></details>{{end}}</td>
+</form></details>{{end}}<details><summary>Change permissions</summary>
+<form method="post" action="/{{$.Provider.ID}}/scopes"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="service" value="{{.Name}}">
+{{$cur := .TemplateID}}<label>Access template<select name="template">{{if not $cur}}<option value="" selected disabled>Current: custom scopes (pick one)</option>{{end}}{{range .Templates}}<option value="{{.ID}}"{{if eq .ID $cur}} selected{{end}}>{{.Label}}</option>{{end}}</select></label>
+{{template "password" $}}
+<div class="actions"><button>Change permissions</button></div>
+</form></details></td>
 </tr>{{end}}
 </tbody></table></div>
 {{else}}<p class="mute">No {{.Provider.DisplayName}} services yet.</p>{{end}}

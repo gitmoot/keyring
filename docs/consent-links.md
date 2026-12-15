@@ -83,7 +83,7 @@ The dashboard's **Microsoft 365** page (`/microsoft`) lets the owner add per-acc
 1. In the Microsoft Entra admin center, open *App registrations* > *New registration*.
 2. Set the supported account type to *Accounts in any organizational directory (multitenant)*, platform *Web*, and redirect URI to the exact `<consent public_url>/callback` shown on `/microsoft`.
 3. If the portal refuses an `http://127.0.0.1` redirect URI for Web (for local tests), add it in the app's *Manifest* under `redirectUris` (or `web.redirectUris`).
-4. Under *API permissions*, add *Microsoft Graph* > *Delegated permissions* for the template you will use (`Files.Read.All`, `Sites.Read.All`, `Files.ReadWrite.All`, `Sites.ReadWrite.All`, `Mail.Read`, `User.Read`, `offline_access`).
+4. Under *API permissions*, add *Microsoft Graph* > *Delegated permissions* for the template you will use (`Files.Read.All`, `Sites.Read.All`, `Files.ReadWrite.All`, `Sites.ReadWrite.All`, `Mail.Read`, `Mail.Send`, `User.Read`, `offline_access`).
 5. Under *Certificates & secrets* > *New client secret*, copy the secret's *Value* (not its Secret ID).
 6. Paste the Application (client) ID (a GUID) and secret value into `/microsoft`. The secret is stored under `MICROSOFT_CONNECT_CLIENT_SECRET` and the client settings are saved as `microsoft_client` in `access.json`. Changing to a different client later allocates `MICROSOFT_CONNECT_CLIENT_SECRET_2`, ... so services made earlier keep their client, secret, and listing.
 
@@ -91,6 +91,12 @@ The dashboard's **Microsoft 365** page (`/microsoft`) lets the owner add per-acc
 - **Files and sites, read only** (`Files.Read.All`, `Sites.Read.All`, `User.Read`, `offline_access`, test `/v1.0/me`)
 - **Files and sites, read and write** (`Files.ReadWrite.All`, `Sites.ReadWrite.All`, `User.Read`, `offline_access`, test `/v1.0/me`). Grant agents `GET` only if they should only read.
 - **Mail, read only** (`Mail.Read`, `User.Read`, `offline_access`, test `/v1.0/me`)
+- **Mail, read and send** (`Mail.Read`, `Mail.Send`, `User.Read`, `offline_access`, test `/v1.0/me`)
+- **Files, sites and mail (read and send)** (`Files.ReadWrite.All`, `Sites.ReadWrite.All`, `Mail.Read`, `Mail.Send`, `User.Read`, `offline_access`, test `/v1.0/me`)
+
+Note that `Mail.Send` lets an agent send any mail as the user: grant it only to agents that should send, and use **Limit access** on the grant (for example, methods `POST` and paths `/v1.0/me/sendMail`, plus `GET` on `/v1.0/me/messages` and `/v1.0/me/mailFolders` for reading).
+
+**Changing permissions:** on `/google` and `/microsoft`, each listed service has a **Change permissions** form that replaces its `oauth2.scopes` (and `test_path` if the template has one) without deleting the stored key or losing agent grants. The existing refresh token keeps working with its old scopes until you sign in again to use the new permissions. On Microsoft, if the tenant blocks user consent, an admin may need to approve again using the admin-consent URL shown after the change.
 
 Submitting adds the service with `https://login.microsoftonline.com/<tenant>/oauth2/v2.0/authorize` (own app only), `https://login.microsoftonline.com/<tenant>/oauth2/v2.0/devicecode`, `https://login.microsoftonline.com/<tenant>/oauth2/v2.0/token`, and `prompt=select_account`. With a public client, the page offers **Sign in with a link** (auth code + PKCE) and **Sign in with a code**; with an own app, it offers both **New link** (valid for one hour, `Cache-Control: no-store`) and **Sign in with a code**.
 
