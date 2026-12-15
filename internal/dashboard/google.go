@@ -224,6 +224,17 @@ func (p *oauthProvider) templateByID(id string) (oauthTemplate, bool) {
 	return oauthTemplate{}, false
 }
 
+// templatesForBase returns the provider templates whose API base is base.
+func (p *oauthProvider) templatesForBase(base string) []oauthTemplate {
+	var out []oauthTemplate
+	for _, t := range p.Templates {
+		if t.Base == base {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
 func (p *oauthProvider) matchingTemplateID(scopes []string) string {
 	for _, t := range p.Templates {
 		if slices.Equal(t.Scopes, scopes) {
@@ -292,6 +303,7 @@ type oauthServiceRow struct {
 	AdminConsentURL string
 	Scopes          []string
 	TemplateID      string
+	Templates       []oauthTemplate // templates on the service's base: the ones Change permissions accepts
 	HasValue        bool
 	CanPKCELink     bool
 	CanLink         bool
@@ -443,6 +455,7 @@ func (b *Backend) renderOAuthConnect(w http.ResponseWriter, r *http.Request, sid
 					Key:         svc.Key,
 					Scopes:      slices.Clone(svc.OAuth2.Scopes),
 					TemplateID:  p.matchingTemplateID(svc.OAuth2.Scopes),
+					Templates:   p.templatesForBase(svc.Base),
 					HasValue:    hasVal,
 					CanPKCELink: p.PublicClientID != "" && canPKCELink,
 					CanLink:     consentOn && svc.OAuth2.CanSignIn(),
@@ -946,12 +959,20 @@ func (b *Backend) changeOAuthScopes(w http.ResponseWriter, r *http.Request, sid 
 		again(http.StatusNotFound, "Unknown "+p.DisplayName+" service.")
 		return
 	}
+	// Scopes only: a template for another API host would leave the service
+	// calling the wrong base, and changing the base would change what every
+	// agent grant on it reaches.
+	if tmpl.Base != svc.Base {
+		b.Mu.Unlock()
+		again(http.StatusBadRequest, "That template is for another API ("+tmpl.Base+"). Create a new service for it instead.")
+		return
+	}
 	oauth := cloneOAuth2(svc.OAuth2)
 	oauth.Scopes = slices.Clone(tmpl.Scopes)
 	svc.OAuth2 = &oauth
-	if tmpl.TestPath != "" {
-		svc.TestPath = tmpl.TestPath
-	}
+	// The same test path create gives this template: none when its scopes
+	// cannot call a test path.
+	svc.TestPath = tmpl.TestPath
 	next.Services[service] = svc
 	if err := (&policy.Config{Rules: b.rules(), AccessList: next}).Validate(); err != nil {
 		b.Mu.Unlock()

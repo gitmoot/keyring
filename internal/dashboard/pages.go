@@ -669,7 +669,7 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 <div class="actions"><button>New link</button></div>
 </form></details>{{end}}<details><summary>Change permissions</summary>
 <form method="post" action="/{{$.Provider.ID}}/scopes"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="service" value="{{.Name}}">
-{{$cur := .TemplateID}}<label>Access template<select name="template">{{range $.Templates}}<option value="{{.ID}}"{{if eq .ID $cur}} selected{{end}}>{{.Label}}</option>{{end}}</select></label>
+{{$cur := .TemplateID}}<label>Access template<select name="template">{{if not $cur}}<option value="" selected disabled>Current: custom scopes (pick one)</option>{{end}}{{range .Templates}}<option value="{{.ID}}"{{if eq .ID $cur}} selected{{end}}>{{.Label}}</option>{{end}}</select></label>
 {{template "password" $}}
 <div class="actions"><button>Change permissions</button></div>
 </form></details></td>

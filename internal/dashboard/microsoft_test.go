@@ -1760,6 +1760,40 @@ func TestOAuthChangeScopesKeepsKeyTokenAndGrants(t *testing.T) {
 	if !slices.Equal(gsvc.OAuth2.Scopes, wantGoogleScopes) || gsvc.TestPath != "/gmail/v1/users/me/profile" {
 		t.Fatalf("google service after scopes change: scopes=%v test_path=%q", gsvc.OAuth2.Scopes, gsvc.TestPath)
 	}
+
+	// Narrowing back to send-only drops the test path send-only scopes cannot call.
+	if gw := e.request("POST", "/google/scopes", url.Values{
+		"service":  {"gmail-alex"},
+		"template": {"gmail-send"},
+		"password": {password},
+	}); gw.Code != http.StatusSeeOther {
+		t.Fatalf("POST /google/scopes (gmail-send): %d %s", gw.Code, gw.Body.String())
+	}
+	accessNarrow, err := policy.LoadAccess(e.proxy.Config().AccessFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := accessNarrow.Services["gmail-alex"].TestPath; got != "" {
+		t.Fatalf("test_path after narrowing to gmail-send = %q, want none", got)
+	}
+
+	// A template for another API host (Calendar is on www.googleapis.com) is
+	// refused: the service would keep calling gmail.googleapis.com.
+	gw = e.request("POST", "/google/scopes", url.Values{
+		"service":  {"gmail-alex"},
+		"template": {"calendar"},
+		"password": {password},
+	})
+	if gw.Code != http.StatusBadRequest {
+		t.Fatalf("POST /google/scopes (calendar on a Gmail service) = %d, want 400: %s", gw.Code, gw.Body.String())
+	}
+	accessCal, err := policy.LoadAccess(e.proxy.Config().AccessFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := accessCal.Services["gmail-alex"]; !slices.Equal(got.OAuth2.Scopes, []string{"https://www.googleapis.com/auth/gmail.send"}) || got.Base != "https://gmail.googleapis.com" {
+		t.Fatalf("gmail-alex after refused calendar change: base=%q scopes=%v", got.Base, got.OAuth2.Scopes)
+	}
 }
 
 func TestOAuthChangeScopesWrongPasswordRefused(t *testing.T) {
