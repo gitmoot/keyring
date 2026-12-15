@@ -165,6 +165,32 @@ var microsoftProvider = &oauthProvider{
 			},
 			TestPath: "/v1.0/me",
 		},
+		{
+			ID:    "graph-mail-send",
+			Label: "Mail, read and send",
+			Base:  "https://graph.microsoft.com",
+			Scopes: []string{
+				"https://graph.microsoft.com/Mail.Read",
+				"https://graph.microsoft.com/Mail.Send",
+				"https://graph.microsoft.com/User.Read",
+				"offline_access",
+			},
+			TestPath: "/v1.0/me",
+		},
+		{
+			ID:    "graph-files-mail",
+			Label: "Files, sites and mail (read and send)",
+			Base:  "https://graph.microsoft.com",
+			Scopes: []string{
+				"https://graph.microsoft.com/Files.ReadWrite.All",
+				"https://graph.microsoft.com/Sites.ReadWrite.All",
+				"https://graph.microsoft.com/Mail.Read",
+				"https://graph.microsoft.com/Mail.Send",
+				"https://graph.microsoft.com/User.Read",
+				"offline_access",
+			},
+			TestPath: "/v1.0/me",
+		},
 	},
 	NeedsTenant:             true,
 	PublicClientID:          microsoftPublicClientID,
@@ -196,6 +222,15 @@ func (p *oauthProvider) templateByID(id string) (oauthTemplate, bool) {
 		}
 	}
 	return oauthTemplate{}, false
+}
+
+func (p *oauthProvider) matchingTemplateID(scopes []string) string {
+	for _, t := range p.Templates {
+		if slices.Equal(t.Scopes, scopes) {
+			return t.ID
+		}
+	}
+	return ""
 }
 
 func (p *oauthProvider) adminConsentURL(tenant, clientID string) string {
@@ -231,6 +266,9 @@ func registerOAuthProviders(b *Backend) {
 		b.Admin.Handle("POST /"+p.ID+"/link", func(w http.ResponseWriter, r *http.Request, sid string) {
 			b.newOAuthLink(w, r, sid, p)
 		})
+		b.Admin.Handle("POST /"+p.ID+"/scopes", func(w http.ResponseWriter, r *http.Request, sid string) {
+			b.changeOAuthScopes(w, r, sid, p)
+		})
 		if p.DeviceAuthURL != nil {
 			b.Admin.Handle("POST /"+p.ID+"/device", func(w http.ResponseWriter, r *http.Request, sid string) {
 				b.startDeviceSignIn(w, r, sid, p)
@@ -253,6 +291,7 @@ type oauthServiceRow struct {
 	Tenant          string
 	AdminConsentURL string
 	Scopes          []string
+	TemplateID      string
 	HasValue        bool
 	CanPKCELink     bool
 	CanLink         bool
@@ -366,8 +405,13 @@ func (b *Backend) renderOAuthConnect(w http.ResponseWriter, r *http.Request, sid
 		"ClientError": clientErr,
 		"ClientOpen":  clientErr != "",
 	}
+	var notice, noticeService string
 	if r != nil {
-		data["Notice"] = r.URL.Query().Get("done")
+		notice = r.URL.Query().Get("done")
+		data["Notice"] = notice
+		if notice == "scopes" {
+			noticeService = r.URL.Query().Get("service")
+		}
 	}
 	if consentOn {
 		data["RedirectURI"] = consent.CallbackURL(cfg.Consent.PublicBase())
@@ -398,6 +442,7 @@ func (b *Backend) renderOAuthConnect(w http.ResponseWriter, r *http.Request, sid
 					Name:        name,
 					Key:         svc.Key,
 					Scopes:      slices.Clone(svc.OAuth2.Scopes),
+					TemplateID:  p.matchingTemplateID(svc.OAuth2.Scopes),
 					HasValue:    hasVal,
 					CanPKCELink: p.PublicClientID != "" && canPKCELink,
 					CanLink:     consentOn && svc.OAuth2.CanSignIn(),
@@ -441,6 +486,14 @@ func (b *Backend) renderOAuthConnect(w http.ResponseWriter, r *http.Request, sid
 					if ok {
 						row.Tenant = tenant
 						row.AdminConsentURL = p.adminConsentURL(tenant, svc.OAuth2.ClientID)
+					}
+				}
+				if notice == "scopes" && name == noticeService {
+					row.StatusText = "Sign in again to use the new permissions"
+					row.StatusMuted = false
+					data["NoticeService"] = name
+					if row.AdminConsentURL != "" {
+						data["NoticeAdminConsentURL"] = row.AdminConsentURL
 					}
 				}
 				rows = append(rows, row)
@@ -858,4 +911,66 @@ func (b *Backend) newOAuthLink(w http.ResponseWriter, r *http.Request, sid strin
 		adminConsentURL = p.adminConsentURL(tenant, svc.OAuth2.ClientID)
 	}
 	b.renderOAuthLink(w, sid, p, service, label, linkURL, adminConsentURL, expires)
+}
+
+func (b *Backend) changeOAuthScopes(w http.ResponseWriter, r *http.Request, sid string, p *oauthProvider) {
+	if !b.consentOn(b.Proxy.Config()) && p.DeviceAuthURL == nil {
+		b.renderOAuthConnect(w, r, sid, p, http.StatusServiceUnavailable, oauthConnectForm{}, "", "")
+		return
+	}
+	service := strings.TrimSpace(r.PostFormValue("service"))
+	templateID := strings.TrimSpace(r.PostFormValue("template"))
+	again := func(status int, msg string) {
+		b.renderOAuthConnect(w, r, sid, p, status, oauthConnectForm{}, msg, "")
+	}
+	if !b.Admin.Confirm(sid, r.PostFormValue("password")) {
+		again(http.StatusForbidden, "Enter your dashboard password to change "+p.DisplayName+" permissions.")
+		return
+	}
+	tmpl, ok := p.templateByID(templateID)
+	if !ok {
+		again(http.StatusBadRequest, "Pick one of the "+p.DisplayName+" templates.")
+		return
+	}
+
+	b.Mu.Lock()
+	next, err := policy.LoadAccess(b.rules().AccessFile)
+	if err != nil {
+		b.Mu.Unlock()
+		b.fail(w, sid, err)
+		return
+	}
+	svc, ok := next.Services[service]
+	if !ok || !p.matchesService(svc) {
+		b.Mu.Unlock()
+		again(http.StatusNotFound, "Unknown "+p.DisplayName+" service.")
+		return
+	}
+	oauth := cloneOAuth2(svc.OAuth2)
+	oauth.Scopes = slices.Clone(tmpl.Scopes)
+	svc.OAuth2 = &oauth
+	if tmpl.TestPath != "" {
+		svc.TestPath = tmpl.TestPath
+	}
+	next.Services[service] = svc
+	if err := (&policy.Config{Rules: b.rules(), AccessList: next}).Validate(); err != nil {
+		b.Mu.Unlock()
+		again(http.StatusBadRequest, err.Error())
+		return
+	}
+	msg, err := b.saveChecked(next, service)
+	b.Mu.Unlock()
+	if err != nil {
+		b.fail(w, sid, err)
+		return
+	}
+	if msg != "" {
+		again(http.StatusBadRequest, msg)
+		return
+	}
+	b.Admin.Audit("oauth_scopes_changed", sid, map[string]any{
+		"service":  service,
+		"template": tmpl.ID,
+	})
+	http.Redirect(w, r, "/"+p.ID+"?done=scopes&service="+url.QueryEscape(service), http.StatusSeeOther)
 }
