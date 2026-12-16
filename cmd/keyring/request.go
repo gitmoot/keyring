@@ -61,7 +61,7 @@ func fileRequest(upstream, role string, services, projects []string, newService 
 			return err
 		}
 		if created {
-			fmt.Fprintf(stderr, "made %s; restart the relay so it uses it\n", filepath.Join(tokensDir, role+".token"))
+			fmt.Fprintf(stderr, "made %s; reload the relay so it uses it (systemctl reload keyring-relay; open streams stay up)\n", filepath.Join(tokensDir, role+".token"))
 		}
 		body["fingerprint"] = sha
 	}
@@ -94,7 +94,7 @@ func fileRequest(upstream, role string, services, projects []string, newService 
 	if tokensDir != "" {
 		fmt.Fprintf(stdout, "token fingerprint (the dashboard shows it on the request): %s\n", sha)
 		if !created {
-			fmt.Fprintf(stdout, "using %s; restart the relay so it uses it\n", filepath.Join(tokensDir, role+".token"))
+			fmt.Fprintf(stdout, "using %s; reload the relay so it uses it (systemctl reload keyring-relay; open streams stay up)\n", filepath.Join(tokensDir, role+".token"))
 		}
 	}
 	asked := append([]string(nil), services...)

@@ -2,11 +2,16 @@ package main
 
 import (
 	"bytes"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/gitmoot/keyring/internal/relay"
 	"github.com/gitmoot/keyring/internal/store"
 )
 
@@ -93,5 +98,112 @@ func TestCheckWarnsOnMissingKeyAndFailsOnInvalidRule(t *testing.T) {
 	code = run([]string{"check", "--config", invalidRules, "--store", storePath}, strings.NewReader(""), &out, &errOut)
 	if code == 0 {
 		t.Fatalf("check with invalid rule exited 0 (stdout=%q stderr=%q), want non-zero", out.String(), errOut.String())
+	}
+}
+
+func TestReloadTokensKeepsOldTokensOnBadDirAndLogsChanges(t *testing.T) {
+	const (
+		tokenAlpha = "alpha-token-0123456789abcdef"
+		tokenBeta  = "beta-token-fedcba9876543210"
+	)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, r.Header.Get(relay.TokenHeader))
+	}))
+	defer upstream.Close()
+	u, err := relay.CheckUpstream(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	parent := filepath.Join(t.TempDir(), "etc")
+	if err := os.Mkdir(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tokensDir := filepath.Join(parent, "tokens")
+	if err := os.Mkdir(tokensDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(tokensDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tokensDir, "alpha.token"), []byte(tokenAlpha+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	initial, err := relay.LoadTokens(tokensDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rl := relay.New(u, initial)
+
+	call := func(path string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		rl.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		return w
+	}
+
+	var logs []string
+	logf := func(format string, args ...any) {
+		logs = append(logs, fmt.Sprintf(format, args...))
+	}
+
+	// Bad directory (missing) must be refused and keep the old tokens.
+	if err := reloadTokens(filepath.Join(parent, "missing"), rl, logf); err == nil {
+		t.Fatal("reloadTokens on missing dir succeeded, want error")
+	}
+	if len(logs) != 1 || !strings.Contains(logs[0], "reload refused") {
+		t.Fatalf("missing-dir log = %q, want one refusal line", logs)
+	}
+	if w := call("/alpha/svc/ping"); w.Code != http.StatusOK || w.Body.String() != tokenAlpha {
+		t.Fatalf("after missing-dir reload alpha = %d %q, want 200 %q", w.Code, w.Body.String(), tokenAlpha)
+	}
+
+	// Bad token file in the real dir must be refused without logging any token, keeping old tokens.
+	logs = nil
+	badFile := filepath.Join(tokensDir, "broken.token")
+	if err := os.WriteFile(badFile, []byte("short-bad-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := reloadTokens(tokensDir, rl, logf); err == nil {
+		t.Fatal("reloadTokens with bad token file succeeded, want error")
+	}
+	if len(logs) != 1 || !strings.Contains(logs[0], "reload refused") {
+		t.Fatalf("bad-file log = %q, want one refusal line", logs)
+	}
+	if strings.Contains(logs[0], "short-bad-token") || strings.Contains(logs[0], tokenAlpha) {
+		t.Fatalf("refusal log leaked token material: %q", logs[0])
+	}
+	if w := call("/alpha/svc/ping"); w.Code != http.StatusOK || w.Body.String() != tokenAlpha {
+		t.Fatalf("after bad-file reload alpha = %d %q, want 200 %q", w.Code, w.Body.String(), tokenAlpha)
+	}
+
+	// Valid reload: replace alpha with beta.
+	logs = nil
+	if err := os.Remove(badFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(tokensDir, "alpha.token")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tokensDir, "beta.token"), []byte(tokenBeta+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := reloadTokens(tokensDir, rl, logf); err != nil {
+		t.Fatalf("valid reloadTokens err = %v", err)
+	}
+	if len(logs) != 1 || !strings.Contains(logs[0], "1 roles") || !strings.Contains(logs[0], "added: beta") || !strings.Contains(logs[0], "removed: alpha") {
+		t.Fatalf("valid reload log = %q, want role count + added/removed names", logs)
+	}
+	if strings.Contains(logs[0], tokenAlpha) || strings.Contains(logs[0], tokenBeta) {
+		t.Fatalf("success log leaked token material: %q", logs[0])
+	}
+	if w := call("/beta/svc/ping"); w.Code != http.StatusOK || w.Body.String() != tokenBeta {
+		t.Fatalf("after valid reload beta = %d %q, want 200 %q", w.Code, w.Body.String(), tokenBeta)
+	}
+	if w := call("/alpha/svc/ping"); w.Code != http.StatusForbidden {
+		t.Fatalf("after valid reload removed alpha = %d, want 403", w.Code)
 	}
 }

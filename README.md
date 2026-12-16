@@ -131,7 +131,7 @@ Next: [turn on the dashboard](docs/dashboard.md), [install on a Mac](deploy/mac/
 |---|---|
 | [Configuration](docs/configuration.md) | Commands, `rules.json`, `access.json`, reloads |
 | [Proxy](docs/proxy.md) | What happens to each call; service settings, extra and fixed headers, multi-value keys, pinned certificates |
-| [Relay](docs/relay.md) | The agents' side: token files, health check, Docker |
+| [Relay](docs/relay.md) | The agents' side: token files, reloads, health check, Docker |
 | [Dashboard](docs/dashboard.md) | Web UI, safety rules, Activity page, access requests |
 | [Projects](docs/projects.md) | Group, pause and expire a client's services |
 | [OAuth](docs/oauth.md) | Refresh tokens, Gmail and other providers |

@@ -16,6 +16,8 @@ curl http://127.0.0.1:7700/_relay/health       # is the keyring reachable?
 
 The relay replaces any caller-supplied role token with the role's own. It refuses plain http except to a tailnet or loopback address. If the keyring is unreachable, calls fail with 502 `keyring unreachable ... never fall back to local keys`. Install steps are in `deploy/keyring-relay.service`.
 
+**Reloading tokens without a restart.** Send `SIGHUP` (`systemctl reload keyring-relay`) after adding, changing or removing `<role>.token` files in `--tokens`. The relay re-reads the directory with the same checks as at start; if anything fails (unreadable directory, bad token file, zero tokens), it keeps the previous tokens and logs the refusal without printing any token. On success it logs the role count and the roles added and removed, and subsequent requests use the new map while in-flight requests and open streams or WebSockets stay up. A removed role's new requests are refused, though open streams of a removed role may keep running until they close. Relays older than this release do not support `SIGHUP` reload and need a restart (`systemctl restart keyring-relay`).
+
 A reply that breaks off at the keyring is passed on to the caller as a broken connection, never a clean end, so a cut streamed answer cannot pass for a complete one. This needs a reply whose end is marked (chunks or `Content-Length`, as the keyring sends to HTTP/1.1); a reply that ends when its connection closes cannot be told from a cut one. An HTTP/1.0 caller gets the whole answer at once with its `Content-Length`, or 502 before anything is sent if it breaks off or passes 32 MiB. `HEAD` is answered as is.
 
 ## Signature notices

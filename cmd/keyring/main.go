@@ -539,14 +539,33 @@ func runRelay(listen, upstreamURL, tokensDir string, notify relayNotify, stderr 
 			return err
 		}
 	}
+	rl := relay.New(upstream, tokens)
 	srv := &http.Server{
-		Handler:           relay.New(upstream, tokens),
+		Handler:           rl,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       5 * time.Minute,
 		IdleTimeout:       2 * time.Minute,
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// SIGHUP re-reads --tokens without dropping open connections.
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	defer signal.Stop(hup)
+	hupDone := make(chan struct{})
+	go func() {
+		defer close(hupDone)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-hup:
+				_ = reloadTokens(tokensDir, rl, func(format string, args ...any) {
+					fmt.Fprintf(stderr, format+"\n", args...)
+				})
+			}
+		}
+	}()
 	go func() {
 		<-ctx.Done()
 		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -564,17 +583,14 @@ func runRelay(listen, upstreamURL, tokensDir string, notify relayNotify, stderr 
 			notifyDone <- err
 		}()
 	}
-	roles := make([]string, 0, len(tokens))
-	for role := range tokens {
-		roles = append(roles, role)
-	}
-	sort.Strings(roles)
+	roles := rl.Roles()
 	fmt.Fprintf(stderr, "keyring relay on %s -> %s; roles: %s\n", listen, upstream.Host, strings.Join(roles, ", "))
 	if notifySrv != nil {
 		fmt.Fprintf(stderr, "keyring relay notices on %s from %s -> %s gram send\n", notify.listen, strings.Join(notify.allow, ", "), notify.gramCommand)
 	}
 	serveErr := srv.Serve(listener)
 	stop()
+	<-hupDone
 	if notifySrv != nil {
 		if err := <-notifyDone; serveErr == nil || errors.Is(serveErr, http.ErrServerClosed) {
 			serveErr = err
@@ -584,6 +600,44 @@ func runRelay(listen, upstreamURL, tokensDir string, notify relayNotify, stderr 
 		return serveErr
 	}
 	return nil
+}
+
+// reloadTokens re-reads dir with relay.LoadTokens and swaps the relay's token
+// map on success. On error, the previous tokens stay in use and one line is
+// logged saying the reload was refused and why (never logging a token).
+func reloadTokens(dir string, rl *relay.Relay, logf func(string, ...any)) error {
+	tokens, err := relay.LoadTokens(dir)
+	if err != nil {
+		logf("reload refused, previous tokens kept: %v", err)
+		return err
+	}
+	prev := make(map[string]struct{})
+	for _, role := range rl.Roles() {
+		prev[role] = struct{}{}
+	}
+	rl.Reload(tokens)
+	var added, removed []string
+	for role := range tokens {
+		if _, ok := prev[role]; !ok {
+			added = append(added, role)
+		}
+	}
+	for role := range prev {
+		if _, ok := tokens[role]; !ok {
+			removed = append(removed, role)
+		}
+	}
+	sort.Strings(added)
+	sort.Strings(removed)
+	logf("reloaded: %d roles; added: %s; removed: %s", len(tokens), formatRoleList(added), formatRoleList(removed))
+	return nil
+}
+
+func formatRoleList(roles []string) string {
+	if len(roles) == 0 {
+		return "none"
+	}
+	return strings.Join(roles, ", ")
 }
 
 // openAudit opens the audit log for appending. The log names roles, services

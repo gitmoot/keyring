@@ -7,13 +7,16 @@ package relay
 import (
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/gitmoot/keyring/internal/framing"
@@ -36,7 +39,7 @@ var (
 // Relay forwards calls to one keyring.
 type Relay struct {
 	upstream *url.URL
-	tokens   map[string]string
+	tokens   atomic.Pointer[map[string]string]
 	client   *http.Client
 }
 
@@ -172,14 +175,39 @@ func New(upstream *url.URL, tokens map[string]string) *Relay {
 	transport.Proxy = nil
 	transport.ResponseHeaderTimeout = 5 * time.Minute
 	transport.DisableCompression = true // pass bodies through untouched
-	return &Relay{
+	rl := &Relay{
 		upstream: upstream,
-		tokens:   tokens,
 		client: &http.Client{
 			Transport:     transport,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 	}
+	rl.Reload(tokens)
+	return rl
+}
+
+// Reload replaces the role-to-token map for subsequent requests without
+// interrupting in-flight requests or open upgraded connections.
+func (rl *Relay) Reload(tokens map[string]string) {
+	cp := maps.Clone(tokens)
+	if cp == nil {
+		cp = map[string]string{}
+	}
+	rl.tokens.Store(&cp)
+}
+
+// Roles returns the sorted role names currently loaded in the relay.
+func (rl *Relay) Roles() []string {
+	m := rl.tokens.Load()
+	if m == nil {
+		return nil
+	}
+	roles := make([]string, 0, len(*m))
+	for role := range *m {
+		roles = append(roles, role)
+	}
+	sort.Strings(roles)
+	return roles
 }
 
 var hopByHop = []string{"Connection", "Proxy-Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization", "Te", "Trailer", "Transfer-Encoding", "Upgrade"}
@@ -195,7 +223,12 @@ func (rl *Relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "relay: path must be /<role>/<service>/<path>", http.StatusBadRequest)
 		return
 	}
-	token, ok := rl.tokens[role]
+	var token string
+	if m := rl.tokens.Load(); m != nil {
+		token, ok = (*m)[role]
+	} else {
+		ok = false
+	}
 	if !ok {
 		http.Error(w, "relay: no token for role "+role, http.StatusForbidden)
 		return

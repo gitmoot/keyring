@@ -24,8 +24,8 @@ func TestFileRequestRefusalPrintsNoRequestIDAndAddsCLIHint(t *testing.T) {
 	if stdout.Len() != 0 {
 		t.Fatalf("refused request printed to stdout: %q", stdout.String())
 	}
-	if !strings.Contains(stderr.String(), "restart the relay") {
-		t.Fatalf("refused request after creating token omitted restart notice on stderr: %q", stderr.String())
+	if !strings.Contains(stderr.String(), "reload the relay so it uses it (systemctl reload keyring-relay; open streams stay up)") {
+		t.Fatalf("refused request after creating token omitted reload notice on stderr: %q", stderr.String())
 	}
 
 	// An unrelated 400 echoing the prose without code="agent_exists" must not trigger the CLI hint.
@@ -41,7 +41,7 @@ func TestFileRequestRefusalPrintsNoRequestIDAndAddsCLIHint(t *testing.T) {
 	}
 }
 
-func TestFileRequest503Then202RetryShowsRestartNotice(t *testing.T) {
+func TestFileRequest503Then202RetryShowsReloadNotice(t *testing.T) {
 	calls := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
@@ -65,18 +65,18 @@ func TestFileRequest503Then202RetryShowsRestartNotice(t *testing.T) {
 	if stdout1.Len() != 0 {
 		t.Fatalf("503 printed to stdout: %q", stdout1.String())
 	}
-	if !strings.Contains(stderr1.String(), "made ") || !strings.Contains(stderr1.String(), "restart the relay") {
-		t.Fatalf("503 omitted token creation / restart notice on stderr: %q", stderr1.String())
+	if !strings.Contains(stderr1.String(), "made ") || !strings.Contains(stderr1.String(), "reload the relay so it uses it (systemctl reload keyring-relay; open streams stay up)") {
+		t.Fatalf("503 omitted token creation / reload notice on stderr: %q", stderr1.String())
 	}
 
-	// Second call: reuses the token file and gets 202; must still print the restart notice and request id.
+	// Second call: reuses the token file and gets 202; must still print the reload notice and request id.
 	var stdout2, stderr2 bytes.Buffer
 	if err := fileRequest(srv.URL, "newrole", []string{"api"}, nil, nil, "need api", tokensDir, &stdout2, &stderr2); err != nil {
 		t.Fatalf("retry err = %v", err)
 	}
 	got := stdout2.String() + stderr2.String()
-	if !strings.Contains(got, "restart the relay") {
-		t.Fatalf("202 retry omitted restart notice: stdout=%q stderr=%q", stdout2.String(), stderr2.String())
+	if !strings.Contains(got, "reload the relay so it uses it (systemctl reload keyring-relay; open streams stay up)") {
+		t.Fatalf("202 retry omitted reload notice: stdout=%q stderr=%q", stdout2.String(), stderr2.String())
 	}
 	if !strings.Contains(stdout2.String(), "request req-42 filed") {
 		t.Fatalf("202 retry missing request id on stdout: %q", stdout2.String())
