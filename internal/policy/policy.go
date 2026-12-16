@@ -478,8 +478,13 @@ type Service struct {
 	// caller sends, a JSON object, for an API that reads its token there
 	// and not from a header (Northflank command exec, #255). The field
 	// must already hold a string; whatever the caller put there is
-	// replaced. Empty: a WebSocket upgrade is not passed on.
+	// replaced. Empty (and WebSocket false): a WebSocket upgrade is not
+	// passed on.
 	WebSocketKeyPath string `json:"websocket_key_path,omitempty"`
+	// WebSocket passes WebSocket upgrades on with the key in the handshake
+	// as usual (bearer, header or query), with no first-message rewrite
+	// (#276).
+	WebSocket bool `json:"websocket,omitempty"`
 
 	base *url.URL
 }
@@ -1633,6 +1638,14 @@ func (s *Service) validate() error {
 		}
 		if !webSocketKeyPath.MatchString(s.WebSocketKeyPath) {
 			return errors.New("websocket_key_path must be up to four JSON field names joined by dots, each a letter then letters, digits or _, such as data.auth.apiToken")
+		}
+	}
+	if s.WebSocket {
+		if s.Auth != AuthBearer && s.Auth != AuthHeader && s.Auth != AuthQuery {
+			return errors.New("websocket needs bearer, header or query authentication")
+		}
+		if s.KeyPool {
+			return errors.New("websocket cannot be combined with key_pool")
 		}
 	}
 	if len(s.FixedHeaders) > 2 {

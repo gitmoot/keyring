@@ -44,3 +44,32 @@ func TestEditSetsAndKeepsWebSocketKeyPath(t *testing.T) {
 		t.Fatalf("partial paste: %d %q %s", w.Code, path(), w.Body.String())
 	}
 }
+
+// #276: pasted settings turn websocket: true on and off; form edits and pastes
+// without it keep it; the service page shows it and audit names it.
+func TestEditSetsAndKeepsWebSocket(t *testing.T) {
+	e := newEnv(t)
+	settings := `"base":"https://pumpdata.fun","auth":"query","param":"key"`
+	if _, w := e.addAndConnect("PUMPDATA_KEY", "pd-token-0123456789", url.Values{"pasted": {`{"service":"pumpdata",` + settings + `}`}}); w.Header().Get("Location") != "/keys/PUMPDATA_KEY?done=connected" {
+		t.Fatalf("connect: %d %s", w.Code, w.Body.String())
+	}
+	ws := func() bool { return e.proxy.Config().Services["pumpdata"].WebSocket }
+	if w := e.edit("pumpdata", url.Values{"pasted": {`{` + settings + `,"websocket":true}`}}); w.Header().Get("Location") != "/services/pumpdata?done=saved" || !ws() {
+		t.Fatalf("paste on: %d %v %s", w.Code, ws(), w.Body.String())
+	}
+	if !strings.Contains(e.audit.String(), `"changed":["websocket"]`) {
+		t.Error("edit audit does not name websocket")
+	}
+	if page := e.request("GET", "/services/pumpdata", nil).Body.String(); !strings.Contains(page, "passed on with the key in the handshake") {
+		t.Error("service page does not show websocket")
+	}
+	if w := e.edit("pumpdata", url.Values{"key": {"PUMPDATA_KEY"}, "base": {"https://pumpdata.fun"}, "auth": {"query"}, "param": {"key"}}); w.Code >= 400 || !ws() {
+		t.Fatalf("form edit dropped it: %d %v", w.Code, ws())
+	}
+	if w := e.edit("pumpdata", url.Values{"pasted": {`{` + settings + `}`}}); w.Code >= 400 || !ws() {
+		t.Fatalf("paste without it dropped it: %d %v", w.Code, ws())
+	}
+	if w := e.edit("pumpdata", url.Values{"pasted": {`{` + settings + `,"websocket":false}`}}); w.Code >= 400 || ws() {
+		t.Fatalf("turn off: %d %v", w.Code, ws())
+	}
+}

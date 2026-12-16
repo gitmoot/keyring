@@ -1016,10 +1016,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	for _, name := range members {
 		alsoRedact = append(alsoRedact, snap.keys[name])
 	}
-	// A service that reads its token from the first WebSocket message gets
-	// it there (#255); without websocket_key_path an upgrade is not
-	// passed on and the call goes out as a plain request.
-	if svc.WebSocketKeyPath != "" && isWebSocketUpgrade(r) {
+	// A service with websocket_key_path (#255) or websocket (#276) takes
+	// WebSocket upgrades; without either an upgrade is not passed on and
+	// the call goes out as a plain request.
+	if (svc.WebSocketKeyPath != "" || svc.WebSocket) && isWebSocketUpgrade(r) {
 		releaseAccount()
 		h.openKeyedSocket(w, r, sendSvc, sendKey, rest, header, secretForms(append([]string{upstreamKey}, alsoRedact...)...), roleName, service, access, day, &rec, fail)
 		return

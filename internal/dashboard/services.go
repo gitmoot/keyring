@@ -58,8 +58,9 @@ type serviceForm struct {
 	// its value name, for the link to the key's page.
 	KeyPool bool
 	KeyBase string
-	// WebSocketKeyPath is shown; set by pasted settings (#255).
+	// WebSocketKeyPath and WebSocket are shown; set by pasted settings (#255, #276).
 	WebSocketKeyPath string
+	WebSocket        bool
 	// Bitcoin: a bitcoin-psbt-sign service's network, paths or script and
 	// sighash, from the form or pasted.
 	Bitcoin *policy.Bitcoin
@@ -68,7 +69,7 @@ type serviceForm struct {
 func formOf(name string, svc policy.Service) serviceForm {
 	f := serviceForm{Name: name, Key: svc.Key, Base: svc.Base, Auth: svc.Auth, Scheme: svc.Scheme, Header: svc.Header, Param: svc.Param,
 		TestPath: svc.TestPath, TLSPin: svc.TLSPinSHA256, Project: svc.Project, FixedHeaders: svc.FixedHeaders, ForwardRole: svc.ForwardRole, KeyPool: svc.KeyPool, Bitcoin: svc.Bitcoin,
-		WebSocketKeyPath: svc.WebSocketKeyPath}
+		WebSocketKeyPath: svc.WebSocketKeyPath, WebSocket: svc.WebSocket}
 	f.KeyBase, _ = store.SplitPart(svc.Key)
 	if o := svc.OAuth2; o != nil {
 		f.ClientID, f.TokenURL, f.ClientSecretKey = o.ClientID, o.TokenURL, o.ClientSecretKey
@@ -219,6 +220,7 @@ func (b *Backend) saveService(w http.ResponseWriter, r *http.Request, sid string
 	var forwardRole bool
 	var keyPool *bool            // nil: keep the stored key_pool
 	var wsKeyPath *string        // nil: keep the stored websocket_key_path
+	var ws *bool                 // nil: keep the stored websocket
 	var extra *map[string]string // nil: keep the stored extra headers
 	var oauth *policy.OAuth2     // pasted: replaces the OAuth settings
 	pastedKey, pastedMethod := "", ""
@@ -239,7 +241,7 @@ func (b *Backend) saveService(w http.ResponseWriter, r *http.Request, sid string
 			return
 		}
 		f.Base, f.Auth, f.Scheme, f.Header, f.Param, f.TestPath, f.TLSPin, f.Project = a.Base, a.Auth, a.Scheme, a.Header, a.Param, a.TestPath, a.TLSPin, a.Project
-		fixed, extra, oauth, forwardRole, keyPool, wsKeyPath = a.FixedHeaders, a.ExtraHeaders, a.OAuth2, a.ForwardRole, a.KeyPool, a.WebSocketKeyPath
+		fixed, extra, oauth, forwardRole, keyPool, wsKeyPath, ws = a.FixedHeaders, a.ExtraHeaders, a.OAuth2, a.ForwardRole, a.KeyPool, a.WebSocketKeyPath, a.WebSocket
 		f.Bitcoin, pastedKey, pastedMethod = a.Bitcoin, a.Key, a.TestMethod
 	} else if formProblem != "" {
 		again(http.StatusBadRequest, formProblem)
@@ -329,6 +331,9 @@ func (b *Backend) saveService(w http.ResponseWriter, r *http.Request, sid string
 		}
 		if wsKeyPath != nil {
 			updated.WebSocketKeyPath = *wsKeyPath
+		}
+		if ws != nil {
+			updated.WebSocket = *ws
 		}
 	}
 	if pasted || cur.Auth == policy.AuthBitcoinPSBTSign {
@@ -443,6 +448,7 @@ func changedFields(old, now policy.Service) []string {
 		{"header", old.Header != now.Header}, {"param", old.Param != now.Param}, {"test_path", old.TestPath != now.TestPath},
 		{"tls_pin_sha256", old.TLSPinSHA256 != now.TLSPinSHA256}, {"project", old.Project != now.Project}, {"fixed_headers", !maps.Equal(old.FixedHeaders, now.FixedHeaders)}, {"key_pool", old.KeyPool != now.KeyPool}, {"forward_role", old.ForwardRole != now.ForwardRole},
 		{"websocket_key_path", old.WebSocketKeyPath != now.WebSocketKeyPath},
+		{"websocket", old.WebSocket != now.WebSocket},
 		{"extra_headers", !maps.Equal(old.ExtraHeaders, now.ExtraHeaders)},
 		{"oauth2", !old.OAuth2.Equal(now.OAuth2)},
 	} {
