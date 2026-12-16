@@ -6,6 +6,9 @@
 #   install -m 644 deploy/keyring-relay.service /etc/systemd/system/
 #   (then put the keyring machine's address in place of 192.0.2.10 below)
 #   systemctl daemon-reload && systemctl enable --now keyring-relay
+# Pick up added or removed token files without cutting open streams:
+#   systemctl reload keyring-relay
+# (Relays older than this release do not handle SIGHUP and need a restart.)
 # Check: curl -s http://127.0.0.1:7700/_relay/health
 # Signature notices (optional, docs/relay.md#signature-notices): append
 #   --notify-listen <tailnet IP>:7702 --notify-allow <keyring IP>
@@ -19,6 +22,8 @@ Wants=network-online.target
 
 [Service]
 ExecStart=/usr/local/bin/keyring relay --listen 127.0.0.1:7700 --upstream http://192.0.2.10:7701 --tokens /etc/keyring/tokens
+# Reload /etc/keyring/tokens on SIGHUP without dropping open connections.
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=5
 # Root only so it can read the root-owned token files; it keeps no

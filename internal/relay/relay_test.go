@@ -1,10 +1,12 @@
 package relay
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -300,5 +302,137 @@ func TestLoadTokensRefusesAParentOthersCanWrite(t *testing.T) {
 	}
 	if _, err := LoadTokens(dir); err == nil {
 		t.Fatal("token directory under a world-writable parent accepted")
+	}
+}
+
+func TestReloadSwapsTokensForNewAndRemovedRoles(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, r.Header.Get(TokenHeader))
+	}))
+	defer upstream.Close()
+
+	rl := New(mustUpstream(t, upstream.URL), map[string]string{"phobos": tokenPhobos})
+
+	if w := do(rl, "GET", "/phobos/svc/ping", nil); w.Code != http.StatusOK || w.Body.String() != tokenPhobos {
+		t.Fatalf("before reload phobos = %d %q, want 200 %q", w.Code, w.Body.String(), tokenPhobos)
+	}
+	if w := do(rl, "GET", "/joltra/svc/ping", nil); w.Code != http.StatusForbidden {
+		t.Fatalf("before reload joltra = %d, want 403", w.Code)
+	}
+
+	// Reload replaces phobos with joltra.
+	rl.Reload(map[string]string{"joltra": tokenJoltra})
+
+	if w := do(rl, "GET", "/joltra/svc/ping", nil); w.Code != http.StatusOK || w.Body.String() != tokenJoltra {
+		t.Fatalf("after reload joltra = %d %q, want 200 %q", w.Code, w.Body.String(), tokenJoltra)
+	}
+	if w := do(rl, "GET", "/phobos/svc/ping", nil); w.Code != http.StatusForbidden {
+		t.Fatalf("after reload removed phobos = %d, want 403", w.Code)
+	}
+
+	// Exercise concurrent ServeHTTP and Reload under -race.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 20 {
+			rl.Reload(map[string]string{"phobos": tokenPhobos, "joltra": tokenJoltra})
+			rl.Reload(map[string]string{"joltra": tokenJoltra})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 20 {
+			w := do(rl, "GET", "/joltra/svc/ping", nil)
+			if w.Code != http.StatusOK {
+				t.Errorf("concurrent joltra = %d, want 200", w.Code)
+			}
+		}
+	}()
+	wg.Wait()
+}
+
+func TestReloadKeepsOpenWebSocketAlive(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isWebSocketUpgrade(r) {
+			_, _ = io.WriteString(w, r.Header.Get(TokenHeader))
+			return
+		}
+		if r.Header.Get(TokenHeader) != tokenPhobos {
+			http.Error(w, "wrong token", http.StatusForbidden)
+			return
+		}
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "no hijack", http.StatusInternalServerError)
+			return
+		}
+		conn, brw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		accept := wsAcceptFor(r.Header.Get("Sec-WebSocket-Key"))
+		_, _ = io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "+accept+"\r\n\r\n")
+		for {
+			op, payload, err := readWS(brw.Reader)
+			if err != nil {
+				return
+			}
+			writeWS(conn, true, op, payload, false)
+		}
+	}))
+	defer upstream.Close()
+
+	rl := New(mustUpstream(t, upstream.URL), map[string]string{"phobos": tokenPhobos})
+	relaySrv := httptest.NewServer(rl)
+	defer relaySrv.Close()
+
+	u, err := url.Parse(relaySrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.DialTimeout("tcp", u.Host, 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	const wsKey = "dGhlIHNhbXBsZSBub25jZQ=="
+	_, err = io.WriteString(conn, "GET /phobos/svc/stream HTTP/1.1\r\nHost: "+u.Host+"\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: "+wsKey+"\r\nSec-WebSocket-Version: 13\r\n\r\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
+	if err != nil {
+		t.Fatalf("read upgrade response: %v", err)
+	}
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("upgrade status = %d, want 101", resp.StatusCode)
+	}
+
+	writeWS(conn, true, 1, []byte("before-reload"), true)
+	op, got, err := readWS(br)
+	if err != nil || op != 1 || string(got) != "before-reload" {
+		t.Fatalf("before reload frame = (%d, %q, %v), want (1, %q, nil)", op, got, err, "before-reload")
+	}
+
+	// Reload swaps phobos out and joltra in; the open WebSocket must keep working.
+	rl.Reload(map[string]string{"joltra": tokenJoltra})
+
+	writeWS(conn, true, 1, []byte("after-reload"), true)
+	op, got, err = readWS(br)
+	if err != nil || op != 1 || string(got) != "after-reload" {
+		t.Fatalf("after reload frame = (%d, %q, %v), want (1, %q, nil)", op, got, err, "after-reload")
+	}
+
+	// New requests use the reloaded map.
+	if w := do(rl, "GET", "/phobos/svc/ping", nil); w.Code != http.StatusForbidden {
+		t.Fatalf("new request for removed role = %d, want 403", w.Code)
+	}
+	if w := do(rl, "GET", "/joltra/svc/ping", nil); w.Code != http.StatusOK || w.Body.String() != tokenJoltra {
+		t.Fatalf("new request for added role = %d %q, want 200 %q", w.Code, w.Body.String(), tokenJoltra)
 	}
 }
