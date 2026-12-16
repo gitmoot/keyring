@@ -68,6 +68,9 @@ type ServiceSettings struct {
 	// WebSocketKeyPath: WebSocket calls get the key at this path in the
 	// first message (#255).
 	WebSocketKeyPath string `json:"websocket_key_path,omitempty"`
+	// WebSocket: WebSocket upgrades are passed on with the key in the
+	// handshake (#276).
+	WebSocket bool `json:"websocket,omitempty"`
 }
 
 // OAuth2Settings holds the public OAuth2 client settings of a service (never
@@ -243,6 +246,7 @@ func serviceSettings(svc policy.Service, keyValues int) *ServiceSettings {
 		TLSPin:      svc.TLSPinSHA256 != "",
 
 		WebSocketKeyPath: svc.WebSocketKeyPath,
+		WebSocket:        svc.WebSocket,
 	}
 	if len(svc.FixedHeaders) > 0 {
 		st.FixedHeaders = slices.Sorted(maps.Keys(svc.FixedHeaders))

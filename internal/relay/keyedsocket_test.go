@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -347,4 +348,157 @@ func TestKeyedWebSocketRefusals(t *testing.T) {
 			t.Fatalf("got %d", status)
 		}
 	})
+}
+
+const pumpKey = "pump-stream-key-0123456789abcdef"
+
+// passThroughStack is caller -> relay -> keyring -> upstream with a query-auth
+// service whose WebSocket flag is configurable (#276).
+func passThroughStack(t *testing.T, ws bool, upstream http.Handler) (relayURL string, audit *syncBuffer) {
+	t.Helper()
+	api := httptest.NewServer(upstream)
+	t.Cleanup(api.Close)
+	sum := sha256.Sum256([]byte(tokenPhobos))
+	cfg := &policy.Config{
+		Rules: policy.Rules{Listen: "127.0.0.1:7701", AllowSources: []string{"127.0.0.1"}, AuditLog: "audit.log"},
+		AccessList: policy.AccessList{
+			Services: map[string]policy.Service{"pumpdata": {Base: api.URL, Key: "PUMPDATA_KEY", Auth: policy.AuthQuery, Param: "key", WebSocket: ws}},
+			Roles: map[string]policy.Role{"phobos": {TokenSHA256: hex.EncodeToString(sum[:]),
+				Access: map[string]policy.Access{"pumpdata": {Paths: []string{"/stream"}}}}},
+		},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	audit = &syncBuffer{}
+	keyring := httptest.NewServer(server.New(cfg, map[string]string{"PUMPDATA_KEY": pumpKey}, audit))
+	t.Cleanup(keyring.Close)
+	rl := httptest.NewServer(New(mustUpstream(t, keyring.URL), map[string]string{"phobos": tokenPhobos}))
+	t.Cleanup(rl.Close)
+	return rl.URL, audit
+}
+
+// #276: websocket: true passes upgrades with the key in the handshake query
+// and no first-message rewrite; caller query params pass through alongside the
+// injected key (which the caller cannot override), and a receive-only caller
+// receives all messages.
+func TestWebSocketPassThrough(t *testing.T) {
+	var mu sync.Mutex
+	var gotQuery url.Values
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		mu.Lock()
+		gotQuery = q
+		mu.Unlock()
+		if q.Get("key") != pumpKey {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			http.Error(w, "expected upgrade", http.StatusBadRequest)
+			return
+		}
+		c, brw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		brw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + wsAcceptFor(r.Header.Get("Sec-WebSocket-Key")) + "\r\n\r\n")
+		brw.Flush()
+		for _, msg := range []string{"tick-1", "tick-2", "tick-3"} {
+			writeWS(c, true, 0x1, []byte(msg), false)
+		}
+		writeWS(c, true, 0x8, []byte{0x03, 0xE8}, false)
+	})
+	base, audit := passThroughStack(t, true, upstream)
+	_, br, status, body := dialWS(t, base, "/phobos/pumpdata/stream?types=create,trade,complete,migrate&commitment=confirmed&sigs=1&detail=1&key=caller-fake-key")
+	if status != http.StatusSwitchingProtocols {
+		t.Fatalf("upgrade: %d %s", status, body)
+	}
+	// Caller sends nothing; receives all 3 messages from the upstream.
+	for _, want := range []string{"tick-1", "tick-2", "tick-3"} {
+		op, p, err := readWS(br)
+		if err != nil || op != 0x1 || string(p) != want {
+			t.Fatalf("got op=%d payload=%q err=%v, want %q", op, p, err, want)
+		}
+	}
+	if op, _, err := readWS(br); err != nil || op != 0x8 {
+		t.Fatalf("want close frame, got op=%d err=%v", op, err)
+	}
+	mu.Lock()
+	q := gotQuery
+	mu.Unlock()
+	if keys := q["key"]; len(keys) != 1 || keys[0] != pumpKey {
+		t.Fatalf("upstream saw key=%q, want [%q]", keys, pumpKey)
+	}
+	for k, want := range map[string]string{
+		"types":      "create,trade,complete,migrate",
+		"commitment": "confirmed",
+		"sigs":       "1",
+		"detail":     "1",
+	} {
+		if got := q.Get(k); got != want {
+			t.Fatalf("upstream query %s=%q, want %q", k, got, want)
+		}
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(audit.String(), "websocket closed") && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if a := audit.String(); !strings.Contains(a, `"status":101`) || !strings.Contains(a, "websocket closed") || strings.Contains(a, pumpKey) {
+		t.Fatalf("audit %s", a)
+	}
+}
+
+// #276: without websocket: true (and without websocket_key_path), an upgrade
+// is not passed on; the request goes out as plain HTTP.
+func TestWebSocketPassThroughWithoutFlagNotUpgraded(t *testing.T) {
+	var sawUpgrade string
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawUpgrade = r.Header.Get("Upgrade")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "plain-http")
+	})
+	base, _ := passThroughStack(t, false, upstream)
+	_, _, status, body := dialWS(t, base, "/phobos/pumpdata/stream")
+	if status != http.StatusOK || body != "plain-http" {
+		t.Fatalf("got %d %q, want 200 plain-http", status, body)
+	}
+	if sawUpgrade != "" {
+		t.Fatalf("upstream saw Upgrade=%q without websocket flag", sawUpgrade)
+	}
+}
+
+// #276: in handshake-only websocket mode, a service frame that echoes the key
+// closes the WebSocket with 1008 and never reaches the caller.
+func TestWebSocketPassThroughKeyEchoBlocked(t *testing.T) {
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, brw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		brw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + wsAcceptFor(r.Header.Get("Sec-WebSocket-Key")) + "\r\n\r\n")
+		brw.Flush()
+		writeWS(c, true, 0x1, []byte("bad key "+pumpKey+" leaked"), false)
+	})
+	base, audit := passThroughStack(t, true, upstream)
+	_, br, status, body := dialWS(t, base, "/phobos/pumpdata/stream")
+	if status != http.StatusSwitchingProtocols {
+		t.Fatalf("upgrade: %d %s", status, body)
+	}
+	op, p, err := readWS(br)
+	if err != nil || op != 0x8 || len(p) < 2 || binary.BigEndian.Uint16(p) != 1008 {
+		t.Fatalf("got op=%d payload=%q err=%v, want close 1008", op, p, err)
+	}
+	if strings.Contains(string(p), pumpKey) {
+		t.Fatalf("key leaked in close frame: %q", p)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(audit.String(), "sent the key back") && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !strings.Contains(audit.String(), "sent the key back") {
+		t.Fatalf("audit %s", audit)
+	}
 }

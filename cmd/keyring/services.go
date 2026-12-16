@@ -227,6 +227,9 @@ func formatSettings(st *server.ServiceSettings) []string {
 	if st.WebSocketKeyPath != "" {
 		parts = append(parts, "websocket_key_path="+st.WebSocketKeyPath)
 	}
+	if st.WebSocket {
+		parts = append(parts, "websocket=true")
+	}
 	if st.OAuth2 != nil {
 		if st.OAuth2.TokenOrigin != "" {
 			parts = append(parts, "oauth2.token_origin="+st.OAuth2.TokenOrigin)

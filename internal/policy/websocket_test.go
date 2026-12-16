@@ -42,3 +42,33 @@ func TestValidateWebSocketKeyPath(t *testing.T) {
 		}
 	}
 }
+
+// #276: websocket: true passes upgrades with the key in the handshake only;
+// needs bearer, header or query auth and never a key pool.
+func TestValidateWebSocket(t *testing.T) {
+	for name, svc := range map[string]Service{
+		"bearer":    {Base: "https://api.example", Key: "K", Auth: AuthBearer, WebSocket: true},
+		"header":    {Base: "https://api.example", Key: "K", Auth: AuthHeader, Header: "X-API-Key", WebSocket: true},
+		"query":     {Base: "https://api.example", Key: "K", Auth: AuthQuery, Param: "api-key", WebSocket: true},
+		"with_path": {Base: "https://api.example", Key: "K", Auth: AuthBearer, WebSocket: true, WebSocketKeyPath: "token"},
+	} {
+		c := validConfig()
+		c.Services["ws"] = svc
+		if err := c.Validate(); err != nil {
+			t.Errorf("%s: unexpected err %v", name, err)
+		}
+	}
+	for name, svc := range map[string]Service{
+		"key pool": {Base: "https://api.example", Key: "K", Auth: AuthBearer, KeyPool: true, WebSocket: true},
+		"seal":     {Key: "K", Auth: AuthAESGCMSeal, WebSocket: true},
+		"oauth":    {Base: "https://api.example", Key: "K", Auth: AuthOAuth2, OAuth2: &OAuth2{TokenURL: "https://oauth2.example/token", ClientID: "c"}, WebSocket: true},
+		"signing":  {Key: "K", Auth: AuthEd25519Sign, WebSocket: true},
+		"bitfinex": {Base: "https://api.example", Key: "K", Auth: AuthBitfinex, WebSocket: true},
+	} {
+		c := validConfig()
+		c.Services["ws"] = svc
+		if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "websocket") {
+			t.Errorf("%s: err %v, want a websocket refusal", name, err)
+		}
+	}
+}

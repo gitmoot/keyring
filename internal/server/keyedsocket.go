@@ -356,14 +356,17 @@ func (h *Handler) openKeyedSocket(w http.ResponseWriter, r *http.Request, svc po
 	var serviceClosed atomic.Bool
 	lastActive.Store(time.Now().UnixNano())
 	done := make(chan socketEnd, 2)
-	// Caller to service: the first message gets the key; the rest goes on
-	// as the caller framed it.
+	// Caller to service: with websocket_key_path the first message gets
+	// the key; the rest (or everything when websocket is handshake-only,
+	// #276) goes on as the caller framed it.
 	go func() {
-		if end := keyFirstMessage(brw.Reader, upstream, svc.WebSocketKeyPath, key, &up); end.code != 0 {
-			done <- end
-			return
+		if svc.WebSocketKeyPath != "" {
+			if end := keyFirstMessage(brw.Reader, upstream, svc.WebSocketKeyPath, key, &up); end.code != 0 {
+				done <- end
+				return
+			}
+			lastActive.Store(time.Now().UnixNano())
 		}
-		lastActive.Store(time.Now().UnixNano())
 		_, _ = io.Copy(activeWriter{upstream, &up, &lastActive}, brw.Reader)
 		done <- socketEnd{closeNormal, ""}
 	}()
