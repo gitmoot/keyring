@@ -56,6 +56,9 @@ When `consent` is enabled in `rules.json`, the dashboard's **Google** page (`/go
 - **Gmail: read and send** (`gmail.readonly` and `gmail.send` in one sign-in, test `/gmail/v1/users/me/profile`). Use Limit access on the Agents page to give an agent only some paths, e.g. methods `["POST"]` and paths `["/gmail/v1/users/me/messages/send"]`.
 - **Calendar** (`https://www.googleapis.com/auth/calendar`, test `/calendar/v3/users/me/calendarList`)
 - **Drive: files it creates or opens** (`https://www.googleapis.com/auth/drive.file`, test `/drive/v3/about?fields=user`)
+- **YouTube Analytics: read only** (`yt-analytics.readonly` and `youtube.readonly`, base `https://youtubeanalytics.googleapis.com`, test `/v2/reports?ids=channel==MINE&…&metrics=views`). The Analytics API answers only on that host. Sign in with the Google account that owns the channel.
+- **YouTube: channel and videos, read only** (`youtube.readonly`, base `https://www.googleapis.com`, test `/youtube/v3/channels?part=id&mine=true`), for video titles and lists next to the Analytics reports. It is a separate service with its own sign-in, because its API is on another host.
+- Both YouTube APIs must be enabled in the Google Cloud project of the client (APIs & Services → Library: "YouTube Analytics API" and "YouTube Data API v3").
 
 Submitting adds the service and returns a one-time link valid for one hour (served with `Cache-Control: no-store`). Send it only to that person; after they connect, grant an agent access on the **Agents** page. Listed Google services also have a **New link** button for reconnecting.
 

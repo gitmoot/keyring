@@ -442,6 +442,38 @@ func TestGoogleReadSendTemplateAsksBothScopes(t *testing.T) {
 	}
 }
 
+// The YouTube Analytics API answers only on its own host, and the YouTube
+// Data API on www.googleapis.com: each template must make a service whose
+// base serves its API, with read-only scopes only.
+func TestGoogleYouTubeTemplates(t *testing.T) {
+	e := newEnv(t)
+	enableConsent(t, e)
+	if w := e.request("POST", "/google/client", url.Values{"client_id": {testGoogleClientID}, "client_secret": {testGoogleClientSecret}, "password": {password}}); w.Code != http.StatusSeeOther {
+		t.Fatalf("setup: %d %s", w.Code, w.Body.String())
+	}
+	for _, c := range []struct {
+		template, service, base, testPath string
+		scopes                            []string
+	}{
+		{"youtube-analytics-read", "yt-analytics", "https://youtubeanalytics.googleapis.com", "/v2/reports?ids=channel%3D%3DMINE&startDate=2026-01-01&endDate=2026-01-02&metrics=views",
+			[]string{"https://www.googleapis.com/auth/yt-analytics.readonly", "https://www.googleapis.com/auth/youtube.readonly"}},
+		{"youtube-read", "yt-data", "https://www.googleapis.com", "/youtube/v3/channels?part=id&mine=true",
+			[]string{"https://www.googleapis.com/auth/youtube.readonly"}},
+	} {
+		if w := e.request("POST", "/google/create", url.Values{"label": {"Jerry"}, "service": {c.service}, "template": {c.template}, "password": {password}}); w.Code != http.StatusOK {
+			t.Fatalf("create %s: %d %s", c.template, w.Code, w.Body.String())
+		}
+		access, err := policy.LoadAccess(e.proxy.Config().AccessFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc := access.Services[c.service]
+		if svc.Base != c.base || svc.TestPath != c.testPath || svc.OAuth2 == nil || !slices.Equal(svc.OAuth2.Scopes, c.scopes) {
+			t.Fatalf("%s: service = %+v oauth2 = %+v", c.template, svc, svc.OAuth2)
+		}
+	}
+}
+
 func TestOAuthClientSecretRenameAndDeleteRefusal(t *testing.T) {
 	e := newEnv(t)
 	enableConsent(t, e)
