@@ -108,6 +108,22 @@ var googleProvider = &oauthProvider{
 			Scopes:   []string{"https://www.googleapis.com/auth/drive.file"},
 			TestPath: "/drive/v3/about?fields=user",
 		},
+		{
+			// The Analytics API is served only on its own host; youtube.readonly
+			// lets reports name the channel's own videos (ids=channel==MINE).
+			ID:       "youtube-analytics-read",
+			Label:    "YouTube Analytics: read only",
+			Base:     "https://youtubeanalytics.googleapis.com",
+			Scopes:   []string{"https://www.googleapis.com/auth/yt-analytics.readonly", "https://www.googleapis.com/auth/youtube.readonly"},
+			TestPath: "/v2/reports?ids=channel%3D%3DMINE&startDate=2026-01-01&endDate=2026-01-02&metrics=views",
+		},
+		{
+			ID:       "youtube-read",
+			Label:    "YouTube: channel and videos, read only",
+			Base:     "https://www.googleapis.com",
+			Scopes:   []string{"https://www.googleapis.com/auth/youtube.readonly"},
+			TestPath: "/youtube/v3/channels?part=id&mine=true",
+		},
 	},
 	ClientIDPlaceholder:     "1234567890-abc.apps.googleusercontent.com",
 	ClientSecretPlaceholder: "GOCSPX-…",
