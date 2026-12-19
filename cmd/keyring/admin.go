@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/gitmoot/keyring/internal/admin"
+	"github.com/gitmoot/keyring/internal/consent"
 	"github.com/gitmoot/keyring/internal/fileutil"
 	"github.com/gitmoot/keyring/internal/policy"
 )
@@ -118,6 +119,23 @@ func startDashboard(cfg *policy.Config, audit io.Writer, stderr io.Writer, regis
 	}()
 	fmt.Fprintf(stderr, "dashboard on http://%s\n", cfg.AdminListen)
 	return dashboard, srv, nil
+}
+
+// mountConsentOnDashboard mounts the consent pages on the dashboard's HTTPS
+// name when consent is enabled and public_url shares admin_https.host. Call
+// it before the dashboard starts serving (inside startDashboard's register
+// callback).
+func mountConsentOnDashboard(cfg *policy.Config, dashboard *admin.Server, consentSrv *consent.Server, stderr io.Writer) bool {
+	if dashboard == nil || consentSrv == nil || cfg.Consent == nil || cfg.AdminHTTPS == nil {
+		return false
+	}
+	pub := cfg.Consent.PublicBase()
+	if pub.Host != cfg.AdminHTTPS.Host {
+		return false
+	}
+	dashboard.MountHTTPS(pub.Path, consentSrv.PagesHandler())
+	fmt.Fprintf(stderr, "consent pages also on https://%s%s\n", cfg.AdminHTTPS.Host, pub.Path)
+	return true
 }
 
 // rootOnlyDir refuses a directory that anyone but root could change. The

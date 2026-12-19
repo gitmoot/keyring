@@ -1562,6 +1562,27 @@ func parseSources(field string, list []string) ([]netip.Prefix, error) {
 	return out, nil
 }
 
+// dashboardRoutePrefixes are the top-level path segments served by the
+// dashboard (internal/admin and internal/dashboard). Consent public_url
+// sharing admin_https.host may not use any of them.
+var dashboardRoutePrefixes = map[string]bool{
+	"access":       true,
+	"activity":     true,
+	"agents":       true,
+	"api":          true,
+	"google":       true,
+	"keys":         true,
+	"login":        true,
+	"logout":       true,
+	"microsoft":    true,
+	"new":          true,
+	"projects":     true,
+	"requests":     true,
+	"seal-reveals": true,
+	"services":     true,
+	"static":       true,
+}
+
 func (k *Consent) validate(c *Config, proxy netip.AddrPort) error {
 	pages, err := c.listenAddr("consent listen", k.Listen)
 	if err != nil {
@@ -1583,13 +1604,26 @@ func (k *Consent) validate(c *Config, proxy netip.AddrPort) error {
 	if k.public, err = upstreamURL("consent public_url", k.PublicURL); err != nil {
 		return err
 	}
-	k.public.Path = strings.TrimSuffix(k.public.Path, "/")
 	// Browsers leave a default port out of Origin; so does the public base.
 	if p := k.public.Port(); (k.public.Scheme == "https" && p == "443") || (k.public.Scheme == "http" && p == "80") {
 		k.public.Host = k.public.Hostname()
 		if strings.Contains(k.public.Host, ":") {
 			k.public.Host = "[" + k.public.Host + "]"
 		}
+	}
+	if c.AdminHTTPS != nil && k.public.Host == c.AdminHTTPS.Host {
+		if k.public.Scheme != "https" {
+			return fmt.Errorf("consent public_url %q: must use https when sharing admin_https.host", k.PublicURL)
+		}
+		seg, ok := strings.CutPrefix(k.public.Path, "/")
+		if !ok || seg == "" || strings.Contains(seg, "/") || !serviceName.MatchString(seg) {
+			return fmt.Errorf("consent public_url %q: when sharing admin_https.host, path must be one clean segment like /connect (lowercase letters, digits and -, no trailing slash)", k.PublicURL)
+		}
+		if dashboardRoutePrefixes[seg] {
+			return fmt.Errorf("consent public_url %q: path /%s collides with a dashboard route", k.PublicURL, seg)
+		}
+	} else {
+		k.public.Path = strings.TrimSuffix(k.public.Path, "/")
 	}
 	if k.apiSources, err = c.sourcesFor("consent api_allow_sources", k.APIAllowSources); err != nil {
 		return err

@@ -16,6 +16,16 @@ A consent link lets the owner of an account connect it themselves: "tap here to 
 - `api_listen` serves the API, only to `api_allow_sources` and only with `Authorization: Bearer <API token>`. The API token is not a role token (the same token for both is refused). Each of the three listeners has its own address.
 - A change to `consent` needs a restart; `SIGHUP` refuses it.
 
+## Using the dashboard's HTTPS name
+
+If the dashboard is already served over HTTPS (`admin_https`), you can serve consent pages under a path on the same name without a separate reverse proxy:
+
+1. Set `"public_url": "https://<admin_https host>/connect"` in the `consent` block of `rules.json` (any single lowercase segment that does not collide with a dashboard route, no trailing slash).
+2. Register `https://<admin_https host>/connect/callback` as the redirect URI in Google Cloud or Microsoft Entra.
+3. Restart the keyring (`consent.listen` keeps running as well).
+
+Requests under that path on the dashboard's HTTPS name skip the `admin_https.devices` list: anyone who can reach the name with a valid one-time link can use it. In the standard install, the dashboard's HTTPS name is reachable only on the tailnet.
+
 API:
 - `POST /links` `{"service": "gmail", "ttl_seconds": 900, "label": "Alice"}` returns `{"url", "expires_at"}` (201). `ttl_seconds` is 60 to 3600 (default 900); the label (at most 100 characters) is shown on the page. An optional `return_url` (https, at most 512 characters, on one of the consent block's `return_origins`, e.g. `"return_origins": ["https://app.example.com"]`) makes the done page say "Taking you back…" and go there after 3 seconds, with a button to go at once; without it the page says the person can close it. Scopes, paths and keys cannot be set here: they come from the access file. Only `bearer`, `header` and `query` services, and `oauth2` services with an `auth_url`, can get a link; signing keys stay with the owner.
 - `DELETE /keys/<service>` deletes the service's stored key. For an `oauth2` service with a `revoke_url`, the provider is asked to revoke the refresh token first (RFC 7009); the key is deleted even if that fails, and the reply says `"revoked": false`.
