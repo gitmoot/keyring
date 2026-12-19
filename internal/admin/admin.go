@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,16 +39,22 @@ type session struct {
 	created, lastSeen time.Time
 }
 
+type httpsMount struct {
+	path    string
+	handler http.Handler
+}
+
 // Server is the dashboard handler.
 type Server struct {
 	hosts map[string]bool // accepted Host values, e.g. 127.0.0.1:7702, localhost:7702
 	// httpsHost is served through a local HTTPS proxy, to devices only.
-	httpsHost string
-	devices   map[netip.Addr]bool
-	audit     io.Writer
-	now       func() time.Time
-	mux       *http.ServeMux
-	homePath  string // where "/" sends a logged-in user; "" shows the plain home page
+	httpsHost   string
+	devices     map[netip.Addr]bool
+	httpsMounts []httpsMount
+	audit       io.Writer
+	now         func() time.Time
+	mux         *http.ServeMux
+	homePath    string // where "/" sends a logged-in user; "" shows the plain home page
 
 	mu       sync.Mutex
 	password PasswordHash
@@ -149,12 +156,34 @@ func (s *Server) AllowHTTPS(host string, devices []netip.Addr) {
 	}
 }
 
+// MountHTTPS serves h under path on the HTTPS name without the dashboard's
+// security headers, device check, Origin check or body limit. Loopback
+// dashboard hosts are not routed to h. Call it before serving.
+func (s *Server) MountHTTPS(path string, h http.Handler) {
+	if path == "" || h == nil {
+		return
+	}
+	s.httpsMounts = append(s.httpsMounts, httpsMount{path: path, handler: h})
+}
+
 // viaHTTPS reports whether r came through the HTTPS proxy's name.
 func (s *Server) viaHTTPS(r *http.Request) bool {
 	return s.httpsHost != "" && r.Host == s.httpsHost
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if s.viaHTTPS(r) {
+		for _, m := range s.httpsMounts {
+			if r.URL.Path == m.path || strings.HasPrefix(r.URL.Path, m.path+"/") {
+				if slices.Contains(strings.Split(r.URL.Path, "/"), "..") {
+					http.NotFound(w, r)
+					return
+				}
+				m.handler.ServeHTTP(w, r)
+				return
+			}
+		}
+	}
 	h := w.Header()
 	h.Set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'")
 	h.Set("X-Content-Type-Options", "nosniff")

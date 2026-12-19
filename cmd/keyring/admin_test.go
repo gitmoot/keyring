@@ -2,12 +2,19 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gitmoot/keyring/internal/admin"
+	"github.com/gitmoot/keyring/internal/consent"
 	"github.com/gitmoot/keyring/internal/policy"
 )
 
@@ -248,5 +255,118 @@ func TestEnableDashboardSetsTheHTTPSNameAndDevices(t *testing.T) {
 	}
 	if cfg, _ := policy.Load(rules); strings.Join(cfg.AdminHTTPS.Devices, ",") != "100.64.0.7" {
 		t.Fatalf("devices after second run: %v", cfg.AdminHTTPS.Devices)
+	}
+}
+
+func TestMountConsentOnDashboard(t *testing.T) {
+	sum := sha256.Sum256([]byte("consent-api-token"))
+	makeCfg := func(pub string, https *policy.AdminHTTPS) *policy.Config {
+		c := &policy.Config{
+			Rules: policy.Rules{
+				Listen:            "127.0.0.1:7701",
+				AllowSources:      []string{"127.0.0.1"},
+				AuditLog:          "/tmp/audit.log",
+				AccessFile:        "/tmp/access.json",
+				AdminListen:       "127.0.0.1:7702",
+				AdminPasswordFile: "/tmp/admin.pw",
+				AdminHTTPS:        https,
+				Consent: &policy.Consent{
+					Listen:          "127.0.0.1:7710",
+					PublicURL:       pub,
+					APIListen:       "127.0.0.1:7711",
+					APIAllowSources: []string{"127.0.0.1"},
+					APITokenSHA256:  hex.EncodeToString(sum[:]),
+				},
+			},
+			AccessList: policy.AccessList{
+				Services: map[string]policy.Service{
+					"api": {Base: "https://api.example.com", Key: "API_KEY", Auth: policy.AuthBearer},
+				},
+				Roles: map[string]policy.Role{},
+			},
+		}
+		if err := c.Validate(); err != nil {
+			t.Fatalf("Validate(%q): %v", pub, err)
+		}
+		return c
+	}
+
+	pw, err := admin.NewPasswordHash("a long enough password", 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsedPW, err := admin.ParsePasswordHash(pw)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Same host: mounts consent pages on dashboard HTTPS name and logs to stderr.
+	https := &policy.AdminHTTPS{Host: "keyring.example.com", Devices: []string{"100.64.0.5"}}
+	cfg := makeCfg("https://keyring.example.com/connect", https)
+	var audit, stderr bytes.Buffer
+	dash := admin.New(cfg.AdminListen, parsedPW, &audit)
+	dash.AllowHTTPS(https.Host, []netip.Addr{netip.MustParseAddr("100.64.0.5")})
+	consentSrv := consent.New(func() *policy.Config { return cfg }, nil, &audit)
+	if !mountConsentOnDashboard(cfg, dash, consentSrv, &stderr) {
+		t.Fatal("mountConsentOnDashboard returned false for matching host")
+	}
+	if want := "consent pages also on https://keyring.example.com/connect\n"; stderr.String() != want {
+		t.Fatalf("stderr = %q, want %q", stderr.String(), want)
+	}
+	linkURL, _, err := consentSrv.NewLink("api", "Alice", time.Hour)
+	if err != nil {
+		t.Fatalf("NewLink: %v", err)
+	}
+	linkPath := strings.TrimPrefix(linkURL, "https://keyring.example.com")
+
+	// Unlisted device on the HTTPS name reaches the consent page.
+	r := httptest.NewRequest(http.MethodGet, linkPath, nil)
+	r.Host = "keyring.example.com"
+	r.Header.Set(admin.ClientHeader, "100.64.0.9")
+	w := httptest.NewRecorder()
+	dash.ServeHTTP(w, r)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "Alice") {
+		t.Fatalf("consent link on dashboard HTTPS: %d %q", w.Code, w.Body.String())
+	}
+
+	// Same unlisted device still gets 403 on dashboard routes.
+	r2 := httptest.NewRequest(http.MethodGet, "/login", nil)
+	r2.Host = "keyring.example.com"
+	r2.Header.Set(admin.ClientHeader, "100.64.0.9")
+	w2 := httptest.NewRecorder()
+	dash.ServeHTTP(w2, r2)
+	if w2.Code != http.StatusForbidden {
+		t.Fatalf("dashboard /login from unlisted device: %d, want 403", w2.Code)
+	}
+
+	// Loopback host does not serve the mounted consent pages.
+	r3 := httptest.NewRequest(http.MethodGet, linkPath, nil)
+	r3.Host = cfg.AdminListen
+	w3 := httptest.NewRecorder()
+	dash.ServeHTTP(w3, r3)
+	if w3.Code == http.StatusOK {
+		t.Fatalf("consent link served on loopback dashboard: %d", w3.Code)
+	}
+
+	// Different host: does not mount.
+	otherCfg := makeCfg("https://connect.example.com/connect", https)
+	var otherStderr bytes.Buffer
+	otherDash := admin.New(otherCfg.AdminListen, parsedPW, &audit)
+	otherDash.AllowHTTPS(https.Host, []netip.Addr{netip.MustParseAddr("100.64.0.5")})
+	otherConsent := consent.New(func() *policy.Config { return otherCfg }, nil, &audit)
+	if mountConsentOnDashboard(otherCfg, otherDash, otherConsent, &otherStderr) {
+		t.Fatal("mountConsentOnDashboard returned true for different host")
+	}
+	if otherStderr.Len() != 0 {
+		t.Fatalf("unexpected stderr for different host: %q", otherStderr.String())
+	}
+
+	// No AdminHTTPS or no consentSrv: does not mount.
+	noHTTPS := makeCfg("https://keyring.example.com/connect", nil)
+	if mountConsentOnDashboard(noHTTPS, otherDash, otherConsent, &otherStderr) {
+		t.Fatal("mountConsentOnDashboard returned true without admin_https")
+	}
+	if mountConsentOnDashboard(cfg, otherDash, nil, &otherStderr) {
+		t.Fatal("mountConsentOnDashboard returned true without consentSrv")
 	}
 }

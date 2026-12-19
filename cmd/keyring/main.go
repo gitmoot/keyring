@@ -425,6 +425,7 @@ func serve(configPath, storePath string, stderr io.Writer) error {
 			Proxy: handler, Admin: a, Links: links, Version: version,
 		}
 		dashboardpkg.Register(dashBackend)
+		mountConsentOnDashboard(cfg, a, consentSrv, stderr)
 	})
 	if err != nil {
 		return err

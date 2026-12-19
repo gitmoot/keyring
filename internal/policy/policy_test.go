@@ -400,6 +400,69 @@ func TestValidateConsent(t *testing.T) {
 	}
 }
 
+func TestValidateConsentOnAdminHTTPS(t *testing.T) {
+	base := func(pub string) *Config {
+		c := validConfig()
+		c.AdminListen = "127.0.0.1:7702"
+		c.AdminPasswordFile = "/x/admin.pw"
+		c.AdminHTTPS = &AdminHTTPS{Host: "keyring.example.com", Devices: []string{"100.64.0.5"}}
+		c.Consent = &Consent{
+			Listen:          "127.0.0.1:7710",
+			PublicURL:       pub,
+			APIListen:       "127.0.0.1:7711",
+			APIAllowSources: []string{"10.0.0.5"},
+			APITokenSHA256:  hash("consent-token"),
+		}
+		return c
+	}
+
+	// Same host with a single clean non-colliding segment is accepted.
+	for _, pub := range []string{
+		"https://keyring.example.com/connect",
+		"https://keyring.example.com:443/connect",
+		"https://keyring.example.com/sign-in-2",
+	} {
+		c := base(pub)
+		if err := c.Validate(); err != nil {
+			t.Errorf("valid same-host %q refused: %v", pub, err)
+		}
+	}
+
+	// Different host is unaffected (empty path, trailing slash, multi-segment all allowed).
+	for _, pub := range []string{
+		"https://connect.example.com",
+		"https://connect.example.com/",
+		"https://connect.example.com/p/alice/",
+		"https://connect.example.com/services",
+		"https://keyring.example.com:8443/",
+	} {
+		c := base(pub)
+		if err := c.Validate(); err != nil {
+			t.Errorf("different-host %q refused: %v", pub, err)
+		}
+	}
+
+	// Same host with bad path or colliding dashboard route is refused.
+	bad := []string{
+		"https://keyring.example.com",
+		"https://keyring.example.com/",
+		"https://keyring.example.com/connect/",
+		"https://keyring.example.com/a/b",
+		"https://keyring.example.com/Connect",
+		"https://keyring.example.com/-connect",
+		"https://keyring.example.com:443/",
+	}
+	for prefix := range dashboardRoutePrefixes {
+		bad = append(bad, "https://keyring.example.com/"+prefix)
+	}
+	for _, pub := range bad {
+		c := base(pub)
+		if err := c.Validate(); err == nil {
+			t.Errorf("bad same-host %q accepted", pub)
+		}
+	}
+}
+
 func TestValidateOAuth2SignIn(t *testing.T) {
 	svc := func() Service {
 		return Service{Base: "https://gmail.googleapis.com", Key: "GMAIL_REFRESH", Auth: AuthOAuth2, OAuth2: &OAuth2{

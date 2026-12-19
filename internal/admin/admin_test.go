@@ -391,3 +391,55 @@ func TestHTTPSNameServesListedDevicesOnly(t *testing.T) {
 		t.Fatalf("another name: %d, want 421", w.Code)
 	}
 }
+
+func TestMountHTTPS(t *testing.T) {
+	s, _, _ := newTestServer(t)
+	const host = "keyring.example.com"
+	s.AllowHTTPS(host, []netip.Addr{netip.MustParseAddr("100.64.0.5")})
+	var hits []string
+	s.MountHTTPS("/connect", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits = append(hits, r.Method+" "+r.URL.Path)
+		w.Header().Set("X-Stub", "yes")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok:" + r.URL.Path))
+	}))
+
+	// Unlisted device on HTTPS host reaches the mounted handler without
+	// dashboard headers, device check, or Origin check.
+	w := s.do(req{method: "GET", path: "/connect/x", host: host, client: "100.64.0.9"})
+	if w.Code != http.StatusOK || w.Body.String() != "ok:/connect/x" || w.Header().Get("X-Stub") != "yes" {
+		t.Fatalf("GET /connect/x: %d %q X-Stub=%q", w.Code, w.Body.String(), w.Header().Get("X-Stub"))
+	}
+	if csp := w.Header().Get("Content-Security-Policy"); csp != "" {
+		t.Fatalf("dashboard CSP leaked onto mounted handler: %q", csp)
+	}
+	if w := s.do(req{method: "GET", path: "/connect", host: host, client: "100.64.0.9"}); w.Code != http.StatusOK || w.Header().Get("X-Stub") != "yes" {
+		t.Fatalf("GET /connect: %d X-Stub=%q", w.Code, w.Header().Get("X-Stub"))
+	}
+
+	// POST with a foreign Origin reaches the mounted handler (consent does its own check).
+	if w := s.do(req{method: "POST", path: "/connect/callback", host: host, client: "100.64.0.9", origin: "https://evil.example.com"}); w.Code != http.StatusOK || w.Header().Get("X-Stub") != "yes" {
+		t.Fatalf("POST /connect/callback foreign origin: %d X-Stub=%q", w.Code, w.Header().Get("X-Stub"))
+	}
+
+	// Paths containing ".." segments are rejected with 404.
+	if w := s.do(req{method: "GET", path: "/connect/../services", host: host, client: "100.64.0.9"}); w.Code != http.StatusNotFound || w.Header().Get("X-Stub") != "" {
+		t.Fatalf("GET /connect/../services: %d X-Stub=%q, want 404", w.Code, w.Header().Get("X-Stub"))
+	}
+
+	// Unmounted paths on HTTPS host still hit the dashboard device check (403).
+	for _, p := range []string{"/services", "/connectx", "/other"} {
+		if w := s.do(req{method: "GET", path: p, host: host, client: "100.64.0.9"}); w.Code != http.StatusForbidden || w.Header().Get("X-Stub") != "" {
+			t.Errorf("GET %s on HTTPS host: %d X-Stub=%q, want 403", p, w.Code, w.Header().Get("X-Stub"))
+		}
+	}
+
+	// Loopback host is never routed to the mounted handler.
+	if w := s.do(req{method: "GET", path: "/connect/x"}); w.Header().Get("X-Stub") != "" || w.Code == http.StatusOK {
+		t.Fatalf("GET /connect/x on loopback: %d X-Stub=%q, want not routed to stub", w.Code, w.Header().Get("X-Stub"))
+	}
+
+	if got := strings.Join(hits, ","); got != "GET /connect/x,GET /connect,POST /connect/callback" {
+		t.Fatalf("stub hits = %q", got)
+	}
+}
