@@ -17,7 +17,7 @@ transactions. The caller (for example an inscription tool) does that.
 > **Use a new wallet just for agents**, holding only what agents may spend.
 > Do not import your main personal wallet's seed phrase or master key.
 
-Keys are imported, never generated and never shown. Supported values:
+Mainnet keys are always imported, never generated. On test networks (`regtest`, `testnet`, `signet`), an agent can also propose a signing service and let keyring generate a fresh random key on approval (see [Let an agent propose a test-network service](#let-an-agent-propose-a-test-network-service)). Keys are never shown. Supported imported values:
 
 - a BIP39 **English seed phrase** (12, 15, 18, 21 or 24 words) with an
   optional ASCII BIP39 passphrase ("25th word"). Keyring validates the wordlist and
@@ -179,6 +179,27 @@ Grant the role the service like any other. Two optional limits sit next to
 
 Both limits are optional on test networks and required on mainnet (see
 [Mainnet](#mainnet)). The dashboard grant form shows them for bitcoin services.
+
+## Let an agent propose a test-network service
+
+On **regtest, testnet or signet**, an agent can propose a new signing service
+instead of asking the owner to create and import a wallet first:
+
+```sh
+keyring request --upstream http://<keyring>:7701 --role NAME \
+  --new-service btc-signet --auth bitcoin-psbt-sign --network signet \
+  --note "Signet wallet for inscription tests"
+```
+
+Mainnet proposals are always refused (mainnet keys must be imported by the
+owner). On the dashboard's Agents page, the request card explains that approving
+generates a fresh random BIP32 master key inside the keyring: nobody sees it,
+and it can never be shown or exported. Approving stores the generated key under
+the uppercase service name (for example `BTC_SIGNET`, refusing if that name is
+already taken), creates the service with default BIP86 Taproot receive and
+change paths (`m/86'/1'/0'/0/*`, `m/86'/1'/0'/1/*`) and `default` + `all`
+sighash types, grants the agent full access, and logs the master fingerprint.
+Fund the wallet by sending test coins to its `/addresses`.
 
 ## API
 

@@ -10,6 +10,7 @@
 package bitcoin
 
 import (
+	"crypto/rand"
 	"crypto/subtle"
 	"encoding/binary"
 	"encoding/hex"
@@ -111,13 +112,58 @@ var (
 
 // Key errors. They never include the value.
 var (
-	ErrKeyFormat      = errors.New("the value is not a BIP32 extended private key (tprv/xprv) or a WIF private key")
-	ErrKeyNetwork     = errors.New("the key is for another network than the service's")
-	ErrKeyDepth       = errors.New("the extended key is not a master key (depth 0); import the master tprv or xprv")
-	ErrKeyKind        = errors.New("the key does not fit the service: an extended key needs paths, a WIF key needs script and no paths")
-	ErrKeyUncompr     = errors.New("the WIF key is for an uncompressed public key; segwit needs a compressed one")
-	ErrInvalidNetwork = errors.New("network must be mainnet, regtest, testnet or signet")
+	ErrKeyFormat       = errors.New("the value is not a BIP32 extended private key (tprv/xprv) or a WIF private key")
+	ErrKeyNetwork      = errors.New("the key is for another network than the service's")
+	ErrKeyDepth        = errors.New("the extended key is not a master key (depth 0); import the master tprv or xprv")
+	ErrKeyKind         = errors.New("the key does not fit the service: an extended key needs paths, a WIF key needs script and no paths")
+	ErrKeyUncompr      = errors.New("the WIF key is for an uncompressed public key; segwit needs a compressed one")
+	ErrInvalidNetwork  = errors.New("network must be mainnet, regtest, testnet or signet")
+	ErrMainnetGenerate = errors.New("mainnet Bitcoin keys must be imported by the owner, never generated")
 )
+
+// IsTestNetwork reports whether network is a Bitcoin test network
+// (regtest, testnet or signet).
+func IsTestNetwork(network string) bool {
+	return network == Regtest || network == Testnet || network == Signet
+}
+
+// masterFromSeed derives the BIP32 master extended private key and its
+// 8-hex-character master fingerprint from seed for network params p.
+func masterFromSeed(seed []byte, p *chaincfg.Params) (key, fingerprint string, err error) {
+	master, err := hdkeychain.NewMaster(seed, p)
+	if err != nil {
+		return "", "", errors.New("could not derive master key from seed")
+	}
+	defer master.Zero()
+	pub, err := master.ECPubKey()
+	if err != nil {
+		return "", "", errors.New("could not derive master public key")
+	}
+	return master.String(), hex.EncodeToString(address.Hash160(pub.SerializeCompressed())[:4]), nil
+}
+
+// GenerateTestMasterKey generates 32 random bytes from crypto/rand and
+// derives a BIP32 master extended private key (tprv) for a test network
+// (regtest, testnet or signet), returning the key and its 8-hex-char master
+// fingerprint. Mainnet is always refused.
+func GenerateTestMasterKey(network string) (key, fingerprint string, err error) {
+	if network == Mainnet {
+		return "", "", ErrMainnetGenerate
+	}
+	if !IsTestNetwork(network) {
+		return "", "", ErrInvalidNetwork
+	}
+	p, err := params(network)
+	if err != nil {
+		return "", "", err
+	}
+	seed := make([]byte, 32)
+	if _, err := rand.Read(seed); err != nil {
+		return "", "", err
+	}
+	defer clear(seed)
+	return masterFromSeed(seed, p)
+}
 
 func params(network string) (*chaincfg.Params, error) {
 	switch network {

@@ -671,13 +671,27 @@ func TestAccessRequestsAreFiledNotGranted(t *testing.T) {
 		"not json":        `role=x`,
 		"trailing data":   `{"role":"x","fingerprint":"` + fp + `","services":["api"]} {}`,
 		// The owner picks a proposed service's key; an agent cannot.
-		"proposal names its key":   `{"role":"x","fingerprint":"` + fp + `","services":[],"new_service":{"name":"echo","base":"https://api.example.com","auth":"bearer","key":"API_KEY"}}`,
-		"proposal of a taken name": `{"role":"x","fingerprint":"` + fp + `","services":[],"new_service":{"name":"api","base":"https://api.example.com","auth":"bearer"}}`,
+		"proposal names its key":       `{"role":"x","fingerprint":"` + fp + `","services":[],"new_service":{"name":"echo","base":"https://api.example.com","auth":"bearer","key":"API_KEY"}}`,
+		"proposal of a taken name":     `{"role":"x","fingerprint":"` + fp + `","services":[],"new_service":{"name":"api","base":"https://api.example.com","auth":"bearer"}}`,
+		"mainnet bitcoin proposal":     `{"role":"x","fingerprint":"` + fp + `","services":[],"new_service":{"name":"btc-main","auth":"bitcoin-psbt-sign","network":"mainnet"}}`,
+		"bitcoin proposal with base":   `{"role":"x","fingerprint":"` + fp + `","services":[],"new_service":{"name":"btc-sig","auth":"bitcoin-psbt-sign","network":"signet","base":"https://api.example.com"}}`,
+		"bearer proposal with network": `{"role":"x","fingerprint":"` + fp + `","services":[],"new_service":{"name":"echo","auth":"bearer","base":"https://api.example.com","network":"signet"}}`,
 	} {
 		if w := post(caller, bad); w.Code != http.StatusBadRequest {
 			t.Errorf("%s: %d, want 400", name, w.Code)
 		}
 	}
+	// A test-network bitcoin proposal is accepted and recorded with its network.
+	if w := post(caller, `{"role":"phobos","services":[],"new_service":{"name":"btc-signet","auth":"bitcoin-psbt-sign","network":"signet"}}`); w.Code != http.StatusAccepted {
+		t.Fatalf("signet bitcoin proposal: %d %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(audit.String(), "new-service:btc-signet=bitcoin:signet") {
+		t.Fatalf("audit missing bitcoin proposal: %s", audit.String())
+	}
+	if list, _ := store.Pending(); len(list) != 1 || list[0].NewService == nil || list[0].NewService.Network != "signet" {
+		t.Fatalf("stored bitcoin proposal: %+v", list)
+	}
+	_, _, _ = store.Take(func() string { l, _ := store.Pending(); return l[0].ID }())
 	// Existing role with fingerprint returns stable JSON code alongside human text.
 	if w := post(caller, `{"role":"phobos","fingerprint":"`+fp+`","services":["api"]}`); w.Code != http.StatusBadRequest {
 		t.Fatalf("existing role with fingerprint: %d %s", w.Code, w.Body.String())

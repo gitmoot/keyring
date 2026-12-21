@@ -2,10 +2,13 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/gitmoot/keyring/internal/requests"
 )
 
 func TestFileRequestRefusalPrintsNoRequestIDAndAddsCLIHint(t *testing.T) {
@@ -80,5 +83,71 @@ func TestFileRequest503Then202RetryShowsReloadNotice(t *testing.T) {
 	}
 	if !strings.Contains(stdout2.String(), "request req-42 filed") {
 		t.Fatalf("202 retry missing request id on stdout: %q", stdout2.String())
+	}
+}
+
+func TestRequestCLIBitcoinProposal(t *testing.T) {
+	var gotBody []byte
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		buf := new(bytes.Buffer)
+		_, _ = buf.ReadFrom(r.Body)
+		gotBody = buf.Bytes()
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"id":"btc-req-1"}`))
+	}))
+	defer srv.Close()
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"request", "--upstream", srv.URL, "--role", "ordstudio-pixel",
+		"--new-service", "btc-signet", "--auth", "bitcoin-psbt-sign", "--network", "signet",
+		"--note", "signet wallet"}, strings.NewReader(""), &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("signet proposal exit=%d stderr=%q", code, stderr.String())
+	}
+	if calls != 1 {
+		t.Fatalf("expected 1 server call, got %d", calls)
+	}
+	var req requests.Request
+	if err := json.Unmarshal(gotBody, &req); err != nil {
+		t.Fatalf("decode request JSON %q: %v", gotBody, err)
+	}
+	if req.Role != "ordstudio-pixel" || req.Note != "signet wallet" || req.NewService == nil {
+		t.Fatalf("unexpected request: %+v", req)
+	}
+	ns := req.NewService
+	if ns.Name != "btc-signet" || ns.Auth != "bitcoin-psbt-sign" || ns.Network != "signet" || ns.Base != "" || ns.Header != "" || ns.Param != "" || ns.Scheme != "" {
+		t.Fatalf("unexpected new_service: %+v", ns)
+	}
+	if !strings.Contains(stdout.String(), "request btc-req-1 filed") || !strings.Contains(stdout.String(), "signet bitcoin-psbt-sign") {
+		t.Fatalf("unexpected stdout: %q", stdout.String())
+	}
+
+	// Mainnet must be refused locally before contacting the server.
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"request", "--upstream", srv.URL, "--role", "ordstudio-pixel",
+		"--new-service", "btc-main", "--auth", "bitcoin-psbt-sign", "--network", "mainnet"},
+		strings.NewReader(""), &stdout, &stderr)
+	if code == 0 {
+		t.Fatalf("mainnet proposal unexpectedly succeeded: stdout=%q", stdout.String())
+	}
+	if calls != 1 {
+		t.Fatalf("mainnet proposal contacted server (%d calls)", calls)
+	}
+	if !strings.Contains(stderr.String(), "mainnet") {
+		t.Fatalf("mainnet refusal missing clear message: %q", stderr.String())
+	}
+
+	// Base with bitcoin proposal must be refused locally.
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"request", "--upstream", srv.URL, "--role", "ordstudio-pixel",
+		"--new-service", "btc-signet", "--auth", "bitcoin-psbt-sign", "--network", "signet",
+		"--base", "https://api.example.com"},
+		strings.NewReader(""), &stdout, &stderr)
+	if code == 0 || calls != 1 {
+		t.Fatalf("bitcoin proposal with --base: exit=%d calls=%d stderr=%q", code, calls, stderr.String())
 	}
 }

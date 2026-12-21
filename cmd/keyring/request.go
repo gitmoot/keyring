@@ -35,7 +35,7 @@ func fileRequest(upstream, role string, services, projects []string, newService 
 		return errors.New("give --role NAME and at least one --service, --project or --new-service")
 	}
 	if newService != nil {
-		if err := policy.CheckProposedService(newService.Name, newService.Service("")); err != nil {
+		if err := newService.Check(); err != nil {
 			return err
 		}
 	}
@@ -102,7 +102,11 @@ func fileRequest(upstream, role string, services, projects []string, newService 
 		asked = append(asked, "project "+p)
 	}
 	if newService != nil {
-		asked = append(asked, "new service "+newService.Name+" ("+newService.Base+")")
+		if newService.IsBitcoin() {
+			asked = append(asked, "new service "+newService.Name+" ("+newService.Network+" bitcoin-psbt-sign)")
+		} else {
+			asked = append(asked, "new service "+newService.Name+" ("+newService.Base+")")
+		}
 	}
 	fmt.Fprintf(stdout, "request %s filed: %s for %s; the owner approves it under Agents in the dashboard\n", out.ID, strings.Join(asked, ", "), role)
 	return nil

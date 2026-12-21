@@ -411,7 +411,11 @@ func (h *Handler) fileRequest(w http.ResponseWriter, r *http.Request, snap *snap
 	}
 	asked := append(append([]string(nil), filed.Services...), projectLabels(filed.Projects)...)
 	if s := filed.NewService; s != nil {
-		asked = append(asked, "new-service:"+s.Name+"="+s.Base)
+		if s.IsBitcoin() {
+			asked = append(asked, "new-service:"+s.Name+"=bitcoin:"+s.Network)
+		} else {
+			asked = append(asked, "new-service:"+s.Name+"="+s.Base)
+		}
 	}
 	rec.Status, rec.Role, rec.Note = http.StatusAccepted, filed.Role, "request "+filed.ID+" filed: "+strings.Join(asked, ",")
 	w.Header().Set("Content-Type", "application/json")

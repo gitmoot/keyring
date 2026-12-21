@@ -521,3 +521,35 @@ func TestWatchOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestGenerateTestMasterKey(t *testing.T) {
+	if _, _, err := GenerateTestMasterKey(Mainnet); !errors.Is(err, ErrMainnetGenerate) {
+		t.Fatalf("mainnet: err = %v, want ErrMainnetGenerate", err)
+	}
+	if _, _, err := GenerateTestMasterKey("devnet"); !errors.Is(err, ErrInvalidNetwork) {
+		t.Fatalf("devnet: err = %v, want ErrInvalidNetwork", err)
+	}
+	for _, net := range []string{Regtest, Testnet, Signet} {
+		k1, fp1, err := GenerateTestMasterKey(net)
+		if err != nil {
+			t.Fatalf("%s: %v", net, err)
+		}
+		if !strings.HasPrefix(k1, "tprv") {
+			t.Fatalf("%s: key does not start with tprv", net)
+		}
+		info, ok := Inspect(k1)
+		if !ok || info.Kind != "BIP32 master key" || info.Networks != "test networks" || info.Fingerprint != fp1 {
+			t.Fatalf("%s: inspect = %+v (ok=%v), want fp=%s", net, info, ok, fp1)
+		}
+		if err := ValidateKey(k1, net); err != nil {
+			t.Fatalf("%s: ValidateKey failed: %v", net, err)
+		}
+		k2, _, err := GenerateTestMasterKey(net)
+		if err != nil {
+			t.Fatalf("%s second: %v", net, err)
+		}
+		if k1 == k2 {
+			t.Fatalf("%s: two calls generated identical keys", net)
+		}
+	}
+}

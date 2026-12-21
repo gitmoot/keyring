@@ -155,6 +155,17 @@ func suggestedKey(service string) string {
 	return name
 }
 
+// suggestedBitcoinKey is the key name generated for a proposed test-network
+// Bitcoin signing service: uppercase with dashes as underscores (btc-signet
+// -> BTC_SIGNET), prefixed with KEY_ when the service name starts with a digit.
+func suggestedBitcoinKey(service string) string {
+	name := strings.ToUpper(strings.ReplaceAll(service, "-", "_"))
+	if name != "" && name[0] >= '0' && name[0] <= '9' {
+		name = "KEY_" + name
+	}
+	return name
+}
+
 func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid string) {
 	id := r.PathValue("id")
 	if b.Requests == nil {
@@ -202,7 +213,11 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 	}
 	if s := req.NewService; s != nil {
 		fields["new_service"] = s.Name
-		fields["new_service_base"] = s.Base
+		if s.IsBitcoin() {
+			fields["new_service_network"] = s.Network
+		} else {
+			fields["new_service_base"] = s.Base
+		}
 	}
 	if !approve {
 		if !take() {
@@ -264,38 +279,143 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 		role.Access[s.Name] = fullAccess()
 	}
 	next.Roles[req.Role] = role
-	// The proposed service's key is picked, and the whole change checked, on
-	// the keys the save puts in force: a choice another writer undid
-	// meanwhile (the picked key removed, a name to add later now stored)
-	// saves nothing and leaves the request pending. Saved first, so a failed
-	// save leaves the request pending as it was.
-	var msg string
-	err = b.saveAndApplyChecked(next, func(next *policy.AccessList, keys map[string]string) error {
-		if s := req.NewService; s != nil {
-			var key string
-			if key, waiting, msg = b.proposedKey(r, s, keys, *next); msg != "" {
+	if s := req.NewService; s != nil && s.IsBitcoin() {
+		if !bitcoin.IsTestNetwork(s.Network) {
+			refuse("mainnet Bitcoin signing services cannot be proposed; mainnet keys must be imported by the owner.")
+			return
+		}
+		keyName := suggestedBitcoinKey(s.Name)
+		if !store.ValidName(keyName) {
+			refuse("generated key name " + keyName + " is not valid.")
+			return
+		}
+		for svcName, other := range next.Services {
+			for _, k := range other.KeyNames() {
+				if base, _ := store.SplitPart(k); base == keyName {
+					refuse("service " + svcName + " already uses a key named " + keyName + ".")
+					return
+				}
+			}
+		}
+		if next.Services == nil {
+			next.Services = map[string]policy.Service{}
+		}
+		next.Services[s.Name] = s.Service(keyName)
+		if err := (&policy.Config{Rules: b.rules(), AccessList: next}).Validate(); err != nil {
+			refuse(err.Error())
+			return
+		}
+		generatedKey, fingerprint, err := bitcoin.GenerateTestMasterKey(s.Network)
+		if err != nil {
+			b.fail(w, sid, err)
+			return
+		}
+		before, err := b.loadMeta()
+		if err != nil {
+			b.fail(w, sid, err)
+			return
+		}
+		meta := maps.Clone(before)
+		if meta == nil {
+			meta = map[string]KeyMeta{}
+		}
+		now := b.Now().UTC()
+		meta[keyName] = KeyMeta{UpdatedAt: &now, CreatedAt: &now}
+		if err := writeMeta(b.MetaPath, meta); err != nil {
+			b.fail(w, sid, err)
+			return
+		}
+		var msg string
+		err = b.Proxy.SealFence(func() error {
+			keys, err := store.Update(b.StorePath, func(keys map[string]string) error {
+				if keyStored(keys, keyName) {
+					msg = "a key named " + keyName + " already exists."
+					return errRefused
+				}
+				if err := store.MoveIn(keys, nil, map[string]string{keyName: generatedKey}); err != nil {
+					return err
+				}
+				if err := b.Proxy.CheckStoredKeyChange(next, keys); err != nil {
+					return err
+				}
+				if problem := bitcoinKeyProblem(next, s.Name, keys); problem != "" {
+					msg = problem
+					return errRefused
+				}
+				return nil
+			})
+			if err != nil {
+				return err
+			}
+			saved, err := policy.SaveAccess(b.rules(), next)
+			if err != nil {
+				if delErr := store.Delete(b.StorePath, keyName); delErr != nil {
+					err = errors.Join(err, fmt.Errorf("removing the generated key failed too: %w", delErr))
+				}
+				return err
+			}
+			b.Proxy.Swap(saved, keys)
+			return nil
+		})
+		if err != nil {
+			if metaErr := b.metaBack(before); metaErr != nil {
+				b.fail(w, sid, errors.Join(err, metaErr))
+				return
+			}
+			if errors.Is(err, errRefused) {
+				refuse(msg)
+				return
+			}
+			if refused := (*policy.StoredKeyError)(nil); errors.As(err, &refused) {
+				refuse(refused.Error())
+				return
+			}
+			b.fail(w, sid, err)
+			return
+		}
+		fields["new_service_key"] = keyName
+		fields["new_service_key_generated"] = true
+		fields["new_service_fingerprint"] = fingerprint
+		b.Admin.Audit("key_generated", sid, map[string]any{
+			"key":         keyName,
+			"network":     s.Network,
+			"fingerprint": fingerprint,
+			"service":     s.Name,
+		})
+	} else {
+		// The proposed service's key is picked, and the whole change checked, on
+		// the keys the save puts in force: a choice another writer undid
+		// meanwhile (the picked key removed, a name to add later now stored)
+		// saves nothing and leaves the request pending. Saved first, so a failed
+		// save leaves the request pending as it was.
+		var msg string
+		err = b.saveAndApplyChecked(next, func(next *policy.AccessList, keys map[string]string) error {
+			if s := req.NewService; s != nil {
+				var key string
+				if key, waiting, msg = b.proposedKey(r, s, keys, *next); msg != "" {
+					return errRefused
+				}
+				next.Services[s.Name] = s.Service(key)
+				fields["new_service_key"], fields["new_service_key_waiting"] = key, waiting
+			}
+			if err := (&policy.Config{Rules: b.rules(), AccessList: *next}).Validate(); err != nil {
+				msg = err.Error()
 				return errRefused
 			}
-			next.Services[s.Name] = s.Service(key)
-			fields["new_service_key"], fields["new_service_key_waiting"] = key, waiting
+			return nil
+		})
+		if errors.Is(err, errRefused) {
+			refuse(msg)
+			return
 		}
-		if err := (&policy.Config{Rules: b.rules(), AccessList: *next}).Validate(); err != nil {
-			msg = err.Error()
-			return errRefused
+		if refused := (*policy.StoredKeyError)(nil); errors.As(err, &refused) {
+			refuse(refused.Error())
+			return
 		}
-		return nil
-	})
-	if errors.Is(err, errRefused) {
-		refuse(msg)
-		return
-	}
-	if refused := (*policy.StoredKeyError)(nil); errors.As(err, &refused) {
-		refuse(refused.Error())
-		return
-	}
-	if err != nil {
-		b.fail(w, sid, err)
-		return
+		if err != nil {
+			b.fail(w, sid, err)
+			return
+		}
 	}
 	if len(limits) > 0 {
 		fields["bitcoin_limits"] = limits

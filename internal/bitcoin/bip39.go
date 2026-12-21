@@ -9,8 +9,6 @@ import (
 	"fmt"
 	"strings"
 	"unicode"
-
-	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
 )
 
 //go:embed bip39_english.txt
@@ -154,12 +152,11 @@ func MnemonicToMasterKey(phrase, passphrase, network string) (string, error) {
 	}
 	defer clear(seed)
 
-	master, err := hdkeychain.NewMaster(seed, p)
+	key, _, err := masterFromSeed(seed, p)
 	if err != nil {
 		return "", errors.New("could not derive master key from seed phrase")
 	}
-	defer master.Zero()
-	return master.String(), nil
+	return key, nil
 }
 
 // ResolveImport converts a BIP39 seed phrase (with optional passphrase) into
