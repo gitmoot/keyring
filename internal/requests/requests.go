@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gitmoot/keyring/internal/bitcoin"
 	"github.com/gitmoot/keyring/internal/fileutil"
 	"github.com/gitmoot/keyring/internal/policy"
 )
@@ -74,23 +75,67 @@ type Request struct {
 	Filed    time.Time `json:"filed"`
 }
 
-// NewService is a service an agent proposes: where calls go and how the key
-// is sent. Which key is sent is never the agent's choice: the owner picks an
-// existing key, or a name for a key added later, when approving. A test
+// NewService is a service an agent proposes: either a proxy API (where calls
+// go and how the key is sent) or a test-network Bitcoin signing service
+// (auth bitcoin-psbt-sign with network regtest, testnet or signet). Which key
+// is used is never the agent's choice: for a proxy service the owner picks an
+// existing key or a name for a key added later when approving; for a Bitcoin
+// service approving generates a fresh random key inside the keyring. A test
 // path is not part of it: the key page's Test picks among a shared key's
 // services, so an agent's path would not reliably test this one; the owner
 // sets it on the service page.
 type NewService struct {
-	Name   string `json:"name"`
-	Base   string `json:"base"`
-	Auth   string `json:"auth"`
-	Header string `json:"header,omitempty"`
-	Param  string `json:"param,omitempty"`
-	Scheme string `json:"scheme,omitempty"`
+	Name    string `json:"name"`
+	Base    string `json:"base,omitempty"`
+	Auth    string `json:"auth"`
+	Header  string `json:"header,omitempty"`
+	Param   string `json:"param,omitempty"`
+	Scheme  string `json:"scheme,omitempty"`
+	Network string `json:"network,omitempty"`
 }
 
-// Service is the service to add, sending key.
+// IsBitcoin reports whether this proposes a test-network Bitcoin signing service.
+func (n NewService) IsBitcoin() bool { return n.Auth == policy.AuthBitcoinPSBTSign }
+
+// NetworkLabel is the capitalised test-network name for the approval card.
+func (n NewService) NetworkLabel() string {
+	switch n.Network {
+	case bitcoin.Signet:
+		return "Signet"
+	case bitcoin.Testnet:
+		return "Testnet"
+	case bitcoin.Regtest:
+		return "Regtest"
+	default:
+		return n.Network
+	}
+}
+
+// Check validates the proposed service fields, including Bitcoin network rules.
+func (n NewService) Check() error {
+	if !n.IsBitcoin() && n.Network != "" {
+		return fmt.Errorf("service %s: network is only used with auth bitcoin-psbt-sign", n.Name)
+	}
+	return policy.CheckProposedService(n.Name, n.Service(""))
+}
+
+// Service is the service to add, using key.
 func (n NewService) Service(key string) policy.Service {
+	if n.IsBitcoin() {
+		return policy.Service{
+			Base:   n.Base,
+			Key:    key,
+			Auth:   n.Auth,
+			Header: n.Header,
+			Param:  n.Param,
+			Scheme: n.Scheme,
+			Bitcoin: &policy.Bitcoin{
+				Network: n.Network,
+				Paths:   slices.Clone(bitcoin.TestPresets.Taproot),
+				Sighash: slices.Clone(bitcoin.DefaultSighash),
+			},
+		}
+	}
 	return policy.Service{Base: n.Base, Key: key, Auth: n.Auth, Header: n.Header, Param: n.Param, Scheme: n.Scheme}
 }
 
@@ -166,7 +211,7 @@ func Check(r Request, access policy.AccessList) error {
 		return fmt.Errorf("ask for 1 to %d services or projects", maxServices)
 	}
 	if s := r.NewService; s != nil {
-		if err := policy.CheckProposedService(s.Name, s.Service("")); err != nil {
+		if err := s.Check(); err != nil {
 			return err
 		}
 		if _, taken := access.Services[s.Name]; taken {

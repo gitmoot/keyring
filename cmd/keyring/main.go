@@ -110,7 +110,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	var proposal requests.NewService
 	fs.StringVar(&proposal.Name, "new-service", "", "request: propose a new service with this name")
 	fs.StringVar(&proposal.Base, "base", "", "request --new-service: the API's URL, e.g. https://api.example.com/v1")
-	fs.StringVar(&proposal.Auth, "auth", "", "request --new-service: how the key is sent: bearer, header or query")
+	fs.StringVar(&proposal.Auth, "auth", "", "request --new-service: bearer, header, query or bitcoin-psbt-sign")
 	fs.StringVar(&proposal.Header, "header", "", "request --new-service --auth header: the header carrying the key")
 	fs.StringVar(&proposal.Param, "param", "", "request --new-service --auth query: the query parameter carrying the key")
 	fs.StringVar(&proposal.Scheme, "scheme", "", "request --new-service --auth bearer: a scheme other than Bearer, e.g. Token")
@@ -130,7 +130,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	secretFile := fs.String("file", "", "set: import a private file verbatim, or /dev/stdin for a protected pipe (up to 1 MiB)")
 	adminTokenSHA := fs.String("admin-token-sha256", "", "instance: hex SHA-256 of the supervisor's admin token")
 	statePath := fs.String("state", "", "instance: keep the sealed state in this file (default: memory only)")
-	network := fs.String("network", "", "bitcoin-import: mainnet, regtest, testnet or signet")
+	network := fs.String("network", "", "bitcoin-import: mainnet, regtest, testnet or signet; request --new-service --auth bitcoin-psbt-sign: regtest, testnet or signet")
 	auditPath := fs.String("audit", "", "instance: audit log file (default: stdout)")
 	containerMode := fs.Bool("container", false, "instance: run in a container reached only through its supervisor (wildcard listen, no source check)")
 	if err := fs.Parse(rest); err != nil {
@@ -250,10 +250,11 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "keyring request: --upstream, --role and --service are required")
 			return 2
 		}
+		proposal.Network = *network
 		var newService *requests.NewService
 		if proposal != (requests.NewService{}) {
 			if proposal.Name == "" {
-				fmt.Fprintln(stderr, "keyring request: --base, --auth, --header, --param and --scheme describe a --new-service NAME")
+				fmt.Fprintln(stderr, "keyring request: --base, --auth, --header, --param, --scheme and --network describe a --new-service NAME")
 				return 2
 			}
 			newService = &proposal

@@ -8,12 +8,15 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/gitmoot/keyring/internal/bitcoin"
 	"github.com/gitmoot/keyring/internal/policy"
 	"github.com/gitmoot/keyring/internal/requests"
+	"github.com/gitmoot/keyring/internal/server"
 	"github.com/gitmoot/keyring/internal/store"
 )
 
@@ -239,5 +242,204 @@ func TestSuggestedKeyNamesAreValid(t *testing.T) {
 		if name := suggestedKey(svc); !store.ValidName(name) {
 			t.Errorf("%s: suggested %q is not a valid key name", svc, name)
 		}
+		if name := suggestedBitcoinKey(svc); !store.ValidName(name) {
+			t.Errorf("%s: suggested bitcoin key %q is not a valid key name", svc, name)
+		}
+	}
+	if got := suggestedBitcoinKey("btc-signet"); got != "BTC_SIGNET" {
+		t.Errorf("suggestedBitcoinKey(btc-signet) = %q, want BTC_SIGNET", got)
+	}
+}
+
+func (e *env) proposeBitcoin(name, network string) requests.Request {
+	e.t.Helper()
+	if e.backend.Requests == nil {
+		e.backend.Requests = requests.Open(filepath.Join(e.t.TempDir(), "requests.json"))
+	}
+	cfg := e.proxy.Config()
+	req, err := e.backend.Requests.File(requests.Request{Role: "phobos", Note: "signet wallet",
+		NewService: &requests.NewService{Name: name, Auth: policy.AuthBitcoinPSBTSign, Network: network}},
+		cfg.AccessList, "100.64.0.20", time.Now())
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return req
+}
+
+func TestApprovingAProposedBitcoinService(t *testing.T) {
+	e := newEnv(t)
+	req := e.proposeBitcoin("btc-signet", bitcoin.Signet)
+
+	// Card explains that approving makes a fresh random key, with no key picker.
+	page := e.request("GET", "/access", nil).Body.String()
+	wantCard := "A new Signet signing service <b>btc-signet</b>. Approving makes a fresh random key inside the keyring; nobody sees it, it cannot be shown or exported. Fund it by sending to its addresses."
+	if !strings.Contains(page, wantCard) {
+		t.Fatalf("request card lacks expected bitcoin text:\n%s", page)
+	}
+	for _, unwanted := range []string{`<select name="key">`, `name="new_key"`, "not HTTPS"} {
+		if strings.Contains(page, unwanted) {
+			t.Fatalf("bitcoin request card unexpectedly contains %q:\n%s", unwanted, page)
+		}
+	}
+
+	// Approve without any key form fields.
+	w := e.approve(req, url.Values{})
+	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/access?done=approved" {
+		t.Fatalf("approve bitcoin proposal: %d %s body=%s", w.Code, w.Header().Get("Location"), w.Body.String())
+	}
+	if list, _ := e.backend.Requests.Pending(); len(list) != 0 {
+		t.Fatalf("approved request still pending: %+v", list)
+	}
+
+	// Store has BTC_SIGNET holding a valid depth-0 tprv master key for signet.
+	keys, err := store.Load(e.backend.StorePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	val, ok := keys["BTC_SIGNET"]
+	if !ok || !strings.HasPrefix(val, "tprv") {
+		t.Fatalf("BTC_SIGNET missing or not tprv: ok=%v", ok)
+	}
+	info, ok := bitcoin.Inspect(val)
+	if !ok || info.Kind != "BIP32 master key" || info.Networks != "test networks" || info.Fingerprint == "" {
+		t.Fatalf("generated key inspect = %+v, ok=%v", info, ok)
+	}
+	if err := bitcoin.ValidateKey(val, bitcoin.Signet); err != nil {
+		t.Fatalf("generated key invalid for signet: %v", err)
+	}
+
+	// Service exists with signet network, default taproot paths and default sighash.
+	svc, ok := e.proxy.Config().Services["btc-signet"]
+	if !ok || svc.Auth != policy.AuthBitcoinPSBTSign || svc.Key != "BTC_SIGNET" || svc.Bitcoin == nil {
+		t.Fatalf("saved service = %+v, ok=%v", svc, ok)
+	}
+	if svc.Bitcoin.Network != bitcoin.Signet || !slices.Equal(svc.Bitcoin.Paths, bitcoin.TestPresets.Taproot) || !slices.Equal(svc.Bitcoin.Sighash, bitcoin.DefaultSighash) {
+		t.Fatalf("saved bitcoin settings = %+v", svc.Bitcoin)
+	}
+	// Role phobos was granted full access.
+	if _, granted := e.proxy.Config().Roles["phobos"].Access["btc-signet"]; !granted {
+		t.Fatalf("phobos was not granted access to btc-signet")
+	}
+
+	// Generated key must never appear in HTTP response, audit log, or key/service pages.
+	if strings.Contains(w.Body.String(), val) || strings.Contains(w.Header().Get("Location"), val) {
+		t.Fatal("generated key appeared in approve HTTP response")
+	}
+	auditText := e.audit.String()
+	if strings.Contains(auditText, val) {
+		t.Fatal("generated key appeared in audit log")
+	}
+	for _, want := range []string{`"admin":"key_generated"`, `"key":"BTC_SIGNET"`, `"network":"signet"`, `"fingerprint":"` + info.Fingerprint + `"`, `"admin":"request_approved"`} {
+		if !strings.Contains(auditText, want) {
+			t.Fatalf("audit log lacks %q:\n%s", want, auditText)
+		}
+	}
+
+	// Key page and service page show fingerprint and never Show; reveal is refused.
+	keyPage := e.request("GET", "/keys/BTC_SIGNET", nil).Body.String()
+	if strings.Contains(keyPage, val) {
+		t.Fatal("generated key appeared on key page")
+	}
+	if !strings.Contains(keyPage, info.Fingerprint) || strings.Contains(keyPage, "/keys/BTC_SIGNET/reveal") {
+		t.Fatalf("key page should show fingerprint %s and never offer reveal:\n%s", info.Fingerprint, keyPage)
+	}
+	svcPage := e.request("GET", "/services/btc-signet", nil).Body.String()
+	if strings.Contains(svcPage, val) || !strings.Contains(svcPage, info.Fingerprint) {
+		t.Fatalf("service page leaked key or lacked fingerprint %s", info.Fingerprint)
+	}
+	reveal := e.request("POST", "/keys/BTC_SIGNET/reveal", url.Values{"password": {password}})
+	if reveal.Code != http.StatusSeeOther || !strings.Contains(reveal.Header().Get("Location"), "error=never-shown") || strings.Contains(reveal.Body.String(), val) {
+		t.Fatalf("reveal of generated bitcoin key was not refused: %d %s", reveal.Code, reveal.Header().Get("Location"))
+	}
+
+	// Signing smoke test: /addresses answers tb1p... for signet.
+	addrReq := httptest.NewRequest("GET", "/_keyring/bitcoin/btc-signet/addresses?path=m/86'/1'/0'/0&from=0&count=2", nil)
+	addrReq.RemoteAddr = "127.0.0.1:50000"
+	addrReq.Header.Set(server.TokenHeader, token)
+	addrResp := httptest.NewRecorder()
+	e.proxy.ServeHTTP(addrResp, addrReq)
+	if addrResp.Code != http.StatusOK {
+		t.Fatalf("/addresses returned %d: %s", addrResp.Code, addrResp.Body.String())
+	}
+	var addrs struct {
+		Network   string `json:"network"`
+		Addresses []struct {
+			Address string `json:"address"`
+		} `json:"addresses"`
+	}
+	if err := json.Unmarshal(addrResp.Body.Bytes(), &addrs); err != nil {
+		t.Fatalf("decode /addresses: %v (%s)", err, addrResp.Body.String())
+	}
+	if addrs.Network != "signet" || len(addrs.Addresses) != 2 || !strings.HasPrefix(addrs.Addresses[0].Address, "tb1p") {
+		t.Fatalf("unexpected /addresses response: %+v", addrs)
+	}
+}
+
+func TestApprovingAProposedBitcoinServiceKeyNameTaken(t *testing.T) {
+	e := newEnv(t)
+	if err := store.Set(e.backend.StorePath, "BTC_SIGNET", "existing-secret-value"); err != nil {
+		t.Fatal(err)
+	}
+	req := e.proposeBitcoin("btc-signet", bitcoin.Signet)
+	beforeAccess, _ := os.ReadFile(e.proxy.Config().AccessFile)
+
+	w := e.approve(req, url.Values{})
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "BTC_SIGNET") {
+		t.Fatalf("approve with taken key name: %d %s", w.Code, w.Body.String())
+	}
+	if list, _ := e.backend.Requests.Pending(); len(list) != 1 {
+		t.Fatalf("refused approval took the request: %+v", list)
+	}
+	keys, _ := store.Load(e.backend.StorePath)
+	if keys["BTC_SIGNET"] != "existing-secret-value" {
+		t.Fatalf("existing key was overwritten: %q", keys["BTC_SIGNET"])
+	}
+	if afterAccess, _ := os.ReadFile(e.proxy.Config().AccessFile); !bytes.Equal(beforeAccess, afterAccess) {
+		t.Fatal("refused approval changed access.json")
+	}
+	if _, exists := e.proxy.Config().Services["btc-signet"]; exists {
+		t.Fatal("service was created despite taken key name")
+	}
+}
+
+func TestApprovingTwoProposedBitcoinServicesGeneratesDifferentKeys(t *testing.T) {
+	e := newEnv(t)
+	r1 := e.proposeBitcoin("btc-signet-a", bitcoin.Signet)
+	r2 := e.proposeBitcoin("btc-signet-b", bitcoin.Signet)
+	if w := e.approve(r1, url.Values{}); w.Code != http.StatusSeeOther {
+		t.Fatalf("approve first: %d %s", w.Code, w.Body.String())
+	}
+	if w := e.approve(r2, url.Values{}); w.Code != http.StatusSeeOther {
+		t.Fatalf("approve second: %d %s", w.Code, w.Body.String())
+	}
+	keys, err := store.Load(e.backend.StorePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k1, k2 := keys["BTC_SIGNET_A"], keys["BTC_SIGNET_B"]
+	if !strings.HasPrefix(k1, "tprv") || !strings.HasPrefix(k2, "tprv") || k1 == k2 {
+		t.Fatalf("expected two distinct tprv keys; equal=%v", k1 == k2)
+	}
+}
+
+func TestApprovingMainnetBitcoinProposalIsRefused(t *testing.T) {
+	e := newEnv(t)
+	reqPath := filepath.Join(e.t.TempDir(), "requests.json")
+	raw := `[{"id":"mainreq1","role":"phobos","services":[],"new_service":{"name":"btc-main","auth":"bitcoin-psbt-sign","network":"mainnet"},"from":"100.64.0.20","filed":"2026-12-22T00:00:00Z"}]`
+	if err := os.WriteFile(reqPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.backend.Requests = requests.Open(reqPath)
+
+	w := e.approve(requests.Request{ID: "mainreq1"}, url.Values{})
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "mainnet") {
+		t.Fatalf("approve mainnet proposal: %d %s", w.Code, w.Body.String())
+	}
+	if list, _ := e.backend.Requests.Pending(); len(list) != 1 {
+		t.Fatalf("refused mainnet approval took the request: %+v", list)
+	}
+	keys, _ := store.Load(e.backend.StorePath)
+	if _, exists := keys["BTC_MAIN"]; exists {
+		t.Fatal("mainnet key was generated!")
 	}
 }

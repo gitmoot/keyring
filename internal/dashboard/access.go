@@ -287,6 +287,12 @@ func (b *Backend) accessPage(w http.ResponseWriter, r *http.Request, sid string)
 		if p.NewService == nil {
 			continue
 		}
+		if p.NewService.IsBitcoin() {
+			if _, isTaken := cfg.Services[p.NewService.Name]; isTaken {
+				taken[p.ID] = true
+			}
+			continue
+		}
 		if !loaded {
 			loaded = true
 			if keys, err = store.Load(b.StorePath); err != nil && errMsg == "" {

@@ -176,6 +176,58 @@ func TestFileTellsProposalsApart(t *testing.T) {
 	}
 }
 
+func TestCheckProposedBitcoinServices(t *testing.T) {
+	propose := func(n NewService) Request { return Request{Role: "phobos", NewService: &n} }
+	for _, net := range []string{"signet", "testnet", "regtest"} {
+		r := propose(NewService{Name: "btc-" + net, Auth: "bitcoin-psbt-sign", Network: net})
+		if err := Check(r, access()); err != nil {
+			t.Errorf("bitcoin %s refused: %v", net, err)
+		}
+	}
+	if err := Check(propose(NewService{Name: "btc-main", Auth: "bitcoin-psbt-sign", Network: "mainnet"}), access()); err == nil || !strings.Contains(err.Error(), "mainnet") {
+		t.Fatalf("mainnet bitcoin proposal: err = %v, want mainnet refusal", err)
+	}
+	bad := map[string]NewService{
+		"no network":          {Name: "btc-x", Auth: "bitcoin-psbt-sign"},
+		"unknown network":     {Name: "btc-x", Auth: "bitcoin-psbt-sign", Network: "devnet"},
+		"base with bitcoin":   {Name: "btc-x", Auth: "bitcoin-psbt-sign", Network: "signet", Base: "https://api.example.com"},
+		"header with bitcoin": {Name: "btc-x", Auth: "bitcoin-psbt-sign", Network: "signet", Header: "X-Key"},
+		"param with bitcoin":  {Name: "btc-x", Auth: "bitcoin-psbt-sign", Network: "signet", Param: "key"},
+		"scheme with bitcoin": {Name: "btc-x", Auth: "bitcoin-psbt-sign", Network: "signet", Scheme: "Token"},
+		"network with bearer": {Name: "echo", Auth: "bearer", Base: "https://api.example.com", Network: "signet"},
+		"network with header": {Name: "echo", Auth: "header", Base: "https://api.example.com", Header: "X-Key", Network: "regtest"},
+		"network with query":  {Name: "echo", Auth: "query", Base: "https://api.example.com", Param: "key", Network: "testnet"},
+	}
+	for name, n := range bad {
+		if err := Check(propose(n), access()); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+func TestFileTellsBitcoinProposalNetworksApart(t *testing.T) {
+	s := Open(filepath.Join(t.TempDir(), "requests.json"))
+	file := func(net string) Request {
+		t.Helper()
+		r, err := s.File(Request{Role: "phobos", NewService: &NewService{Name: "btc-test", Auth: "bitcoin-psbt-sign", Network: net}}, access(), "x", now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	a, again, b, c := file("signet"), file("signet"), file("testnet"), file("regtest")
+	if a.ID != again.ID {
+		t.Fatal("the same bitcoin proposal was filed twice")
+	}
+	if b.ID == a.ID || c.ID == a.ID || c.ID == b.ID {
+		t.Fatalf("proposals for different networks were merged: signet=%s testnet=%s regtest=%s", a.ID, b.ID, c.ID)
+	}
+	list, _ := s.Pending()
+	if len(list) != 3 {
+		t.Fatalf("stored %d requests, want 3", len(list))
+	}
+}
+
 // Every proposal Check accepts must save: approving it validates the whole
 // configuration, and a proposal that passed filing but fails there would sit
 // in the queue unapprovable. Seeded, so a failure reproduces.
@@ -185,12 +237,13 @@ func TestAcceptedProposalsAlwaysValidate(t *testing.T) {
 	accepted := 0
 	for i := 0; i < 400; i++ {
 		n := NewService{
-			Name:   pick("echo", "a", "my-api-2", "-x", "Echo", "api", strings.Repeat("a", 64), strings.Repeat("a", 65), ""),
-			Base:   pick("https://api.example.com", "https://api.example.com/v1/", "http://100.64.0.5:8080", "ftp://x", "https://", "api.example.com", "https://u:p@x.com", ""),
-			Auth:   pick("bearer", "header", "query", "gcloud", "ed25519-sign", "oauth2", ""),
-			Header: pick("", "X-Api-Key", "Authorization", "Host", "bad header", "Cookie"),
-			Param:  pick("", "key", "api_key", "bad param", "a&b"),
-			Scheme: pick("", "Token", "Key", "two words"),
+			Name:    pick("echo", "a", "my-api-2", "-x", "Echo", "api", strings.Repeat("a", 64), strings.Repeat("a", 65), ""),
+			Base:    pick("https://api.example.com", "https://api.example.com/v1/", "http://100.64.0.5:8080", "ftp://x", "https://", "api.example.com", "https://u:p@x.com", ""),
+			Auth:    pick("bearer", "header", "query", "bitcoin-psbt-sign", "gcloud", "ed25519-sign", "oauth2", ""),
+			Header:  pick("", "X-Api-Key", "Authorization", "Host", "bad header", "Cookie"),
+			Param:   pick("", "key", "api_key", "bad param", "a&b"),
+			Scheme:  pick("", "Token", "Key", "two words"),
+			Network: pick("", "signet", "testnet", "regtest", "mainnet", "devnet"),
 		}
 		if Check(Request{Role: "phobos", NewService: &n}, access()) != nil {
 			continue
