@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -219,24 +220,6 @@ func TestR2CredentialsRefusals(t *testing.T) {
 			t.Fatalf("proxy path status = %d, want 403", w.Code)
 		}
 	})
-
-	t.Run("store-key route refused 403", func(t *testing.T) {
-		cfg := r2TestConfig(t, 10)
-		h := New(cfg, map[string]string{}, &bytes.Buffer{})
-		h.SetAgentKeySaver(func(token, service, value string, now time.Time) (AgentKeyCheck, error) {
-			chk, _, err := ValidateAgentKeyStore(cfg, map[string]string{}, token, service, value, now)
-			return chk, err
-		})
-		r := httptest.NewRequest(http.MethodPost, KeysPrefix+"r2-workspace", strings.NewReader(`{"value":"`+r2StoredKey+`"}`))
-		r.RemoteAddr = caller + ":50000"
-		r.Header.Set(TokenHeader, testToken)
-		r.Header.Set("Content-Type", "application/json")
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, r)
-		if w.Code != http.StatusForbidden {
-			t.Fatalf("store-key status = %d, want 403 (%s)", w.Code, w.Body.String())
-		}
-	})
 }
 
 func TestR2CatalogEntry(t *testing.T) {
@@ -275,4 +258,194 @@ func TestR2CatalogEntry(t *testing.T) {
 		e.Settings.R2.Endpoint != "https://"+r2AccountID+".eu.r2.cloudflarestorage.com" {
 		t.Fatalf("unexpected settings.r2: %+v", e.Settings.R2)
 	}
+}
+
+func TestR2StoreKeyHTTP(t *testing.T) {
+	postStoreKey := func(h *Handler, service, tok, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, KeysPrefix+service, strings.NewReader(body))
+		r.RemoteAddr = caller + ":50000"
+		r.Header.Set(TokenHeader, tok)
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+
+	t.Run("services flags missing key, malformed refused without leak, store then mint works, second store refused", func(t *testing.T) {
+		cfg := r2TestConfig(t, 10)
+		var audit bytes.Buffer
+		liveKeys := map[string]string{}
+		h := New(cfg, map[string]string{}, &audit)
+		var mu sync.Mutex
+		wireTestAgentKeySaver(h, &mu, liveKeys, nil)
+
+		// 1. Catalog flags missing key and store-key command before storing.
+		catReq := httptest.NewRequest(http.MethodGet, ServicesPath, nil)
+		catReq.RemoteAddr = caller + ":50000"
+		catReq.Header.Set(TokenHeader, testToken)
+		catW := httptest.NewRecorder()
+		h.ServeHTTP(catW, catReq)
+		if catW.Code != http.StatusOK {
+			t.Fatalf("catalog before store: %d %s", catW.Code, catW.Body.String())
+		}
+		var cat struct {
+			Services []ServiceEntry `json:"services"`
+		}
+		if err := json.Unmarshal(catW.Body.Bytes(), &cat); err != nil {
+			t.Fatal(err)
+		}
+		if len(cat.Services) != 1 || !cat.Services[0].KeyMissing || cat.Services[0].StoreKey != "keyring store-key --role phobos --service r2-workspace" {
+			t.Fatalf("catalog before store = %+v, want KeyMissing=true and StoreKey", cat.Services)
+		}
+
+		// 2. Malformed value refused with 400 and format, never echoed in body or audit, nothing stored.
+		badSecret := "super-secret-not-r2-hex-999999999999999999"
+		for _, tc := range []struct {
+			name string
+			val  string
+		}{
+			{"missing colon", badSecret},
+			{"wrong lengths", "abc123:" + badSecret},
+			{"uppercase hex", strings.ToUpper(r2ParentID) + ":" + r2ParentSec},
+		} {
+			audit.Reset()
+			w := postStoreKey(h, "r2-workspace", testToken, `{"value":"`+tc.val+`"}`)
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("%s: status = %d, want 400 (%s)", tc.name, w.Code, w.Body.String())
+			}
+			if !strings.Contains(w.Body.String(), "ACCESS_KEY_ID:SECRET_ACCESS_KEY") {
+				t.Fatalf("%s: 400 missing format hint: %q", tc.name, w.Body.String())
+			}
+			if strings.Contains(w.Body.String(), tc.val) || strings.Contains(audit.String(), tc.val) || strings.Contains(w.Body.String(), badSecret) || strings.Contains(audit.String(), badSecret) {
+				t.Fatalf("%s: malformed value leaked in response or audit", tc.name)
+			}
+			if len(liveKeys) != 0 {
+				t.Fatalf("%s: malformed value was stored", tc.name)
+			}
+		}
+
+		// 3. Valid R2 key with surrounding whitespace stores cleanly (201) and is audited without leaking secret.
+		audit.Reset()
+		w := postStoreKey(h, "r2-workspace", testToken, `{"value":" \t `+r2StoredKey+`\r\n"}`)
+		if w.Code != http.StatusCreated {
+			t.Fatalf("valid store-key: status = %d, want 201 (%s)", w.Code, w.Body.String())
+		}
+		if strings.Contains(w.Body.String(), r2ParentSec) || strings.Contains(audit.String(), r2ParentSec) {
+			t.Fatal("stored R2 secret leaked in response or audit")
+		}
+		if liveKeys["R2_WORKSPACE"] != r2StoredKey {
+			t.Fatalf("stored key not normalized: got len=%d, want len=%d", len(liveKeys["R2_WORKSPACE"]), len(r2StoredKey))
+		}
+
+		// 4. Catalog no longer flags missing key after store.
+		catW2 := httptest.NewRecorder()
+		h.ServeHTTP(catW2, catReq)
+		var cat2 struct {
+			Services []ServiceEntry `json:"services"`
+		}
+		if err := json.Unmarshal(catW2.Body.Bytes(), &cat2); err != nil {
+			t.Fatal(err)
+		}
+		if len(cat2.Services) != 1 || cat2.Services[0].KeyMissing || cat2.Services[0].StoreKey != "" {
+			t.Fatalf("catalog after store = %+v, want KeyMissing=false and empty StoreKey", cat2.Services)
+		}
+
+		// 5. Mint works and AccessKeyId matches the stored parent key ID.
+		mintW := signCall(h, http.MethodPost, r2TestPath, "{}", testToken)
+		if mintW.Code != http.StatusOK {
+			t.Fatalf("mint after store: %d %s", mintW.Code, mintW.Body.String())
+		}
+		var cred r2.Credential
+		if err := json.Unmarshal(mintW.Body.Bytes(), &cred); err != nil {
+			t.Fatal(err)
+		}
+		if cred.AccessKeyId != r2ParentID {
+			t.Fatalf("mint AccessKeyId = %q, want %q", cred.AccessKeyId, r2ParentID)
+		}
+
+		// 6. Second store is refused with 409.
+		otherKey := "11111111111111111111111111111111:2222222222222222222222222222222222222222222222222222222222222222"
+		w2 := postStoreKey(h, "r2-workspace", testToken, `{"value":"`+otherKey+`"}`)
+		if w2.Code != http.StatusConflict {
+			t.Fatalf("second store: status = %d, want 409 (%s)", w2.Code, w2.Body.String())
+		}
+		if liveKeys["R2_WORKSPACE"] != r2StoredKey {
+			t.Fatal("second store overwrote existing R2 key")
+		}
+	})
+
+	t.Run("ungranted role refused 403", func(t *testing.T) {
+		cfg := r2TestConfig(t, 10)
+		liveKeys := map[string]string{}
+		h := New(cfg, map[string]string{}, &bytes.Buffer{})
+		var mu sync.Mutex
+		wireTestAgentKeySaver(h, &mu, liveKeys, nil)
+
+		w := postStoreKey(h, "r2-workspace", r2OtherToken, `{"value":"`+r2StoredKey+`"}`)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("ungranted role: status = %d, want 403 (%s)", w.Code, w.Body.String())
+		}
+		if len(liveKeys) != 0 {
+			t.Fatal("ungranted role stored key")
+		}
+	})
+
+	t.Run("service shared with another role refused 403", func(t *testing.T) {
+		cfg := r2TestConfig(t, 10)
+		other := cfg.Roles["other"]
+		if other.Access == nil {
+			other.Access = map[string]policy.Access{}
+		}
+		other.Access["r2-workspace"] = policy.Access{Methods: []string{"POST"}, Paths: []string{"/"}}
+		cfg.Roles["other"] = other
+
+		liveKeys := map[string]string{}
+		h := New(cfg, map[string]string{}, &bytes.Buffer{})
+		var mu sync.Mutex
+		wireTestAgentKeySaver(h, &mu, liveKeys, nil)
+
+		w := postStoreKey(h, "r2-workspace", testToken, `{"value":"`+r2StoredKey+`"}`)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("shared role: status = %d, want 403 (%s)", w.Code, w.Body.String())
+		}
+		if len(liveKeys) != 0 {
+			t.Fatal("shared role stored key")
+		}
+	})
+
+	t.Run("bitcoin and seal services still refused 403", func(t *testing.T) {
+		cfg := r2TestConfig(t, 10)
+		cfg.Services["btc-svc"] = policy.Service{
+			Key:  "BTC_KEY",
+			Auth: policy.AuthBitcoinPSBTSign,
+			Bitcoin: &policy.Bitcoin{
+				Network: "regtest",
+				Paths:   []string{"m/86'/1'/0'/0/*"},
+				Sighash: []string{"default"},
+			},
+		}
+		cfg.Services["seal-svc"] = policy.Service{
+			Key:  "SEAL_KEY",
+			Auth: policy.AuthAESGCMSeal,
+		}
+		phobos := cfg.Roles["phobos"]
+		phobos.Access["btc-svc"] = policy.Access{Methods: []string{"POST"}, Paths: []string{"/"}}
+		phobos.Access["seal-svc"] = policy.Access{Methods: []string{"POST"}, Paths: []string{"/"}, SealOps: []string{"encrypt"}}
+		cfg.Roles["phobos"] = phobos
+
+		liveKeys := map[string]string{}
+		h := New(cfg, map[string]string{}, &bytes.Buffer{})
+		var mu sync.Mutex
+		wireTestAgentKeySaver(h, &mu, liveKeys, nil)
+
+		for _, svc := range []string{"btc-svc", "seal-svc"} {
+			w := postStoreKey(h, svc, testToken, `{"value":"`+r2StoredKey+`"}`)
+			if w.Code != http.StatusForbidden {
+				t.Fatalf("%s: status = %d, want 403 (%s)", svc, w.Code, w.Body.String())
+			}
+		}
+		if len(liveKeys) != 0 {
+			t.Fatal("bitcoin/seal service stored key")
+		}
+	})
 }

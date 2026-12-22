@@ -212,6 +212,10 @@ func ValidateConfig(cfg Config) error {
 	return nil
 }
 
+// ParentKeyFormatMessage describes the required format of a stored R2 parent
+// key value without echoing any input.
+const ParentKeyFormatMessage = `ACCESS_KEY_ID:SECRET_ACCESS_KEY (32 lowercase hex, ":", 64 lowercase hex)`
+
 // ParseParentKey parses a stored R2 parent key value of the form
 // ACCESS_KEY_ID:SECRET_ACCESS_KEY (32 lowercase hex, ':', 64 lowercase hex).
 func ParseParentKey(raw string) (accessKeyID, secretAccessKey string, ok bool) {
