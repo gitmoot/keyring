@@ -422,6 +422,9 @@ wait:
 		select {
 		case end = <-done:
 			break wait
+		case <-r.Context().Done():
+			end = socketEnd{closeGoingAway, "server stopping"}
+			break wait
 		case <-limit.C:
 			end = socketEnd{closeMaxDuration, "maximum duration reached"}
 			break wait

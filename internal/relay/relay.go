@@ -179,6 +179,12 @@ func private(path string, info os.FileInfo, open os.FileMode, fix string) error 
 	return nil
 }
 
+const (
+	dialRetryWindow  = 25 * time.Second
+	dialRetryInitial = 100 * time.Millisecond
+	dialRetryMaxWait = 500 * time.Millisecond
+)
+
 type dialRetry struct {
 	window  time.Duration // max total wait on ECONNREFUSED
 	initial time.Duration // starting pause
@@ -186,9 +192,9 @@ type dialRetry struct {
 }
 
 var defaultDialRetry = dialRetry{
-	window:  5 * time.Second,
-	initial: 100 * time.Millisecond,
-	maxWait: 500 * time.Millisecond,
+	window:  dialRetryWindow,
+	initial: dialRetryInitial,
+	maxWait: dialRetryMaxWait,
 }
 
 // dialRetryDoneKey carries the caller's Done channel on requests that may wait
@@ -329,7 +335,6 @@ func (rl *Relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var wrote atomic.Bool
 	outCtx = httptrace.WithClientTrace(outCtx, &httptrace.ClientTrace{
 		WroteHeaderField: func(string, []string) { wrote.Store(true) },
-		WroteHeaders:     func() { wrote.Store(true) },
 		WroteRequest:     func(httptrace.WroteRequestInfo) { wrote.Store(true) },
 	})
 	out, err := http.NewRequestWithContext(outCtx, r.Method, target.String(), r.Body)
@@ -362,8 +367,7 @@ func (rl *Relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return // the caller went away
 		}
 		if wrote.Load() {
-			w.Header().Set(SentHeader, SentMaybe)
-			http.Error(w, "relay: the connection to the keyring at "+rl.upstream.Host+" broke; the call may have been sent, so check before you retry anything that costs money or changes data", http.StatusBadGateway)
+			writeMaybeSent502(w, "the connection to the keyring at "+rl.upstream.Host+" broke")
 		} else {
 			w.Header().Set(SentHeader, SentNo)
 			http.Error(w, "relay: keyring unreachable at "+rl.upstream.Host+"; the call was not sent, so it is safe to retry; calls never fall back to local keys", http.StatusBadGateway)
@@ -384,13 +388,11 @@ func (rl *Relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var err error
 		whole, err = io.ReadAll(io.LimitReader(resp.Body, framing.HTTP10AnswerLimit+1))
 		if err != nil {
-			w.Header().Set(SentHeader, SentMaybe)
-			http.Error(w, "relay: the keyring's answer broke off; the call may have been sent, so check before you retry anything that costs money or changes data", http.StatusBadGateway)
+			writeMaybeSent502(w, "the keyring's answer broke off")
 			return
 		}
 		if len(whole) > framing.HTTP10AnswerLimit {
-			w.Header().Set(SentHeader, SentMaybe)
-			http.Error(w, "relay: answer too large for an HTTP/1.0 caller; the call may have been sent, so check before you retry anything that costs money or changes data", http.StatusBadGateway)
+			writeMaybeSent502(w, "answer too large for an HTTP/1.0 caller")
 			return
 		}
 	}
@@ -430,6 +432,11 @@ func (rl *Relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			panic(http.ErrAbortHandler)
 		}
 	}
+}
+
+func writeMaybeSent502(w http.ResponseWriter, reason string) {
+	w.Header().Set(SentHeader, SentMaybe)
+	http.Error(w, "relay: "+reason+"; the call may have been sent, so check before you retry anything that costs money or changes data", http.StatusBadGateway)
 }
 
 func (rl *Relay) health(w http.ResponseWriter, r *http.Request) {
