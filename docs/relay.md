@@ -20,6 +20,23 @@ The relay replaces any caller-supplied role token with the role's own. It refuse
 
 A reply that breaks off at the keyring is passed on to the caller as a broken connection, never a clean end, so a cut streamed answer cannot pass for a complete one. This needs a reply whose end is marked (chunks or `Content-Length`, as the keyring sends to HTTP/1.1); a reply that ends when its connection closes cannot be told from a cut one. An HTTP/1.0 caller gets the whole answer at once with its `Content-Length`, or 502 before anything is sent if it breaks off or passes 32 MiB. `HEAD` is answered as is.
 
+## Locking a local account to its own role
+
+On Linux, repeat `--uid-role ACCOUNT=ROLE` to restrict a local Unix account (by user name or numeric UID; UID 0 is refused) to one role on the same port and URLs:
+
+```sh
+keyring relay --listen 127.0.0.1:7700 --upstream http://192.0.2.10:7701 --tokens /etc/keyring/tokens \
+  --uid-role seat-alpha=alpha --uid-role 1002=beta
+```
+
+When at least one `--uid-role` is set, the relay looks up the owner of each accepted client TCP socket once via `NETLINK_SOCK_DIAG` and keeps that identity for the life of the connection (including keep-alive reuse and WebSocket upgrades). A listed account may call only its mapped role; any other role gets `403` without revealing whether that role exists. If the kernel lookup fails, or the socket is not `ESTABLISHED` with a non-zero inode, every proxied call on that connection fails closed with `403`. `/_relay/health` stays open to all. At startup the relay runs a loopback self-test and refuses to start if `NETLINK_SOCK_DIAG` cannot identify its own UID (under systemd, `RestrictAddressFamilies` needs `AF_NETLINK`).
+
+Limits:
+- The relay identifies the account that opened the TCP connection, so any other local proxy or tunnel run by another account and reachable by the locked account bypasses the restriction.
+- Other relays on the same host (on another port) need the same `--uid-role` setting or a firewall rule blocking the locked account.
+- Accounts not listed in `--uid-role` are not limited.
+- The locked account must not have `sudo`, `docker`, or read access to the token directory.
+
 ## Signature notices
 
 The keyring sends the owner a notice for every mainnet Bitcoin signature through the channel set in its rules (`notify`, see [Bitcoin](bitcoin.md#signature-notices)). For the **gram** channel the keyring's machine cannot run `herdr`, so a relay on a host that can takes the notices with an optional second listener:

@@ -297,7 +297,7 @@ func TestServeRelayProcessesQueuedSIGHUPBeforeLoad(t *testing.T) {
 	stderr := &lineWriter{lines: make(chan string, 16)}
 	done := make(chan error, 1)
 	go func() {
-		done <- serveRelay(ctx, listenAddr, upstream.URL, tokensDir, relayNotify{}, hup, stderr)
+		done <- serveRelay(ctx, listenAddr, upstream.URL, tokensDir, nil, relayNotify{}, hup, stderr)
 	}()
 
 	var sawStart, sawReload bool
@@ -324,5 +324,29 @@ func TestServeRelayProcessesQueuedSIGHUPBeforeLoad(t *testing.T) {
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatalf("serveRelay returned error on shutdown: %v; stderr=%q", err, strings.Join(logBuf, "\n"))
+	}
+}
+
+func TestServeRelayUIDRoleValidation(t *testing.T) {
+	parent := filepath.Join(t.TempDir(), "etc")
+	if err := os.Mkdir(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tokensDir := filepath.Join(parent, "tokens")
+	if err := os.Mkdir(tokensDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tokensDir, "alpha.token"), []byte("alpha-token-0123456789abcdef\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	hup := make(chan os.Signal, 1)
+	var stderr bytes.Buffer
+	err := serveRelay(context.Background(), "127.0.0.1:0", "http://127.0.0.1:1", tokensDir, []string{"0=alpha"}, relayNotify{}, hup, &stderr)
+	if err == nil {
+		t.Fatal("expected error for --uid-role 0=alpha, got nil")
+	}
+	if !strings.Contains(err.Error(), "uid 0") && !strings.Contains(err.Error(), "only supported on Linux") {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }
