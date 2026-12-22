@@ -30,8 +30,7 @@ func pipeUpgrade(w http.ResponseWriter, resp *http.Response) {
 	hj, canHijack := w.(http.Hijacker)
 	if !ok || !canHijack {
 		resp.Body.Close()
-		w.Header().Set(SentHeader, SentMaybe)
-		http.Error(w, "relay: cannot pass the WebSocket on; the call may have been sent, so check before you retry anything that costs money or changes data", http.StatusBadGateway)
+		writeMaybeSent502(w, "cannot pass the WebSocket on")
 		return
 	}
 	defer upstream.Close()

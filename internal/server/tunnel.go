@@ -30,6 +30,7 @@ const TunnelPath = "/_tunnel"
 // WebSocket close codes the tunnel uses (RFC 6455 and private range).
 const (
 	closeNormal      = 1000
+	closeGoingAway   = 1001
 	closeProtocol    = 1002
 	closeUnsupported = 1003
 	closePolicy      = 1008
@@ -365,6 +366,9 @@ wait:
 		select {
 		case code = <-done:
 			break wait
+		case <-r.Context().Done():
+			code = closeGoingAway
+			break wait
 		case <-max.C:
 			code = closeMaxDuration
 			break wait
@@ -383,7 +387,7 @@ wait:
 	ws.closing.Store(true)
 	// Applies to a write already blocked, too.
 	_ = client.SetWriteDeadline(time.Now().Add(wsCloseTimeout))
-	reason := map[int]string{closeNormal: "", closeProtocol: "protocol error", closeUnsupported: "binary frames only",
+	reason := map[int]string{closeNormal: "", closeGoingAway: "server stopping", closeProtocol: "protocol error", closeUnsupported: "binary frames only",
 		closePolicy: "daily byte limit reached", closeError: "upstream connection failed", closeIdle: "idle timeout",
 		closeMaxDuration: "maximum duration reached"}[code]
 	_ = ws.writeFrame(opClose, binary.BigEndian.AppendUint16(nil, uint16(code)), []byte(reason)...)

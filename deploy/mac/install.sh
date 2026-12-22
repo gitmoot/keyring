@@ -133,7 +133,8 @@ fi
 restart_daemon() {
 	launchctl bootout "system/$1" 2>/dev/null || true
 	n=0
-	while launchctl print "system/$1" >/dev/null 2>&1 && [ $n -lt 30 ]; do
+	# Wait limit must exceed ExitTimeOut below (see cmd/keyring/drain.go).
+	while launchctl print "system/$1" >/dev/null 2>&1 && [ $n -lt 40 ]; do
 		sleep 1; n=$((n + 1))
 	done
 	launchctl enable "system/$1"
@@ -300,7 +301,8 @@ chown "$NAME:$NAME" "$LOG"
 chmod 600 "$LOG"
 
 # 4. Start at boot as _keyring. KeepAlive restarts it until the tailnet
-# address is up after boot.
+# address is up after boot. ExitTimeOut must exceed the keyring's worst-case
+# drain and stay below restart_daemon's wait above (see cmd/keyring/drain.go).
 cat >"$PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -318,6 +320,7 @@ cat >"$PLIST" <<EOF
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>10</integer>
+  <key>ExitTimeOut</key><integer>30</integer>
   <key>Umask</key><integer>63</integer>
   <key>StandardErrorPath</key><string>$LOG</string>
 </dict>

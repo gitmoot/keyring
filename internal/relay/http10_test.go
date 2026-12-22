@@ -2,12 +2,15 @@ package relay
 
 import (
 	"bufio"
+	"bytes"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/gitmoot/keyring/internal/framing"
 )
 
 func TestRelayGivesHTTP10CallerWholeAnswerOrA502(t *testing.T) {
@@ -73,5 +76,45 @@ func TestRelayAnswersHTTP10HeadAsIs(t *testing.T) {
 	}
 	if resp.StatusCode != 200 || resp.Header.Get("Content-Length") != "42" {
 		t.Fatalf("HEAD to an HTTP/1.0 caller: %d, Content-Length %q", resp.StatusCode, resp.Header.Get("Content-Length"))
+	}
+}
+
+func TestRelayHTTP10OversizedAnswer502Maybe(t *testing.T) {
+	keyring := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		chunk := bytes.Repeat([]byte("a"), 64<<10)
+		remaining := framing.HTTP10AnswerLimit + 1
+		for remaining > 0 {
+			n := min(len(chunk), remaining)
+			if _, err := w.Write(chunk[:n]); err != nil {
+				return
+			}
+			remaining -= n
+		}
+	}))
+	defer keyring.Close()
+	front := httptest.NewServer(New(mustUpstream(t, keyring.URL), map[string]string{"phobos": tokenPhobos}))
+	defer front.Close()
+	conn, err := net.Dial("tcp", front.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_, _ = io.WriteString(conn, "GET /phobos/svc/big HTTP/1.0\r\nHost: x\r\n\r\n")
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("HTTP/1.0 body: %v", err)
+	}
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502; body=%q", resp.StatusCode, body)
+	}
+	if got := resp.Header.Get(SentHeader); got != SentMaybe {
+		t.Fatalf("%s = %q, want %q; body=%q", SentHeader, got, SentMaybe, body)
+	}
+	if !strings.Contains(string(body), "answer too large") || !strings.Contains(string(body), "the call may have been sent") {
+		t.Fatalf("body = %q, want oversized maybe-sent message", body)
 	}
 }

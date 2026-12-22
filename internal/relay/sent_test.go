@@ -241,7 +241,6 @@ func TestRelaySentIdleConnClosedBeforePost(t *testing.T) {
 
 	closeNow := make(chan struct{})
 	closed := make(chan struct{})
-	var sawSecondBytes atomic.Bool
 	go func() {
 		defer close(closed)
 		conn, err := ln.Accept()
@@ -305,9 +304,6 @@ func TestRelaySentIdleConnClosedBeforePost(t *testing.T) {
 	got := resp2.Header.Get(SentHeader)
 	if got != SentNo && got != SentMaybe {
 		t.Fatalf("POST %s = %q, want %q or %q (body=%q)", SentHeader, got, SentNo, SentMaybe, body2)
-	}
-	if sawSecondBytes.Load() && got == SentNo {
-		t.Fatalf("server saw POST bytes but relay answered %s: %s", SentHeader, SentNo)
 	}
 }
 

@@ -481,14 +481,6 @@ func serve(configPath, storePath string, stderr io.Writer) error {
 	for _, s := range consentSrvs {
 		defer s.Close()
 	}
-	srv := &http.Server{
-		Handler:           handler,
-		ReadHeaderTimeout: 10 * time.Second,
-		// Request bodies are small API payloads. No WriteTimeout: model
-		// replies can stream for minutes.
-		ReadTimeout: 5 * time.Minute,
-		IdleTimeout: 2 * time.Minute,
-	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	// SIGHUP re-reads the access file, rules and keys without a restart.
@@ -528,21 +520,11 @@ func serve(configPath, storePath string, stderr io.Writer) error {
 			}
 		}
 	}()
-	drained := make(chan struct{})
-	go func() {
-		defer close(drained)
-		<-ctx.Done()
-		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shutdown)
-	}()
 	fmt.Fprintf(stderr, "keyring listening on %s: %d services, %d roles\n", cfg.Listen, len(cfg.Services), len(cfg.Roles))
-	// Serve returns as soon as Shutdown closes the listener, before the
-	// requests in flight finish; Shutdown returns when they have (or after
-	// 10 seconds).
-	serveErr := srv.Serve(listener)
-	stop() // also ends the goroutines when Serve failed on its own
-	<-drained
+	// serveTracked closes the listener on signal and waits for in-flight
+	// calls (including hijacked WebSockets and tunnels) to finish or be cut
+	// before returning, so deferred audit/usage writes run after every call.
+	serveErr := serveTracked(ctx, stop, listener, handler, defaultDrainLimits, stderr)
 	<-loopDone
 	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 		return serveErr

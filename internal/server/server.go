@@ -495,6 +495,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.storeAgentKey(w, r, snap, addr.String(), start)
 		return
 	}
+	var abort bool
+	defer func() {
+		if abort {
+			panic(http.ErrAbortHandler)
+		}
+	}()
 	rec := auditRecord{Time: start.UTC().Format(time.RFC3339), Source: addr.String(), Method: r.Method}
 	defer func() {
 		rec.Ms = h.now().Sub(start).Milliseconds()
@@ -866,7 +872,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if tunnel {
-		h.openTunnel(w, r, svc, key, roleName, service, access, start, day, &rec, fail)
+		h.openTunnel(w, r, svc, key, roleName, service, access, start, day, &rec, fail, &abort)
 		return
 	}
 	if signingAuth == policy.AuthBitcoinPSBTSign {
@@ -954,6 +960,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case errors.Is(err, errOAuthRejected):
 				fail(http.StatusServiceUnavailable, err.Error())
+			case isDrainCut(r.Context()):
+				fail(http.StatusBadGateway, "keyring stopping")
 			case r.Context().Err() != nil:
 				fail(http.StatusBadGateway, "client went away")
 			default:
@@ -1049,7 +1057,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// the call goes out as a plain request.
 	if (svc.WebSocketKeyPath != "" || svc.WebSocket) && isWebSocketUpgrade(r) {
 		releaseAccount()
-		h.openKeyedSocket(w, r, sendSvc, sendKey, rest, header, secretForms(append([]string{upstreamKey}, alsoRedact...)...), roleName, service, access, day, &rec, fail)
+		h.openKeyedSocket(w, r, sendSvc, sendKey, rest, header, secretForms(append([]string{upstreamKey}, alsoRedact...)...), roleName, service, access, day, &rec, fail, &abort)
 		return
 	}
 	// A key pool tries its values in turn; any other service has one.
@@ -1118,7 +1126,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			case resp.StatusCode < 400:
 				h.poolWorked(name, snap.gens[name], got)
 			}
-			if !v.keyProblem || i == len(tries)-1 || body.once() {
+			if !v.keyProblem || i == len(tries)-1 || body.once() || isDrainCut(r.Context()) {
 				break
 			}
 			// The provider refused this value before doing anything: send
@@ -1128,6 +1136,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	releaseAccount()
 	if err != nil {
+		if isDrainCut(r.Context()) {
+			rec.Note = drainCutNote
+			abort = true
+			return
+		}
 		// The call never reached the service: do not charge the limit. The
 		// error text can include the URL, and so a query-string key.
 		h.refund(roleName, service, access.DailyRequests, day)
@@ -1192,6 +1205,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err != nil {
+			if isDrainCut(r.Context()) {
+				rec.Note = drainCutNote
+				abort = true
+				return
+			}
 			fail(http.StatusBadGateway, "upstream read failed")
 			return
 		}
@@ -1227,7 +1245,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if readErr != nil {
 			if readErr != io.EOF {
-				rec.Note = "upstream read failed"
+				if isDrainCut(r.Context()) {
+					rec.Note = drainCutNote
+				} else {
+					rec.Note = "upstream read failed"
+				}
 				upstreamBroke = true
 			}
 			break
@@ -1241,9 +1263,19 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if upstreamBroke {
 		// A cut upstream stream must reach the caller as a broken
 		// connection, never a clean end that looks complete. The deferred
-		// audit write still runs while the abort unwinds.
-		panic(http.ErrAbortHandler)
+		// audit and usage writes run before the outer defer aborts.
+		abort = true
 	}
+}
+
+// ErrDrainCut is the context cancel cause set when the server drain cuts an
+// in-flight call after its shutdown grace period.
+var ErrDrainCut = errors.New("keyring stopping")
+
+const drainCutNote = "cut: keyring stopping, the call may have been sent"
+
+func isDrainCut(ctx context.Context) bool {
+	return errors.Is(context.Cause(ctx), ErrDrainCut)
 }
 
 var errBadQuery = errors.New("malformed query string")
@@ -1660,7 +1692,7 @@ func outboundHeader(in http.Header, svc policy.Service) http.Header {
 // upgrades the request to a WebSocket that carries the TCP bytes. A failure
 // before the upgrade is an HTTP status and is not charged: the call is
 // refunded on day, the UTC day take counted it on.
-func (h *Handler) openTunnel(w http.ResponseWriter, r *http.Request, svc policy.Service, credential, role, service string, access policy.Access, start time.Time, day string, rec *auditRecord, fail func(int, string)) {
+func (h *Handler) openTunnel(w http.ResponseWriter, r *http.Request, svc policy.Service, credential, role, service string, access policy.Access, start time.Time, day string, rec *auditRecord, fail func(int, string), abort *bool) {
 	e := svc.EgressProxy
 	host, port, status, msg := tunnelTarget(r, e)
 	if status == 0 && !isWebSocketUpgrade(r) {
@@ -1685,6 +1717,11 @@ func (h *Handler) openTunnel(w http.ResponseWriter, r *http.Request, svc policy.
 	upstream, err := dialThroughProxy(ctx, h.dialProxy, &proxy, cred, host, port)
 	cancel()
 	if err != nil {
+		if isDrainCut(r.Context()) {
+			rec.Note = drainCutNote
+			*abort = true
+			return
+		}
 		h.refund(role, service, access.DailyRequests, day)
 		// The error text names no credential, but keep it generic.
 		if errors.Is(err, errProxyRefused) {
