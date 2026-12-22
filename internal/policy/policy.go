@@ -2178,9 +2178,10 @@ func ValidRoleName(name string) bool { return roleName.MatchString(name) }
 
 // CheckProposedService checks a service an agent proposes (#216): a valid
 // name and either a proxy service sending one key as bearer, header or query,
-// or a test-network Bitcoin PSBT signing service (regtest, testnet or signet;
-// mainnet keys must be imported by the owner). The key is chosen or generated
-// at approval, so a placeholder name stands in.
+// a test-network Bitcoin PSBT signing service (regtest, testnet or signet;
+// mainnet keys must be imported by the owner), or a Cloudflare R2 temporary-
+// credentials service (#287). The key is chosen, entered or generated at
+// approval, so a placeholder name stands in.
 func CheckProposedService(name string, svc Service) error {
 	if !serviceName.MatchString(name) || len(name) > 64 {
 		return fmt.Errorf("service %q: use lowercase letters, digits and -, at most 64 characters", name)
@@ -2199,8 +2200,15 @@ func CheckProposedService(name string, svc Service) error {
 		case !bitcoin.IsTestNetwork(svc.Bitcoin.Network):
 			return fmt.Errorf("service %s: bitcoin-psbt-sign network must be regtest, testnet or signet", name)
 		}
+	case AuthR2TempCredentials:
+		if svc.Base != "" || svc.Header != "" || svc.Param != "" || svc.Scheme != "" {
+			return fmt.Errorf("service %s: r2-temp-credentials does not take base, header, param or scheme", name)
+		}
+		if svc.R2 == nil {
+			return fmt.Errorf("service %s: r2-temp-credentials requires r2 settings", name)
+		}
 	default:
-		return fmt.Errorf("service %s: auth must be bearer, header, query or bitcoin-psbt-sign", name)
+		return fmt.Errorf("service %s: auth must be bearer, header, query, bitcoin-psbt-sign or r2-temp-credentials", name)
 	}
 	svc.Key = "PROPOSED_KEY"
 	if err := svc.validate(); err != nil {

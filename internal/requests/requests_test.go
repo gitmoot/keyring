@@ -2,6 +2,7 @@ package requests
 
 import (
 	"math/rand/v2"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -228,6 +229,109 @@ func TestFileTellsBitcoinProposalNetworksApart(t *testing.T) {
 	}
 }
 
+func TestCheckProposedR2Services(t *testing.T) {
+	acct := "0123456789abcdef0123456789abcdef"
+	validR2 := &policy.R2{
+		AccountID:    acct,
+		Bucket:       "my-bucket",
+		Prefix:       "workspace/",
+		Permission:   "object-read-write",
+		TTLSeconds:   900,
+		Jurisdiction: "eu",
+	}
+	propose := func(n NewService) Request { return Request{Role: "phobos", NewService: &n} }
+
+	for name, r2cfg := range map[string]*policy.R2{
+		"read-write eu":     validR2,
+		"read-only default": {AccountID: acct, Bucket: "my-bucket", Prefix: "ro/", Permission: "object-read-only"},
+		"fedramp 300s":      {AccountID: acct, Bucket: "my-bucket", Prefix: "sub/dir/", Permission: "object-read-only", TTLSeconds: 300, Jurisdiction: "fedramp"},
+	} {
+		if err := Check(propose(NewService{Name: "r2-work", Auth: "r2-temp-credentials", R2: r2cfg}), access()); err != nil {
+			t.Errorf("%s refused: %v", name, err)
+		}
+	}
+
+	bad := map[string]NewService{
+		"nil r2":            {Name: "r2-x", Auth: "r2-temp-credentials"},
+		"bad account":       {Name: "r2-x", Auth: "r2-temp-credentials", R2: &policy.R2{AccountID: "nothex", Bucket: "my-bucket", Prefix: "a/", Permission: "object-read-only"}},
+		"bad bucket":        {Name: "r2-x", Auth: "r2-temp-credentials", R2: &policy.R2{AccountID: acct, Bucket: "UPPER", Prefix: "a/", Permission: "object-read-only"}},
+		"empty prefix":      {Name: "r2-x", Auth: "r2-temp-credentials", R2: &policy.R2{AccountID: acct, Bucket: "my-bucket", Prefix: "", Permission: "object-read-only"}},
+		"root prefix":       {Name: "r2-x", Auth: "r2-temp-credentials", R2: &policy.R2{AccountID: acct, Bucket: "my-bucket", Prefix: "/", Permission: "object-read-only"}},
+		"traversal prefix":  {Name: "r2-x", Auth: "r2-temp-credentials", R2: &policy.R2{AccountID: acct, Bucket: "my-bucket", Prefix: "a/../b/", Permission: "object-read-only"}},
+		"no trailing slash": {Name: "r2-x", Auth: "r2-temp-credentials", R2: &policy.R2{AccountID: acct, Bucket: "my-bucket", Prefix: "workspace", Permission: "object-read-only"}},
+		"admin permission":  {Name: "r2-x", Auth: "r2-temp-credentials", R2: &policy.R2{AccountID: acct, Bucket: "my-bucket", Prefix: "a/", Permission: "admin-read-write"}},
+		"ttl too low":       {Name: "r2-x", Auth: "r2-temp-credentials", R2: &policy.R2{AccountID: acct, Bucket: "my-bucket", Prefix: "a/", Permission: "object-read-only", TTLSeconds: 30}},
+		"ttl too high":      {Name: "r2-x", Auth: "r2-temp-credentials", R2: &policy.R2{AccountID: acct, Bucket: "my-bucket", Prefix: "a/", Permission: "object-read-only", TTLSeconds: 901}},
+		"bad jurisdiction":  {Name: "r2-x", Auth: "r2-temp-credentials", R2: &policy.R2{AccountID: acct, Bucket: "my-bucket", Prefix: "a/", Permission: "object-read-only", Jurisdiction: "mars"}},
+		"base with r2":      {Name: "r2-x", Auth: "r2-temp-credentials", Base: "https://api.example.com", R2: validR2},
+		"header with r2":    {Name: "r2-x", Auth: "r2-temp-credentials", Header: "X-Key", R2: validR2},
+		"param with r2":     {Name: "r2-x", Auth: "r2-temp-credentials", Param: "k", R2: validR2},
+		"scheme with r2":    {Name: "r2-x", Auth: "r2-temp-credentials", Scheme: "Token", R2: validR2},
+		"network with r2":   {Name: "r2-x", Auth: "r2-temp-credentials", Network: "signet", R2: validR2},
+		"r2 with bearer":    {Name: "echo", Auth: "bearer", Base: "https://api.example.com", R2: validR2},
+		"r2 with header":    {Name: "echo", Auth: "header", Base: "https://api.example.com", Header: "X-Key", R2: validR2},
+		"r2 with query":     {Name: "echo", Auth: "query", Base: "https://api.example.com", Param: "k", R2: validR2},
+		"r2 with bitcoin":   {Name: "btc-x", Auth: "bitcoin-psbt-sign", Network: "signet", R2: validR2},
+		"existing service":  {Name: "api", Auth: "r2-temp-credentials", R2: validR2},
+	}
+	for name, n := range bad {
+		if err := Check(propose(n), access()); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+func TestFileTellsR2ProposalsApart(t *testing.T) {
+	acct := "0123456789abcdef0123456789abcdef"
+	s := Open(filepath.Join(t.TempDir(), "requests.json"))
+	file := func(prefix string) Request {
+		t.Helper()
+		r, err := s.File(Request{
+			Role: "phobos",
+			NewService: &NewService{
+				Name: "r2-work",
+				Auth: "r2-temp-credentials",
+				R2: &policy.R2{
+					AccountID:  acct,
+					Bucket:     "my-bucket",
+					Prefix:     prefix,
+					Permission: "object-read-write",
+				},
+			},
+		}, access(), "x", now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	a, again, other := file("a/"), file("a/"), file("b/")
+	if a.ID != again.ID {
+		t.Fatal("identical R2 proposal was filed twice")
+	}
+	if other.ID == a.ID {
+		t.Fatal("R2 proposals with different prefixes were merged")
+	}
+	list, err := s.Pending()
+	if err != nil || len(list) != 2 || list[1].NewService.R2.Prefix != "b/" {
+		t.Fatalf("pending = %+v, err = %v", list, err)
+	}
+}
+
+func TestLoadOldRequestFileWithoutR2(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "requests.json")
+	oldJSON := `[{"id":"old1","role":"phobos","services":[],"new_service":{"name":"echo","base":"https://api.example.com","auth":"bearer"},"from":"127.0.0.1","filed":"2026-10-01T00:00:00Z"}]`
+	if err := os.WriteFile(path, []byte(oldJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	list, err := Open(path).Pending()
+	if err != nil {
+		t.Fatalf("load old request file: %v", err)
+	}
+	if len(list) != 1 || list[0].NewService == nil || list[0].NewService.Name != "echo" || list[0].NewService.R2 != nil {
+		t.Fatalf("unexpected loaded request: %+v", list)
+	}
+}
+
 // Every proposal Check accepts must save: approving it validates the whole
 // configuration, and a proposal that passed filing but fails there would sit
 // in the queue unapprovable. Seeded, so a failure reproduces.
@@ -235,15 +339,27 @@ func TestAcceptedProposalsAlwaysValidate(t *testing.T) {
 	rng := rand.New(rand.NewPCG(216, 1))
 	pick := func(xs ...string) string { return xs[rng.IntN(len(xs))] }
 	accepted := 0
-	for i := 0; i < 400; i++ {
+	for i := 0; i < 600; i++ {
+		var r2cfg *policy.R2
+		if rng.IntN(3) == 0 {
+			r2cfg = &policy.R2{
+				AccountID:    pick("0123456789abcdef0123456789abcdef", "bad", ""),
+				Bucket:       pick("my-bucket", "a", "BAD", ""),
+				Prefix:       pick("work/", "a/b/", "/", "../x/", "no-slash", ""),
+				Permission:   pick("object-read-only", "object-read-write", "admin-read-write", ""),
+				TTLSeconds:   []int{0, 60, 300, 900, 59, 901}[rng.IntN(6)],
+				Jurisdiction: pick("", "default", "eu", "fedramp", "us"),
+			}
+		}
 		n := NewService{
 			Name:    pick("echo", "a", "my-api-2", "-x", "Echo", "api", strings.Repeat("a", 64), strings.Repeat("a", 65), ""),
 			Base:    pick("https://api.example.com", "https://api.example.com/v1/", "http://100.64.0.5:8080", "ftp://x", "https://", "api.example.com", "https://u:p@x.com", ""),
-			Auth:    pick("bearer", "header", "query", "bitcoin-psbt-sign", "gcloud", "ed25519-sign", "oauth2", ""),
+			Auth:    pick("bearer", "header", "query", "bitcoin-psbt-sign", "r2-temp-credentials", "gcloud", "ed25519-sign", "oauth2", ""),
 			Header:  pick("", "X-Api-Key", "Authorization", "Host", "bad header", "Cookie"),
 			Param:   pick("", "key", "api_key", "bad param", "a&b"),
 			Scheme:  pick("", "Token", "Key", "two words"),
 			Network: pick("", "signet", "testnet", "regtest", "mainnet", "devnet"),
+			R2:      r2cfg,
 		}
 		if Check(Request{Role: "phobos", NewService: &n}, access()) != nil {
 			continue

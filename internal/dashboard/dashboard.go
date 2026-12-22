@@ -1185,6 +1185,24 @@ func (b *Backend) renderNewKeyBitcoin(w http.ResponseWriter, sid string, status 
 // call fail (#109).
 var errValueControl = errors.New("the value has a line break or control character")
 
+// r2KeyFormatMessage is the refusal message when a key value entered for an
+// r2-temp-credentials service does not match ACCESS_KEY_ID:SECRET_ACCESS_KEY.
+// It never echoes the entered value.
+const r2KeyFormatMessage = `The value is not ACCESS_KEY_ID:SECRET_ACCESS_KEY (32 lowercase hex, ":", 64 lowercase hex), so it was not saved.`
+
+// r2KeyInvalidForServices reports whether target is the key of an
+// r2-temp-credentials service in services and value is not a valid R2 parent
+// key.
+func r2KeyInvalidForServices(services map[string]policy.Service, target, value string) bool {
+	for _, svc := range services {
+		if svc.Key == target && svc.Auth == policy.AuthR2TempCredentials {
+			_, _, ok := r2.ParseParentKey(value)
+			return !ok
+		}
+	}
+	return false
+}
+
 // checkValue trims whitespace around a pasted value and refuses a value with
 // a line break or control character inside it (#109) or a seal key prefix.
 func checkValue(raw string) (string, error) {
@@ -1420,10 +1438,17 @@ func (b *Backend) addKey(w http.ResponseWriter, r *http.Request, sid string) {
 				return err
 			}
 			// A service may wait for this name already: no service but a
-			// Bitcoin signing service may get a Bitcoin key.
+			// Bitcoin signing service may get a Bitcoin key, and an R2
+			// service's key must be ACCESS_KEY_ID:SECRET_ACCESS_KEY.
 			if err := b.Proxy.CheckStoredKeyChange(cfg.AccessList, keys); err != nil {
 				status, refusal = http.StatusBadRequest, err.Error()
 				return errRefused
+			}
+			for k, v := range values {
+				if r2KeyInvalidForServices(cfg.Services, k, v) {
+					status, refusal = http.StatusBadRequest, r2KeyFormatMessage
+					return errRefused
+				}
 			}
 			return nil
 		},
@@ -2296,12 +2321,8 @@ func (b *Backend) replaceKey(w http.ResponseWriter, r *http.Request, sid string)
 				return refuse(url.Values{"error": {"bitcoin-incompatible"}, "service": {svcName}})
 			}
 		}
-		for _, svc := range cfg.Services {
-			if svc.Key == target && svc.Auth == policy.AuthR2TempCredentials {
-				if _, _, ok := r2.ParseParentKey(value); !ok {
-					return refuse(url.Values{"error": {"r2-format"}})
-				}
-			}
+		if r2KeyInvalidForServices(cfg.Services, target, value) {
+			return refuse(url.Values{"error": {"r2-format"}})
 		}
 		return nil
 	}})

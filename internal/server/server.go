@@ -418,6 +418,8 @@ func (h *Handler) fileRequest(w http.ResponseWriter, r *http.Request, snap *snap
 	if s := filed.NewService; s != nil {
 		if s.IsBitcoin() {
 			asked = append(asked, "new-service:"+s.Name+"=bitcoin:"+s.Network)
+		} else if s.IsR2() && s.R2 != nil {
+			asked = append(asked, "new-service:"+s.Name+"=r2:"+s.R2.Bucket+"/"+s.R2.Prefix)
 		} else {
 			asked = append(asked, "new-service:"+s.Name+"="+s.Base)
 		}

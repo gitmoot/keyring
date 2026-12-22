@@ -176,17 +176,37 @@ func TestValidateR2Service(t *testing.T) {
 	}
 }
 
-func TestCheckProposedServiceRefusesR2(t *testing.T) {
-	err := CheckProposedService("r2-workspace", Service{
+func TestCheckProposedServiceR2(t *testing.T) {
+	valid := Service{
 		Auth: AuthR2TempCredentials,
 		R2: &R2{
-			AccountID:  "0123456789abcdef0123456789abcdef",
-			Bucket:     "my-bucket",
-			Prefix:     "workspace/",
-			Permission: "object-read-write",
+			AccountID:    "0123456789abcdef0123456789abcdef",
+			Bucket:       "my-bucket",
+			Prefix:       "workspace/",
+			Permission:   "object-read-write",
+			TTLSeconds:   900,
+			Jurisdiction: "eu",
 		},
-	})
-	if err == nil {
-		t.Fatal("expected CheckProposedService to refuse r2-temp-credentials")
+	}
+	if err := CheckProposedService("r2-workspace", valid); err != nil {
+		t.Fatalf("valid R2 proposal refused: %v", err)
+	}
+	bad := map[string]Service{
+		"nil r2":           {Auth: AuthR2TempCredentials},
+		"base set":         {Auth: AuthR2TempCredentials, Base: "https://example.com", R2: valid.R2},
+		"header set":       {Auth: AuthR2TempCredentials, Header: "X-Key", R2: valid.R2},
+		"param set":        {Auth: AuthR2TempCredentials, Param: "k", R2: valid.R2},
+		"scheme set":       {Auth: AuthR2TempCredentials, Scheme: "Token", R2: valid.R2},
+		"bad account":      {Auth: AuthR2TempCredentials, R2: &R2{AccountID: "bad", Bucket: "my-bucket", Prefix: "a/", Permission: "object-read-only"}},
+		"bad bucket":       {Auth: AuthR2TempCredentials, R2: &R2{AccountID: "0123456789abcdef0123456789abcdef", Bucket: "BAD", Prefix: "a/", Permission: "object-read-only"}},
+		"empty prefix":     {Auth: AuthR2TempCredentials, R2: &R2{AccountID: "0123456789abcdef0123456789abcdef", Bucket: "my-bucket", Prefix: "", Permission: "object-read-only"}},
+		"admin permission": {Auth: AuthR2TempCredentials, R2: &R2{AccountID: "0123456789abcdef0123456789abcdef", Bucket: "my-bucket", Prefix: "a/", Permission: "admin-read-write"}},
+		"ttl too high":     {Auth: AuthR2TempCredentials, R2: &R2{AccountID: "0123456789abcdef0123456789abcdef", Bucket: "my-bucket", Prefix: "a/", Permission: "object-read-only", TTLSeconds: 901}},
+		"bad jurisdiction": {Auth: AuthR2TempCredentials, R2: &R2{AccountID: "0123456789abcdef0123456789abcdef", Bucket: "my-bucket", Prefix: "a/", Permission: "object-read-only", Jurisdiction: "us"}},
+	}
+	for name, svc := range bad {
+		if err := CheckProposedService("r2-workspace", svc); err == nil {
+			t.Errorf("%s: expected refusal, got nil", name)
+		}
 	}
 }
