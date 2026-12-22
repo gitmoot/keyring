@@ -5,9 +5,11 @@
 package relay
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
-	"maps"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -17,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/gitmoot/keyring/internal/framing"
@@ -169,12 +172,76 @@ func private(path string, info os.FileInfo, open os.FileMode, fix string) error 
 	return nil
 }
 
-// New builds a relay. upstream must have passed CheckUpstream.
+type dialRetry struct {
+	window  time.Duration // max total wait on ECONNREFUSED
+	initial time.Duration // starting pause
+	maxWait time.Duration // pause cap
+}
+
+var defaultDialRetry = dialRetry{
+	window:  5 * time.Second,
+	initial: 100 * time.Millisecond,
+	maxWait: 500 * time.Millisecond,
+}
+
+// dialRetryDoneKey carries the caller's Done channel on requests that may wait
+// on ECONNREFUSED. Only bodyless calls (ContentLength == 0) set it: Go's
+// net/http server only notices a client disconnect once a request body is read,
+// so waiting on a call with a body could send it after the caller gave up and
+// retried.
+type dialRetryDoneKey struct{}
+
+// wrapDialContext retries TCP dials that fail with ECONNREFUSED for up to
+// retry.window, backing off from retry.initial up to retry.maxWait. Only
+// contexts carrying dialRetryDoneKey are retried; other dial errors and calls
+// without the marker (health checks, calls with a body) fail immediately.
+func wrapDialContext(base func(context.Context, string, string) (net.Conn, error), retry dialRetry) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		callerDone, ok := ctx.Value(dialRetryDoneKey{}).(<-chan struct{})
+		if !ok {
+			return base(ctx, network, addr)
+		}
+		// http.Transport detaches dialCtx from the request's cancellation via
+		// context.WithoutCancel, keeping values. Watch the caller's Done channel
+		// too so a cancelled caller stops the retry loop at once.
+		deadline := time.Now().Add(retry.window)
+		wait := retry.initial
+		for {
+			conn, err := base(ctx, network, addr)
+			if err == nil || !errors.Is(err, syscall.ECONNREFUSED) {
+				return conn, err
+			}
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				return nil, err
+			}
+			timer := time.NewTimer(min(wait, remaining))
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-callerDone:
+				timer.Stop()
+				return nil, context.Canceled
+			case <-timer.C:
+			}
+			wait = min(wait*2, retry.maxWait)
+		}
+	}
+}
+
+// New builds a relay. upstream must have passed CheckUpstream. The caller must
+// not modify tokens afterward.
 func New(upstream *url.URL, tokens map[string]string) *Relay {
+	return newRelay(upstream, tokens, defaultDialRetry)
+}
+
+func newRelay(upstream *url.URL, tokens map[string]string, retry dialRetry) *Relay {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	transport.ResponseHeaderTimeout = 5 * time.Minute
 	transport.DisableCompression = true // pass bodies through untouched
+	transport.DialContext = wrapDialContext(transport.DialContext, retry)
 	rl := &Relay{
 		upstream: upstream,
 		client: &http.Client{
@@ -182,28 +249,40 @@ func New(upstream *url.URL, tokens map[string]string) *Relay {
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 	}
-	rl.Reload(tokens)
+	rl.tokens.Store(&tokens)
 	return rl
 }
 
 // Reload replaces the role-to-token map for subsequent requests without
-// interrupting in-flight requests or open upgraded connections.
-func (rl *Relay) Reload(tokens map[string]string) {
-	cp := maps.Clone(tokens)
-	if cp == nil {
-		cp = map[string]string{}
+// interrupting in-flight requests or open upgraded connections. The caller
+// must not modify tokens afterward. It returns sorted role names that were
+// added, removed, or given a different token.
+func (rl *Relay) Reload(tokens map[string]string) (added, removed, changed []string) {
+	old := *rl.tokens.Swap(&tokens)
+	for role, tok := range tokens {
+		prev, ok := old[role]
+		if !ok {
+			added = append(added, role)
+		} else if prev != tok {
+			changed = append(changed, role)
+		}
 	}
-	rl.tokens.Store(&cp)
+	for role := range old {
+		if _, ok := tokens[role]; !ok {
+			removed = append(removed, role)
+		}
+	}
+	sort.Strings(added)
+	sort.Strings(removed)
+	sort.Strings(changed)
+	return added, removed, changed
 }
 
 // Roles returns the sorted role names currently loaded in the relay.
 func (rl *Relay) Roles() []string {
-	m := rl.tokens.Load()
-	if m == nil {
-		return nil
-	}
-	roles := make([]string, 0, len(*m))
-	for role := range *m {
+	m := *rl.tokens.Load()
+	roles := make([]string, 0, len(m))
+	for role := range m {
 		roles = append(roles, role)
 	}
 	sort.Strings(roles)
@@ -223,12 +302,7 @@ func (rl *Relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "relay: path must be /<role>/<service>/<path>", http.StatusBadRequest)
 		return
 	}
-	var token string
-	if m := rl.tokens.Load(); m != nil {
-		token, ok = (*m)[role]
-	} else {
-		ok = false
-	}
+	token, ok := (*rl.tokens.Load())[role]
 	if !ok {
 		http.Error(w, "relay: no token for role "+role, http.StatusForbidden)
 		return
@@ -241,7 +315,11 @@ func (rl *Relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	target.RawQuery = r.URL.RawQuery
 	target.ForceQuery = r.URL.ForceQuery
-	out, err := http.NewRequestWithContext(r.Context(), r.Method, target.String(), r.Body)
+	outCtx := r.Context()
+	if r.ContentLength == 0 {
+		outCtx = context.WithValue(outCtx, dialRetryDoneKey{}, r.Context().Done())
+	}
+	out, err := http.NewRequestWithContext(outCtx, r.Method, target.String(), r.Body)
 	if err != nil {
 		http.Error(w, "relay: bad request", http.StatusBadRequest)
 		return

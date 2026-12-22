@@ -2,14 +2,19 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/gitmoot/keyring/internal/relay"
 	"github.com/gitmoot/keyring/internal/store"
@@ -194,8 +199,8 @@ func TestReloadTokensKeepsOldTokensOnBadDirAndLogsChanges(t *testing.T) {
 	if err := reloadTokens(tokensDir, rl, logf); err != nil {
 		t.Fatalf("valid reloadTokens err = %v", err)
 	}
-	if len(logs) != 1 || !strings.Contains(logs[0], "1 roles") || !strings.Contains(logs[0], "added: beta") || !strings.Contains(logs[0], "removed: alpha") {
-		t.Fatalf("valid reload log = %q, want role count + added/removed names", logs)
+	if len(logs) != 1 || !strings.Contains(logs[0], "1 roles") || !strings.Contains(logs[0], "added: beta") || !strings.Contains(logs[0], "removed: alpha") || !strings.Contains(logs[0], "changed: none") {
+		t.Fatalf("valid reload log = %q, want role count + added/removed/changed names", logs)
 	}
 	if strings.Contains(logs[0], tokenAlpha) || strings.Contains(logs[0], tokenBeta) {
 		t.Fatalf("success log leaked token material: %q", logs[0])
@@ -205,5 +210,119 @@ func TestReloadTokensKeepsOldTokensOnBadDirAndLogsChanges(t *testing.T) {
 	}
 	if w := call("/alpha/svc/ping"); w.Code != http.StatusForbidden {
 		t.Fatalf("after valid reload removed alpha = %d, want 403", w.Code)
+	}
+
+	// Rotate beta's token in place: log must name changed: beta, never the token.
+	const tokenBeta2 = "beta-token-rotated-0123456789abcd"
+	logs = nil
+	if err := os.WriteFile(filepath.Join(tokensDir, "beta.token"), []byte(tokenBeta2+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := reloadTokens(tokensDir, rl, logf); err != nil {
+		t.Fatalf("rotate reloadTokens err = %v", err)
+	}
+	if len(logs) != 1 || !strings.Contains(logs[0], "added: none") || !strings.Contains(logs[0], "removed: none") || !strings.Contains(logs[0], "changed: beta") {
+		t.Fatalf("rotate reload log = %q, want changed: beta", logs)
+	}
+	if strings.Contains(logs[0], tokenBeta) || strings.Contains(logs[0], tokenBeta2) {
+		t.Fatalf("rotate log leaked token material: %q", logs[0])
+	}
+	if w := call("/beta/svc/ping"); w.Code != http.StatusOK || w.Body.String() != tokenBeta2 {
+		t.Fatalf("after rotate reload beta = %d %q, want 200 %q", w.Code, w.Body.String(), tokenBeta2)
+	}
+}
+
+type lineWriter struct {
+	mu    sync.Mutex
+	buf   bytes.Buffer
+	lines chan string
+}
+
+func (w *lineWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	n, err := w.buf.Write(p)
+	for {
+		b := w.buf.Bytes()
+		i := bytes.IndexByte(b, '\n')
+		if i < 0 {
+			break
+		}
+		line := string(b[:i])
+		w.buf.Next(i + 1)
+		w.lines <- line
+	}
+	return n, err
+}
+
+func TestServeRelayProcessesQueuedSIGHUPBeforeLoad(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer upstream.Close()
+
+	parent := filepath.Join(t.TempDir(), "etc")
+	if err := os.Mkdir(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tokensDir := filepath.Join(parent, "tokens")
+	if err := os.Mkdir(tokensDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(tokensDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tokensDir, "alpha.token"), []byte("alpha-token-0123456789abcdef\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listenAddr := ln.Addr().String()
+	ln.Close()
+
+	// Queue a SIGHUP before serveRelay loads tokens, as signal.Notify would if a
+	// reload arrived during startup.
+	hup := make(chan os.Signal, 1)
+	hup <- syscall.SIGHUP
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	stderr := &lineWriter{lines: make(chan string, 16)}
+	done := make(chan error, 1)
+	go func() {
+		done <- serveRelay(ctx, listenAddr, upstream.URL, tokensDir, relayNotify{}, hup, stderr)
+	}()
+
+	var sawStart, sawReload bool
+	var logBuf []string
+	timeout := time.After(5 * time.Second)
+	for !(sawStart && sawReload) {
+		select {
+		case line := <-stderr.lines:
+			logBuf = append(logBuf, line)
+			if strings.Contains(line, "keyring relay on ") {
+				sawStart = true
+			}
+			if strings.Contains(line, "reloaded: 1 roles") {
+				sawReload = true
+			}
+		case err := <-done:
+			t.Fatalf("serveRelay exited early (%v) before start+reload; stderr=%q", err, strings.Join(logBuf, "\n"))
+		case <-timeout:
+			cancel()
+			t.Fatalf("timed out waiting for start+reload; stderr=%q", strings.Join(logBuf, "\n"))
+		}
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("serveRelay returned error on shutdown: %v; stderr=%q", err, strings.Join(logBuf, "\n"))
 	}
 }

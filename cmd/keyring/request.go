@@ -21,6 +21,8 @@ import (
 	"github.com/gitmoot/keyring/internal/server"
 )
 
+const relayReloadHint = "reload the relay so it uses it (systemctl reload keyring-relay, or docker kill -s HUP <container>; open streams stay up)"
+
 // fileRequest asks the keyring for full access to services for role, and
 // with newService proposes a service to add. With tokensDir (a new agent),
 // the role's token is made there if it is missing, and only its SHA-256 is
@@ -61,7 +63,7 @@ func fileRequest(upstream, role string, services, projects []string, newService 
 			return err
 		}
 		if created {
-			fmt.Fprintf(stderr, "made %s; reload the relay so it uses it (systemctl reload keyring-relay; open streams stay up)\n", filepath.Join(tokensDir, role+".token"))
+			fmt.Fprintf(stderr, "made %s; %s\n", filepath.Join(tokensDir, role+".token"), relayReloadHint)
 		}
 		body["fingerprint"] = sha
 	}
@@ -94,7 +96,7 @@ func fileRequest(upstream, role string, services, projects []string, newService 
 	if tokensDir != "" {
 		fmt.Fprintf(stdout, "token fingerprint (the dashboard shows it on the request): %s\n", sha)
 		if !created {
-			fmt.Fprintf(stdout, "using %s; reload the relay so it uses it (systemctl reload keyring-relay; open streams stay up)\n", filepath.Join(tokensDir, role+".token"))
+			fmt.Fprintf(stdout, "using %s; %s\n", filepath.Join(tokensDir, role+".token"), relayReloadHint)
 		}
 	}
 	asked := append([]string(nil), services...)
