@@ -142,8 +142,15 @@ func (h *Handler) accessToken(ctx context.Context, service string, svc policy.Se
 		c.mu.Unlock()
 
 		// The refresh outlives a caller that gives up: others may be waiting.
+		// Still cancel it if the server itself is draining so shutdown stays bounded.
 		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), oauthTimeout)
+		stopDrain := context.AfterFunc(ctx, func() {
+			if isDrainCut(ctx) {
+				cancel()
+			}
+		})
 		token, newRefresh, lifetime, err := h.fetchAccessToken(fetchCtx, cfg, refresh, secret)
+		stopDrain()
 		cancel()
 
 		activeRefresh := refresh
@@ -168,7 +175,9 @@ func (h *Handler) accessToken(ctx context.Context, service string, svc policy.Se
 		c.mu.Lock()
 		now = h.now()
 		if err != nil {
-			e.token, e.rotatedRefresh, e.err, e.retryAt = "", "", err, now.Add(oauthRetry)
+			if !isDrainCut(ctx) {
+				e.token, e.rotatedRefresh, e.err, e.retryAt = "", "", err, now.Add(oauthRetry)
+			}
 		} else {
 			refreshAt := now.Add(lifetime - min(oauthEarly, lifetime/2))
 			e.token, e.rotatedRefresh, e.err, e.refreshAt = token, activeRefresh, nil, refreshAt

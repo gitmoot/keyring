@@ -260,7 +260,7 @@ func (a activeWriter) Write(p []byte) (int, error) {
 // openKeyedSocket opens the WebSocket to the service, accepts the caller's,
 // and passes frames between them. A failure before the service answered is
 // not charged.
-func (h *Handler) openKeyedSocket(w http.ResponseWriter, r *http.Request, svc policy.Service, key, rest string, header http.Header, forms [][]byte, role, service string, access policy.Access, day string, rec *auditRecord, fail func(int, string)) {
+func (h *Handler) openKeyedSocket(w http.ResponseWriter, r *http.Request, svc policy.Service, key, rest string, header http.Header, forms [][]byte, role, service string, access policy.Access, day string, rec *auditRecord, fail func(int, string), abort *bool) {
 	nonce := make([]byte, 16)
 	_, _ = rand.Read(nonce)
 	secKey := base64.StdEncoding.EncodeToString(nonce)
@@ -290,6 +290,11 @@ func (h *Handler) openKeyedSocket(w http.ResponseWriter, r *http.Request, svc po
 	}
 	resp, err := h.clientFor(svc).Do(out)
 	if err != nil {
+		if isDrainCut(r.Context()) {
+			rec.Note = drainCutNote
+			*abort = true
+			return
+		}
 		h.refund(role, service, access.DailyRequests, day)
 		if errors.Is(err, errTLSPin) {
 			fail(http.StatusBadGateway, "upstream certificate does not match the pinned certificate")
@@ -342,11 +347,12 @@ func (h *Handler) openKeyedSocket(w http.ResponseWriter, r *http.Request, svc po
 	// stream is out of step, so no Close frame follows it.
 	var mu sync.Mutex
 	var shut, cut bool
+	var closing atomic.Bool
 	var up, down, lastActive atomic.Int64
 	writeClient := func(f wsFrame) error {
 		mu.Lock()
 		defer mu.Unlock()
-		if shut || cut {
+		if shut || cut || closing.Load() {
 			return io.ErrClosedPipe
 		}
 		b := encodeWSFrame(f.fin, f.op, f.payload, false)
@@ -436,6 +442,11 @@ wait:
 		}
 	}
 	upstream.Close()
+	// Stop new client writes and shorten any blocked write before taking the
+	// writer lock, so a client that stopped reading cannot stall close for
+	// wsWriteTimeout.
+	closing.Store(true)
+	_ = client.SetWriteDeadline(time.Now().Add(wsCloseTimeout))
 	mu.Lock()
 	shut = true
 	if !serviceClosed.Load() && !cut {

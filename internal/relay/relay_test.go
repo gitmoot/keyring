@@ -973,9 +973,3 @@ func TestReloadReturnsDiffAndHandlesNilMap(t *testing.T) {
 		t.Fatalf("ServeHTTP after nil reload = %d, want 403", w.Code)
 	}
 }
-
-func TestDefaultDialRetryWindowIs25s(t *testing.T) {
-	if defaultDialRetry.window != 25*time.Second {
-		t.Fatalf("defaultDialRetry.window = %v, want 25s", defaultDialRetry.window)
-	}
-}

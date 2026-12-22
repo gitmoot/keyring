@@ -179,22 +179,19 @@ func private(path string, info os.FileInfo, open os.FileMode, fix string) error 
 	return nil
 }
 
-const (
-	dialRetryWindow  = 25 * time.Second
-	dialRetryInitial = 100 * time.Millisecond
-	dialRetryMaxWait = 500 * time.Millisecond
-)
-
 type dialRetry struct {
 	window  time.Duration // max total wait on ECONNREFUSED
 	initial time.Duration // starting pause
 	maxWait time.Duration // pause cap
 }
 
+// defaultDialRetry controls how long the relay retries ECONNREFUSED on a
+// bodyless call. window must exceed the keyring's worst-case drain
+// (see cmd/keyring/drain.go).
 var defaultDialRetry = dialRetry{
-	window:  dialRetryWindow,
-	initial: dialRetryInitial,
-	maxWait: dialRetryMaxWait,
+	window:  25 * time.Second,
+	initial: 100 * time.Millisecond,
+	maxWait: 500 * time.Millisecond,
 }
 
 // dialRetryDoneKey carries the caller's Done channel on requests that may wait
