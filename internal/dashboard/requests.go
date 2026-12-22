@@ -64,8 +64,6 @@ func requestNotice(q url.Values) string {
 	}
 	if q.Get("key") == "waiting" {
 		left = append(left, "The new service works once you add its key on the Keys page or the agent stores it with keyring store-key.")
-	} else if q.Get("key") == "waiting-owner" {
-		left = append(left, "The new service works once you add its key on the Keys page.")
 	}
 	if len(left) == 0 {
 		return requestNotices["approved"]
@@ -330,7 +328,6 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 		role.Projects[p] = fullAccess()
 	}
 	waiting := false
-	waitingOwnerOnly := false
 	if s := req.NewService; s != nil {
 		if s.IsR2() {
 			role.Access[s.Name] = r2Access()
@@ -496,9 +493,6 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 				if key, waiting, msg = b.proposedKey(r, s, keys, *next); msg != "" {
 					return errRefused
 				}
-				if waiting && s.IsR2() {
-					waitingOwnerOnly = true
-				}
 				if next.Services == nil {
 					next.Services = map[string]policy.Service{}
 				}
@@ -541,11 +535,7 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 		done.Set("seal", "skipped")
 	}
 	if waiting {
-		if waitingOwnerOnly {
-			done.Set("key", "waiting-owner")
-		} else {
-			done.Set("key", "waiting")
-		}
+		done.Set("key", "waiting")
 	}
 	http.Redirect(w, r, "/access?"+done.Encode(), http.StatusSeeOther)
 }

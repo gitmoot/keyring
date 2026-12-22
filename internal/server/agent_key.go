@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/gitmoot/keyring/internal/policy"
+	"github.com/gitmoot/keyring/internal/r2"
 	"github.com/gitmoot/keyring/internal/store"
 )
 
@@ -96,10 +97,11 @@ func agentCanStoreKey(cfg *policy.Config, keys map[string]string, roleName strin
 	}
 	res.Key = svc.Key
 
-	// Only plain bearer, header, or query services with a single primary key
-	// (no extra_headers; policy.Service.validate already guarantees a valid
-	// non-empty Key, empty GoogleAccount, and nil OAuth2 for these auth kinds).
-	if svc.Auth != policy.AuthBearer && svc.Auth != policy.AuthHeader && svc.Auth != policy.AuthQuery {
+	// Only plain bearer, header, query, or r2-temp-credentials services with a
+	// single primary key (no extra_headers; policy.Service.validate already
+	// guarantees a valid non-empty Key, empty GoogleAccount, and nil OAuth2
+	// for these auth kinds).
+	if svc.Auth != policy.AuthBearer && svc.Auth != policy.AuthHeader && svc.Auth != policy.AuthQuery && svc.Auth != policy.AuthR2TempCredentials {
 		return res, &AgentKeyRefusal{Status: http.StatusForbidden, Note: "this service does not accept an agent-supplied key; the owner must add it"}
 	}
 	if len(svc.ExtraHeaders) > 0 {
@@ -174,6 +176,11 @@ func ValidateAgentKeyStore(cfg *policy.Config, keys map[string]string, token, se
 	normalized, err := ValidateAgentKeyValue(value)
 	if err != nil {
 		return res, "", err
+	}
+	if cfg.Services[service].Auth == policy.AuthR2TempCredentials {
+		if _, _, ok := r2.ParseParentKey(normalized); !ok {
+			return res, "", &AgentKeyRefusal{Status: http.StatusBadRequest, Note: "R2 parent key must be " + r2.ParentKeyFormatMessage}
+		}
 	}
 	return res, normalized, nil
 }

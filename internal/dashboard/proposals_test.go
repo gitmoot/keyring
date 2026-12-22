@@ -668,7 +668,7 @@ func TestR2ProposalEndToEnd(t *testing.T) {
 	}
 }
 
-func TestR2ProposalWaitingKeyStoreKeyRefusedAndKeyPageValidation(t *testing.T) {
+func TestR2ProposalWaitingKeyAndKeyPageValidation(t *testing.T) {
 	e := newEnv(t)
 	payload := `{"role":"phobos","services":[],"new_service":{"name":"r2-ro","auth":"r2-temp-credentials","r2":{"account_id":"` + r2TestAccount + `","bucket":"ro-bucket","prefix":"logs/","permission":"object-read-only","ttl_seconds":300}}}`
 	if w := e.fileRequestHTTP(payload); w.Code != http.StatusAccepted {
@@ -677,16 +677,21 @@ func TestR2ProposalWaitingKeyStoreKeyRefusedAndKeyPageValidation(t *testing.T) {
 	pending, _ := e.backend.Requests.Pending()
 	req := pending[0]
 
-	// Read-only wording on card.
+	// Read-only wording and agent store-key notice on card.
 	page := e.request("GET", "/access", nil).Body.String()
 	for _, want := range []string{
 		"Gives out S3 credentials for up to 5 minutes at a time.",
 		"Can: read and list only.",
 		"Object Read Only",
+		"Leave the value empty and phobos can store it once",
+		"handles the long-lived bucket key one time",
 	} {
 		if !strings.Contains(page, want) {
 			t.Errorf("read-only R2 card missing %q:\n%s", want, page)
 		}
+	}
+	if strings.Contains(page, "the agent cannot store this key") {
+		t.Errorf("R2 card still says agent cannot store this key")
 	}
 
 	// Approve leaving key value empty for later.
@@ -694,27 +699,17 @@ func TestR2ProposalWaitingKeyStoreKeyRefusedAndKeyPageValidation(t *testing.T) {
 		"key":     {newKeyChoice},
 		"new_key": {"R2_RO_KEY"},
 	})
-	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/access?done=approved&key=waiting-owner" {
+	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/access?done=approved&key=waiting" {
 		t.Fatalf("approve waiting: %d loc=%q body=%s", w.Code, w.Header().Get("Location"), w.Body.String())
 	}
-	noticePage := e.request("GET", "/access?done=approved&key=waiting-owner", nil).Body.String()
-	if !strings.Contains(noticePage, "add its key on the Keys page") || strings.Contains(noticePage, "store-key") {
+	noticePage := e.request("GET", "/access?done=approved&key=waiting", nil).Body.String()
+	if !strings.Contains(noticePage, "add its key on the Keys page or the agent stores it with keyring store-key") {
 		t.Fatalf("waiting notice wrong: %s", noticePage)
 	}
 
 	// Mint before key is stored gives clear 503.
 	if mint := e.callR2Mint("r2-ro", token); mint.Code != http.StatusServiceUnavailable {
 		t.Fatalf("mint before key stored: got %d, want 503 (%s)", mint.Code, mint.Body.String())
-	}
-
-	// store-key stays refused (403) for R2 services.
-	skReq := httptest.NewRequest(http.MethodPost, "/_keyring/services/r2-ro/key", strings.NewReader(r2TestKeyVal))
-	skReq.RemoteAddr = "127.0.0.1:12345"
-	skReq.Header.Set("X-Keyring-Token", token)
-	skW := httptest.NewRecorder()
-	e.proxy.ServeHTTP(skW, skReq)
-	if skW.Code != http.StatusForbidden {
-		t.Fatalf("store-key on R2 service: got %d, want 403 (%s)", skW.Code, skW.Body.String())
 	}
 
 	// Adding malformed key via POST /keys is refused with format message and never echoed.
