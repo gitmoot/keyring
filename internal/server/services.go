@@ -46,6 +46,12 @@ type ServiceEntry struct {
 	// Pool holds per-value health for a granted key-pool service, in pool
 	// order. Never shown for non-granted services.
 	Pool []PoolMember `json:"pool,omitempty"`
+	// KeyMissing is true when the service has no stored key and the calling
+	// role may store one itself via StoreKey.
+	KeyMissing bool `json:"key_missing,omitempty"`
+	// StoreKey is the CLI command for the calling role to store the initial
+	// key when KeyMissing is true.
+	StoreKey string `json:"store_key,omitempty"`
 }
 
 // ServiceSettings is the non-secret configuration of a listed service.
@@ -189,6 +195,12 @@ func (h *Handler) listServices(w http.ResponseWriter, r *http.Request, snap *sna
 						usage = h.poolUsageByServiceKey(now)
 					}
 					e.Pool = h.servicePoolHealth(name, svc, members, snap, now, usage)
+				}
+				if h.saveAgentKey != nil {
+					if _, err := agentCanStoreKey(cfg, snap.keys, rec.Role, *role, name, now); err == nil {
+						e.KeyMissing = true
+						e.StoreKey = "keyring store-key --role " + rec.Role + " --service " + name
+					}
 				}
 			}
 			if !e.Granted || !svc.KeyPool {

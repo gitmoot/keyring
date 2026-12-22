@@ -57,7 +57,7 @@ func requestNotice(q url.Values) string {
 		left = append(left, "Seal services were not granted: a request never gives seal ops. Open the agent's grant for each seal service on this page and tick the ops it needs.")
 	}
 	if q.Get("key") == "waiting" {
-		left = append(left, "The new service works once you add its key on the Keys page.")
+		left = append(left, "The new service works once you add its key on the Keys page or the agent stores it with keyring store-key.")
 	}
 	if len(left) == 0 {
 		return requestNotices["approved"]

@@ -1,10 +1,34 @@
 package server
 
 import (
+	"errors"
 	"sort"
+	"strings"
 
 	"github.com/gitmoot/keyring/internal/policy"
 )
+
+var (
+	// ErrKeyValueEmpty is returned by NormalizeKeyValue when the trimmed value is empty.
+	ErrKeyValueEmpty = errors.New("value is empty")
+	// ErrKeyValueControl is returned by NormalizeKeyValue when the trimmed value
+	// contains a line break or control character that cannot go in an HTTP header.
+	ErrKeyValueControl = errors.New("value contains a line break or control character")
+)
+
+// NormalizeKeyValue trims surrounding ASCII spaces, tabs, CR and LF and checks
+// that the result is non-empty and header-safe. Shared by the dashboard's
+// pasted-value check and the agent key store route.
+func NormalizeKeyValue(raw string) (string, error) {
+	v := strings.Trim(raw, " \t\r\n")
+	if v == "" {
+		return "", ErrKeyValueEmpty
+	}
+	if !HeaderSafe(v) {
+		return "", ErrKeyValueControl
+	}
+	return v, nil
+}
 
 // HeaderSafe reports whether value can be sent as an HTTP header value: no
 // byte below space except tab, and no DEL (RFC 9110 5.5). Net/http refuses to

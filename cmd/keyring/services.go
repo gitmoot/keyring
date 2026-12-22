@@ -107,6 +107,13 @@ func listServices(relayURL, upstream, role, search string, details, asJSON bool,
 		if err := tw.Flush(); err != nil {
 			return err
 		}
+		for _, s := range answer.Services {
+			if s.KeyMissing && s.StoreKey != "" {
+				if _, err := fmt.Fprintf(stdout, "\nKey missing for %s; store it with: %s\n", s.Name, s.StoreKey); err != nil {
+					return err
+				}
+			}
+		}
 	}
 	if answer.Ask != "" {
 		if _, err := fmt.Fprintln(stdout, "\n"+strings.ToUpper(answer.Ask[:1])+answer.Ask[1:]); err != nil {
@@ -143,6 +150,11 @@ func writeServiceDetails(w io.Writer, role string, s server.ServiceEntry) error 
 	}
 	if _, err := fmt.Fprintln(w, header); err != nil {
 		return err
+	}
+	if s.KeyMissing && s.StoreKey != "" {
+		if _, err := fmt.Fprintf(w, "  key missing: store it with: %s\n", s.StoreKey); err != nil {
+			return err
+		}
 	}
 	if st := s.Settings; st != nil {
 		if parts := formatSettings(st); len(parts) > 0 {

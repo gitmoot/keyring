@@ -5,8 +5,10 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gitmoot/keyring/internal/policy"
+	"github.com/gitmoot/keyring/internal/server"
 	"github.com/gitmoot/keyring/internal/store"
 )
 
@@ -204,5 +206,48 @@ func TestValueLinkOpensItsKey(t *testing.T) {
 	addModal(e)
 	if w := e.request("GET", "/keys/MODAL.id", nil); w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/keys/MODAL" {
 		t.Fatalf("/keys/MODAL.id: %d %s", w.Code, w.Header().Get("Location"))
+	}
+}
+
+// F2: dashboard checkValue and agent-key validation trim surrounding spaces,
+// tabs, CR and LF identically via the shared normalizer.
+func TestCheckValueMatchesAgentKeyNormalization(t *testing.T) {
+	raw := " \t sk-shared-trim-123 \t\r\n"
+	dashVal, err := checkValue(raw)
+	if err != nil {
+		t.Fatalf("checkValue: %v", err)
+	}
+	agentVal, err := server.ValidateAgentKeyValue(raw)
+	if err != nil {
+		t.Fatalf("ValidateAgentKeyValue: %v", err)
+	}
+	if dashVal != "sk-shared-trim-123" || agentVal != dashVal {
+		t.Fatalf("dash=%q agent=%q, want both %q", dashVal, agentVal, "sk-shared-trim-123")
+	}
+}
+
+// F4: NoteAgentKeyChange records AddedBy under the key's base name so the key
+// page shows "Stored by" for a KEY.part key.
+func TestNoteAgentKeyChangePartShownOnKeyPage(t *testing.T) {
+	e := newEnv(t)
+	if err := store.Set(e.backend.StorePath, "MODAL.id", "sk-part-stored-by-agent"); err != nil {
+		t.Fatal(err)
+	}
+	if err := NoteAgentKeyChange(e.backend.MetaPath, "MODAL.id", "phobos", time.Now()); err != nil {
+		t.Fatalf("NoteAgentKeyChange: %v", err)
+	}
+	meta, err := readMeta(e.backend.MetaPath)
+	if err != nil {
+		t.Fatalf("readMeta: %v", err)
+	}
+	if meta["MODAL"].AddedBy != "phobos" {
+		t.Fatalf("meta[MODAL].AddedBy = %q, want phobos (meta=%+v)", meta["MODAL"].AddedBy, meta)
+	}
+	if _, wrong := meta["MODAL.id"]; wrong {
+		t.Fatalf("meta should not be keyed under MODAL.id: %+v", meta)
+	}
+	keyPage := e.request("GET", "/keys/MODAL", nil).Body.String()
+	if !strings.Contains(keyPage, "Stored by") || !strings.Contains(keyPage, "phobos") {
+		t.Fatalf("key page for MODAL missing Stored by phobos:\n%s", keyPage)
 	}
 }

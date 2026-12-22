@@ -143,6 +143,9 @@ type KeyMeta struct {
 	// LastNumber is the highest number a value of the key was named with;
 	// a value added without a name gets the next, so none is given twice.
 	LastNumber int `json:"last_number,omitempty"`
+	// AddedBy is the agent role that stored the initial value of this key
+	// via POST /_keyring/keys/<service>, cleared when replaced or deleted.
+	AddedBy string `json:"added_by,omitempty"`
 }
 
 // ValueNote is one value of a key in its list: its value name (the part of
@@ -544,6 +547,26 @@ func writeMeta(path string, meta map[string]KeyMeta) error {
 		return err
 	}
 	return fileutil.WriteAtomic(path, append(raw, '\n'), 0o600)
+}
+
+// NoteAgentKeyChange records in the key notes at metaPath that role stored
+// the value of key name via POST /_keyring/keys/<service>. Key notes are
+// indexed by the key's base name (the name the key page reads). Callers hold
+// the lock the dashboard's changes use.
+func NoteAgentKeyChange(metaPath, name, role string, now time.Time) error {
+	base, _ := store.SplitPart(name)
+	meta, err := readMeta(metaPath)
+	if err != nil {
+		return err
+	}
+	at := now.UTC()
+	m := meta[base].renewed(at)
+	if m.CreatedAt == nil {
+		m.CreatedAt = &at
+	}
+	m.AddedBy = role
+	meta[base] = m
+	return writeMeta(metaPath, meta)
 }
 
 // NoteKeyChange records in the key notes at metaPath that a key was set or
@@ -1147,12 +1170,12 @@ var errValueControl = errors.New("the value has a line break or control characte
 // checkValue trims whitespace around a pasted value and refuses a value with
 // a line break or control character inside it (#109).
 func checkValue(raw string) (string, error) {
-	v := strings.Trim(raw, " \t\r\n")
-	if v == "" {
+	v, err := server.NormalizeKeyValue(raw)
+	if err != nil {
+		if errors.Is(err, server.ErrKeyValueControl) {
+			return "", errValueControl
+		}
 		return "", errors.New("paste the key value")
-	}
-	if !server.HeaderSafe(v) {
-		return "", errValueControl
 	}
 	if strings.Contains(v, seal.Prefix) {
 		return "", errSealPasted
@@ -2107,6 +2130,7 @@ func (b *Backend) testKey(w http.ResponseWriter, r *http.Request, sid string) {
 	m.LeakedAt, m.UpdatedAt, m.CreatedAt = meta[name].LeakedAt, meta[name].UpdatedAt, meta[name].CreatedAt
 	m.Kind, m.Fingerprint = meta[name].Kind, meta[name].Fingerprint
 	m.Values, m.LastNumber = meta[name].Values, meta[name].LastNumber
+	m.AddedBy = meta[name].AddedBy
 	meta[name] = m
 	err = b.saveMeta(meta)
 	if err != nil {
