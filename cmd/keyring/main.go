@@ -69,6 +69,9 @@ const usage = `Usage:
                                              the role may use them and how; --details adds settings and
                                              pool health); without --role, --upstream URL lists what a
                                              new agent may ask for
+  keyring store-key --role NAME --service S [--relay http://127.0.0.1:7700]
+                                             store the initial API key for an empty service the role
+                                             was approved for (write-only; value from stdin only)
   keyring relay --listen 127.0.0.1:7700 --upstream URL --tokens DIR
         [--notify-listen IP:PORT --notify-allow IP [--notify-allow IP ...] --notify-token-file FILE [--gram-command PATH]]
                                              on the agent machine: forward /<role>/<service>/... to the keyring;
@@ -266,6 +269,12 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return 2
 		}
 		err = listServices(*relayURL, *upstream, *role, *search, *details, *asJSON, stdout)
+	case "store-key":
+		if fs.NArg() != 0 || *role == "" || len(services) != 1 {
+			fmt.Fprintln(stderr, "keyring store-key: pass --role NAME and one --service NAME; the value is read from stdin, never from arguments")
+			return 2
+		}
+		err = storeAgentKeyCLI(*relayURL, *role, services[0], stdin, stdout, stderr)
 	case "relay":
 		if *upstream == "" || *tokensDir == "" || fs.NArg() != 0 {
 			fmt.Fprintln(stderr, "keyring relay: --upstream and --tokens are required")
@@ -411,6 +420,7 @@ func serve(configPath, storePath string, stderr io.Writer) error {
 	}
 	keysWriter := storeKeys{path: storePath, metaPath: metaPath, mu: changes, proxy: handler}
 	handler.SetOAuthRefreshSaver(keysWriter.RotateRefreshToken)
+	handler.SetAgentKeySaver(keysWriter.StoreAgentKey)
 	var consentSrv *consent.Server
 	var links dashboardpkg.LinkMaker
 	if cfg.Consent != nil {

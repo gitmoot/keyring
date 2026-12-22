@@ -136,6 +136,34 @@ func (k storeKeys) RotateRefreshToken(service, keyName string, expected policy.O
 	return true, nil
 }
 
+// StoreAgentKey persists an agent-supplied key value for an empty, eligible
+// service under the shared change lock and CommitStore fence. Every
+// precondition (caller, grant, service kind, key sharing, other roles,
+// emptiness, and stored-key checks) is checked against the live config and
+// store map inside CommitStore.
+func (k storeKeys) StoreAgentKey(token, service, value string, now time.Time) (server.AgentKeyCheck, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	var res server.AgentKeyCheck
+	err := dashboardpkg.CommitStore(k.proxy, k.path, dashboardpkg.StoreChange{Edit: func(cfg *policy.Config, keys map[string]string) error {
+		var checkErr error
+		res, checkErr = server.ValidateAgentKeyStore(cfg, keys, token, service, value, now)
+		if checkErr != nil {
+			return checkErr
+		}
+		keys[res.Key] = value
+		if err := k.proxy.CheckStoredKeyChange(cfg.AccessList, keys); err != nil {
+			return &server.AgentKeyRefusal{Status: http.StatusBadRequest, Note: err.Error()}
+		}
+		return nil
+	}})
+	if err != nil {
+		return res, err
+	}
+	_ = dashboardpkg.NoteAgentKeyChange(k.metaPath, res.Key, res.Role, now)
+	return res, nil
+}
+
 // startConsent serves consent links when the rules turn them on: the pages
 // on consent.listen and the API on consent.api_listen. It returns the
 // servers to close, none when consent is off.

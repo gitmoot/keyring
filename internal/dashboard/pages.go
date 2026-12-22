@@ -146,6 +146,7 @@ First failure: {{.FirstFailure.UTC.Format "2006-01-02T15:04:05Z"}}; last failure
 <div class="card"><dl>
 {{if .Row.Parts}}<dt>Values</dt><dd>{{range .Row.Parts}}<span class="chip mono">{{.Name}}</span>{{with .Label}} · {{.}}{{end}} {{if .HasValue}}<span class="masked">••••••••</span>{{else}}<span class="mute">none stored</span>{{end}}{{if .Pooled}} <span class="pill {{.PoolClass}}">{{.PoolStatus}}</span> <span class="mute">{{.CallsToday}} today · {{.CallsWeek}} in 7 days{{if .FailuresToday}} · {{.FailuresToday}} refused today{{end}}{{with .LastUsed}} · last {{.}}{{end}}</span>{{end}}<br>{{end}}<span class="mute">never shown</span>{{if and (gt (len .Row.Parts) 0) (index .Row.Parts 0).Pooled}}<br><span class="hint">Key pool: each call uses the first value in this list that is not set aside; a value the provider refuses (bad key, no credit, rate limit) is set aside for a while and the call goes out again with the next.</span>{{end}}</dd>
 {{else}}<dt>Value</dt><dd>{{if .Row.HasValue}}<span class="masked">••••••••</span>{{with .Row.Label}} · {{.}}{{end}} <span class="mute">never shown</span>{{else}}none stored{{end}}</dd>{{end}}
+{{with .Meta.AddedBy}}<dt>Stored by</dt><dd>agent <a class="chip" href="/agents/{{.}}">{{.}}</a>{{with $.Meta.UpdatedAt}} · {{.Format "2006-01-02 15:04"}} UTC{{end}} <span class="mute">(write-only)</span></dd>{{end}}
 {{with .Meta.Kind}}<dt>File</dt><dd>{{.}}{{with $.Meta.Fingerprint}} · <code>{{.}}</code>{{end}}</dd>{{end}}
 {{with .Bitcoin}}<dt>Bitcoin key</dt><dd>{{.Kind}} · {{.Networks}}{{with .Fingerprint}} · fingerprint <code>{{.}}</code>{{end}} · <span class="mute">never shown</span></dd>{{end}}
 <dt>Services</dt><dd>{{range .Row.Services}}<a class="chip" href="/services/{{.}}">{{.}}</a>{{else}}<span class="mute">not connected yet</span>{{end}}</dd>
@@ -277,9 +278,9 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 <p>Calls go to <code>{{.Base}}</code>; the key is sent as {{.SentAs}}.</p>
 {{if .Plain}}<p class="warnbox">This address is not HTTPS: the key would cross the network unencrypted.</p>{{end}}
 {{if index $.Taken $rq.ID}}<p class="warnbox">A service named {{.Name}} exists now, so this proposal cannot be approved: decline it.</p>{{end}}
-<div class="two"><label>Key it sends (to {{.Base}})<select name="key"><option value="{{$.NewKeyChoice}}" selected>A new key, added later</option>{{range index $.KeyMenu $rq.ID}}<option value="{{.}}">{{.}}</option>{{end}}</select></label>
+<div class="two"><label>Key it sends (to {{.Base}})<select name="key"><option value="{{$.NewKeyChoice}}" selected>A new key, added later (by you or the agent)</option>{{range index $.KeyMenu $rq.ID}}<option value="{{.}}">{{.}}</option>{{end}}</select></label>
 <label>Name of the new key<input name="new_key" value="{{index $.KeySuggest $rq.ID}}" autocomplete="off" spellcheck="false" autocapitalize="none"></label></div>
-<p class="hint">Pick an existing key only if it belongs to this server: it is sent there on every call.</p>{{end}}{{end}}
+<p class="hint">Leaving a new key empty lets {{$rq.Role}} add the key itself once (write-only: it can never read or replace it), or you can add it on the Keys page. Pick an existing key only if it belongs to this server: it is sent there on every call.</p>{{end}}{{end}}
 {{if .Projects}}<p>Full access to the whole project{{if gt (len .Projects) 1}}s{{end}} {{range $i, $p := .Projects}}{{if $i}}, {{end}}<a class="chip" href="/projects/{{$p}}">{{$p}}</a>{{end}}, services added later included</p>
 <p class="hint">To give less, decline and use "Give an agent access" on the project page instead.</p>{{end}}
 {{with .Note}}<p class="mute">“{{.}}”</p>{{end}}

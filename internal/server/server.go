@@ -87,6 +87,9 @@ type Handler struct {
 	// Set before serving: persists a rotated OAuth2 refresh token through
 	// the single store-writer lock and fence.
 	saveRefreshToken func(service, keyName string, expected policy.OAuth2, oldToken, newToken string) (bool, error)
+	// Set before serving: persists an agent-supplied key for an empty service
+	// through the single store-writer lock and fence.
+	saveAgentKey AgentKeySaver
 
 	auditMu   sync.Mutex
 	workspace workspace.Boundary // fixed before serving in container mode
@@ -482,6 +485,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == ServicesPath {
 		h.listServices(w, r, snap, addr.String(), start)
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, KeysPrefix) {
+		h.storeAgentKey(w, r, snap, addr.String(), start)
 		return
 	}
 	rec := auditRecord{Time: start.UTC().Format(time.RFC3339), Source: addr.String(), Method: r.Method}
