@@ -30,7 +30,8 @@ func pipeUpgrade(w http.ResponseWriter, resp *http.Response) {
 	hj, canHijack := w.(http.Hijacker)
 	if !ok || !canHijack {
 		resp.Body.Close()
-		http.Error(w, "relay: cannot pass the WebSocket on", http.StatusBadGateway)
+		w.Header().Set(SentHeader, SentMaybe)
+		http.Error(w, "relay: cannot pass the WebSocket on; the call may have been sent, so check before you retry anything that costs money or changes data", http.StatusBadGateway)
 		return
 	}
 	defer upstream.Close()
@@ -44,7 +45,7 @@ func pipeUpgrade(w http.ResponseWriter, resp *http.Response) {
 	var head strings.Builder
 	head.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n")
 	for name, values := range resp.Header {
-		if hopByHopHeader(name) {
+		if hopByHopHeader(name) || strings.EqualFold(name, SentHeader) {
 			continue
 		}
 		for _, v := range values {

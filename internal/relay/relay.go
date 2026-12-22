@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -29,7 +30,13 @@ import (
 const (
 	// TokenHeader must match the keyring's server.TokenHeader.
 	TokenHeader = "X-Keyring-Token"
-	HealthPath  = "/_relay/health"
+	// SentHeader is set on relay-made 502 answers for proxied calls:
+	// "no" when no attempt ever began writing the request, or "maybe"
+	// when a request may have been sent to the keyring.
+	SentHeader = "X-Keyring-Relay-Sent"
+	SentNo     = "no"
+	SentMaybe  = "maybe"
+	HealthPath = "/_relay/health"
 	// keyringHealth is the keyring's own health path.
 	keyringHealth = "/_keyring/health"
 )
@@ -319,6 +326,12 @@ func (rl *Relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.ContentLength == 0 {
 		outCtx = context.WithValue(outCtx, dialRetryDoneKey{}, r.Context().Done())
 	}
+	var wrote atomic.Bool
+	outCtx = httptrace.WithClientTrace(outCtx, &httptrace.ClientTrace{
+		WroteHeaderField: func(string, []string) { wrote.Store(true) },
+		WroteHeaders:     func() { wrote.Store(true) },
+		WroteRequest:     func(httptrace.WroteRequestInfo) { wrote.Store(true) },
+	})
 	out, err := http.NewRequestWithContext(outCtx, r.Method, target.String(), r.Body)
 	if err != nil {
 		http.Error(w, "relay: bad request", http.StatusBadRequest)
@@ -333,6 +346,7 @@ func (rl *Relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	for _, name := range hopByHop {
 		out.Header.Del(name)
 	}
+	out.Header.Del(SentHeader)
 	out.Header.Set(TokenHeader, token)
 	out.ContentLength = r.ContentLength
 	// A WebSocket goes on to the keyring, which decides whether the
@@ -347,7 +361,13 @@ func (rl *Relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if r.Context().Err() != nil {
 			return // the caller went away
 		}
-		http.Error(w, "relay: keyring unreachable at "+rl.upstream.Host+"; calls never fall back to local keys", http.StatusBadGateway)
+		if wrote.Load() {
+			w.Header().Set(SentHeader, SentMaybe)
+			http.Error(w, "relay: the connection to the keyring at "+rl.upstream.Host+" broke; the call may have been sent, so check before you retry anything that costs money or changes data", http.StatusBadGateway)
+		} else {
+			w.Header().Set(SentHeader, SentNo)
+			http.Error(w, "relay: keyring unreachable at "+rl.upstream.Host+"; the call was not sent, so it is safe to retry; calls never fall back to local keys", http.StatusBadGateway)
+		}
 		return
 	}
 	if upgrade && resp.StatusCode == http.StatusSwitchingProtocols {
@@ -364,16 +384,18 @@ func (rl *Relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var err error
 		whole, err = io.ReadAll(io.LimitReader(resp.Body, framing.HTTP10AnswerLimit+1))
 		if err != nil {
-			http.Error(w, "relay: the keyring's answer broke off", http.StatusBadGateway)
+			w.Header().Set(SentHeader, SentMaybe)
+			http.Error(w, "relay: the keyring's answer broke off; the call may have been sent, so check before you retry anything that costs money or changes data", http.StatusBadGateway)
 			return
 		}
 		if len(whole) > framing.HTTP10AnswerLimit {
-			http.Error(w, "relay: answer too large for an HTTP/1.0 caller", http.StatusBadGateway)
+			w.Header().Set(SentHeader, SentMaybe)
+			http.Error(w, "relay: answer too large for an HTTP/1.0 caller; the call may have been sent, so check before you retry anything that costs money or changes data", http.StatusBadGateway)
 			return
 		}
 	}
 	for name, values := range resp.Header {
-		if hopByHopHeader(name) {
+		if hopByHopHeader(name) || strings.EqualFold(name, SentHeader) {
 			continue
 		}
 		for _, v := range values {
