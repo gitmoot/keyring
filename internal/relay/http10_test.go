@@ -46,8 +46,8 @@ func TestRelayGivesHTTP10CallerWholeAnswerOrA502(t *testing.T) {
 		}
 		return resp, string(body)
 	}
-	if resp, body := get("messages/cut"); resp.StatusCode != http.StatusBadGateway || strings.Contains(body, "content_block_delta") {
-		t.Fatalf("cut stream to an HTTP/1.0 caller: %d %q", resp.StatusCode, body)
+	if resp, body := get("messages/cut"); resp.StatusCode != http.StatusBadGateway || strings.Contains(body, "content_block_delta") || resp.Header.Get(SentHeader) != SentMaybe {
+		t.Fatalf("cut stream to an HTTP/1.0 caller: %d %s=%q %q", resp.StatusCode, SentHeader, resp.Header.Get(SentHeader), body)
 	}
 	if resp, body := get("messages"); resp.StatusCode != 200 || resp.ContentLength != int64(len(body)) || !strings.HasSuffix(body, "message_stop\n\n") {
 		t.Fatalf("complete answer to an HTTP/1.0 caller: %d len %d %q", resp.StatusCode, resp.ContentLength, body)
