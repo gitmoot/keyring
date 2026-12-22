@@ -78,9 +78,14 @@ func readAgentKeyStdin(stdin io.Reader, stderr io.Writer, service string) (strin
 			return readHidden(bufio.NewReader(stdin), stdin, stderr, "key value for "+service+" (not shown): ")
 		}
 	}
-	raw, err := io.ReadAll(io.LimitReader(stdin, server.AgentKeyMaxBytes+4))
+	// Input that does not fit is refused, never cut: trimming a cut value
+	// could bring it under the limit and store a shortened key.
+	raw, err := io.ReadAll(io.LimitReader(stdin, server.AgentKeyBodyLimit+1))
 	if err != nil {
 		return "", fmt.Errorf("reading stdin: %w", err)
+	}
+	if len(raw) > server.AgentKeyBodyLimit {
+		return "", errors.New("the value on stdin is too large")
 	}
 	if len(raw) == 0 {
 		return "", errors.New("no value on stdin")

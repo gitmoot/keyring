@@ -970,6 +970,26 @@ func TestAgentKeyF1ContentTypeAndBrowserHeaders(t *testing.T) {
 	})
 }
 
+func TestValidateAgentKeyValueRefusesAlteredAndSealValues(t *testing.T) {
+	for name, body := range map[string]string{
+		"lone surrogate escape": `{"value":"sk-lone-\ud800-x"}`,
+		"malformed seal key":    `{"value":"keyring-seal-v1:not-a-key"}`,
+		"embedded seal prefix":  `{"value":"x keyring-seal-v1:not-a-key"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			v, err := decodeAgentKeyRequest(httptest.NewRecorder(), io.NopCloser(strings.NewReader(body)))
+			var refusal *AgentKeyRefusal
+			if !errors.As(err, &refusal) || refusal.Status != http.StatusBadRequest {
+				t.Fatalf("got value %q, err %v; want a 400 refusal", v, err)
+			}
+		})
+	}
+	v, err := decodeAgentKeyRequest(httptest.NewRecorder(), io.NopCloser(strings.NewReader(`{"value":"sk-\u0061\ud83d\ude00"}`)))
+	if err != nil || v != "sk-a😀" {
+		t.Fatalf("valid escapes: got %q, %v", v, err)
+	}
+}
+
 func TestAgentKeyF2NormalizationAndInvalidUTF8(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)

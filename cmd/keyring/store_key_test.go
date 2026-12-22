@@ -445,6 +445,32 @@ func TestStoreKeyF1ThroughRealRelay(t *testing.T) {
 	}
 }
 
+func TestStoreKeyCLINeverSendsACutValue(t *testing.T) {
+	var sent []string
+	relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		sent = append(sent, string(body))
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, `{"service":"demo-api","key":"DEMO_KEY"}`)
+	}))
+	defer relaySrv.Close()
+	store := func(input string) int {
+		var stdout, stderr bytes.Buffer
+		return run([]string{"store-key", "--role", "worker", "--service", "demo-api", "--relay", relaySrv.URL}, strings.NewReader(input), &stdout, &stderr)
+	}
+	for _, spaces := range []int{0, 4, 200, server.AgentKeyBodyLimit} {
+		for _, size := range []int{server.AgentKeyMaxBytes + 1, server.AgentKeyMaxBytes + 500, 3 * server.AgentKeyBodyLimit} {
+			if code := store(strings.Repeat(" ", spaces) + strings.Repeat("k", size)); code == 0 || len(sent) != 0 {
+				t.Fatalf("%d spaces + %d byte key: exit %d, %d requests sent; want a refusal and none", spaces, size, code, len(sent))
+			}
+		}
+	}
+	key := strings.Repeat("k", server.AgentKeyMaxBytes)
+	if code := store("    " + key + "\n"); code != 0 || len(sent) != 1 || !strings.Contains(sent[0], `"`+key+`"`) {
+		t.Fatalf("largest allowed key: exit %d, %d requests; want it sent whole", code, len(sent))
+	}
+}
+
 func TestStoreKeyCLIF2InvalidUTF8AndTrimming(t *testing.T) {
 	t.Run("CLI refuses invalid UTF-8 before sending", func(t *testing.T) {
 		called := false
