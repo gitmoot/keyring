@@ -11,7 +11,6 @@ import (
 
 	"github.com/gitmoot/keyring/internal/bitcoin"
 	"github.com/gitmoot/keyring/internal/policy"
-	"github.com/gitmoot/keyring/internal/r2"
 	"github.com/gitmoot/keyring/internal/requests"
 	"github.com/gitmoot/keyring/internal/seal"
 	"github.com/gitmoot/keyring/internal/server"
@@ -96,7 +95,7 @@ func keyFits(access policy.AccessList, notifyToken string, keys map[string]strin
 		return false
 	}
 	if svc.IsR2() {
-		if _, _, ok := r2.ParseParentKey(value); !ok {
+		if r2KeyFormatProblem(value) != "" {
 			return false
 		}
 	} else if svc.Auth != policy.AuthQuery && !server.HeaderSafe(value) || bitcoin.IsKey(value) || seal.IsKey(value) {
@@ -133,8 +132,8 @@ func (b *Backend) proposedKey(r *http.Request, svc *requests.NewService, keys ma
 					if err := access.CheckKeySharing(svc.Name, svc.Service(choice), notifyToken); err != nil {
 						return "", false, "key " + choice + " cannot be shared with another service: pick an unused R2 key or create a new key."
 					}
-					if _, _, ok := r2.ParseParentKey(value); !ok {
-						return "", false, "key " + choice + " is not in ACCESS_KEY_ID:SECRET_ACCESS_KEY format: pick an unused R2 key or create a new key."
+					if msg := r2KeyFormatProblem(value); msg != "" {
+						return "", false, msg
 					}
 				}
 				return "", false, "pick an unused R2 key in ACCESS_KEY_ID:SECRET_ACCESS_KEY format, or name a new key."
@@ -424,8 +423,8 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 			refuse(r2KeyFormatMessage)
 			return
 		}
-		if _, _, ok := r2.ParseParentKey(val); !ok {
-			refuse(r2KeyFormatMessage)
+		if msg := r2KeyFormatProblem(val); msg != "" {
+			refuse(msg)
 			return
 		}
 		keyName := strings.TrimSpace(r.PostFormValue("new_key"))

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/gitmoot/keyring/internal/policy"
+	"github.com/gitmoot/keyring/internal/r2"
 )
 
 var (
@@ -231,7 +232,7 @@ func TestFileTellsBitcoinProposalNetworksApart(t *testing.T) {
 
 func TestCheckProposedR2Services(t *testing.T) {
 	acct := "0123456789abcdef0123456789abcdef"
-	validR2 := &policy.R2{
+	validR2 := &r2.Config{
 		AccountID:    acct,
 		Bucket:       "my-bucket",
 		Prefix:       "workspace/",
@@ -241,7 +242,7 @@ func TestCheckProposedR2Services(t *testing.T) {
 	}
 	propose := func(n NewService) Request { return Request{Role: "phobos", NewService: &n} }
 
-	for name, r2cfg := range map[string]*policy.R2{
+	for name, r2cfg := range map[string]*r2.Config{
 		"read-write eu":     validR2,
 		"read-only default": {AccountID: acct, Bucket: "my-bucket", Prefix: "ro/", Permission: "object-read-only"},
 		"fedramp 300s":      {AccountID: acct, Bucket: "my-bucket", Prefix: "sub/dir/", Permission: "object-read-only", TTLSeconds: 300, Jurisdiction: "fedramp"},
@@ -253,16 +254,16 @@ func TestCheckProposedR2Services(t *testing.T) {
 
 	bad := map[string]NewService{
 		"nil r2":            {Name: "r2-x", Auth: "r2-temp-credentials"},
-		"bad account":       {Name: "r2-x", Auth: "r2-temp-credentials", R2: &policy.R2{AccountID: "nothex", Bucket: "my-bucket", Prefix: "a/", Permission: "object-read-only"}},
-		"bad bucket":        {Name: "r2-x", Auth: "r2-temp-credentials", R2: &policy.R2{AccountID: acct, Bucket: "UPPER", Prefix: "a/", Permission: "object-read-only"}},
-		"empty prefix":      {Name: "r2-x", Auth: "r2-temp-credentials", R2: &policy.R2{AccountID: acct, Bucket: "my-bucket", Prefix: "", Permission: "object-read-only"}},
-		"root prefix":       {Name: "r2-x", Auth: "r2-temp-credentials", R2: &policy.R2{AccountID: acct, Bucket: "my-bucket", Prefix: "/", Permission: "object-read-only"}},
-		"traversal prefix":  {Name: "r2-x", Auth: "r2-temp-credentials", R2: &policy.R2{AccountID: acct, Bucket: "my-bucket", Prefix: "a/../b/", Permission: "object-read-only"}},
-		"no trailing slash": {Name: "r2-x", Auth: "r2-temp-credentials", R2: &policy.R2{AccountID: acct, Bucket: "my-bucket", Prefix: "workspace", Permission: "object-read-only"}},
-		"admin permission":  {Name: "r2-x", Auth: "r2-temp-credentials", R2: &policy.R2{AccountID: acct, Bucket: "my-bucket", Prefix: "a/", Permission: "admin-read-write"}},
-		"ttl too low":       {Name: "r2-x", Auth: "r2-temp-credentials", R2: &policy.R2{AccountID: acct, Bucket: "my-bucket", Prefix: "a/", Permission: "object-read-only", TTLSeconds: 30}},
-		"ttl too high":      {Name: "r2-x", Auth: "r2-temp-credentials", R2: &policy.R2{AccountID: acct, Bucket: "my-bucket", Prefix: "a/", Permission: "object-read-only", TTLSeconds: 901}},
-		"bad jurisdiction":  {Name: "r2-x", Auth: "r2-temp-credentials", R2: &policy.R2{AccountID: acct, Bucket: "my-bucket", Prefix: "a/", Permission: "object-read-only", Jurisdiction: "mars"}},
+		"bad account":       {Name: "r2-x", Auth: "r2-temp-credentials", R2: &r2.Config{AccountID: "nothex", Bucket: "my-bucket", Prefix: "a/", Permission: "object-read-only"}},
+		"bad bucket":        {Name: "r2-x", Auth: "r2-temp-credentials", R2: &r2.Config{AccountID: acct, Bucket: "UPPER", Prefix: "a/", Permission: "object-read-only"}},
+		"empty prefix":      {Name: "r2-x", Auth: "r2-temp-credentials", R2: &r2.Config{AccountID: acct, Bucket: "my-bucket", Prefix: "", Permission: "object-read-only"}},
+		"root prefix":       {Name: "r2-x", Auth: "r2-temp-credentials", R2: &r2.Config{AccountID: acct, Bucket: "my-bucket", Prefix: "/", Permission: "object-read-only"}},
+		"traversal prefix":  {Name: "r2-x", Auth: "r2-temp-credentials", R2: &r2.Config{AccountID: acct, Bucket: "my-bucket", Prefix: "a/../b/", Permission: "object-read-only"}},
+		"no trailing slash": {Name: "r2-x", Auth: "r2-temp-credentials", R2: &r2.Config{AccountID: acct, Bucket: "my-bucket", Prefix: "workspace", Permission: "object-read-only"}},
+		"admin permission":  {Name: "r2-x", Auth: "r2-temp-credentials", R2: &r2.Config{AccountID: acct, Bucket: "my-bucket", Prefix: "a/", Permission: "admin-read-write"}},
+		"ttl too low":       {Name: "r2-x", Auth: "r2-temp-credentials", R2: &r2.Config{AccountID: acct, Bucket: "my-bucket", Prefix: "a/", Permission: "object-read-only", TTLSeconds: 30}},
+		"ttl too high":      {Name: "r2-x", Auth: "r2-temp-credentials", R2: &r2.Config{AccountID: acct, Bucket: "my-bucket", Prefix: "a/", Permission: "object-read-only", TTLSeconds: 901}},
+		"bad jurisdiction":  {Name: "r2-x", Auth: "r2-temp-credentials", R2: &r2.Config{AccountID: acct, Bucket: "my-bucket", Prefix: "a/", Permission: "object-read-only", Jurisdiction: "mars"}},
 		"base with r2":      {Name: "r2-x", Auth: "r2-temp-credentials", Base: "https://api.example.com", R2: validR2},
 		"header with r2":    {Name: "r2-x", Auth: "r2-temp-credentials", Header: "X-Key", R2: validR2},
 		"param with r2":     {Name: "r2-x", Auth: "r2-temp-credentials", Param: "k", R2: validR2},
@@ -291,7 +292,7 @@ func TestFileTellsR2ProposalsApart(t *testing.T) {
 			NewService: &NewService{
 				Name: "r2-work",
 				Auth: "r2-temp-credentials",
-				R2: &policy.R2{
+				R2: &r2.Config{
 					AccountID:  acct,
 					Bucket:     "my-bucket",
 					Prefix:     prefix,
@@ -340,9 +341,9 @@ func TestAcceptedProposalsAlwaysValidate(t *testing.T) {
 	pick := func(xs ...string) string { return xs[rng.IntN(len(xs))] }
 	accepted := 0
 	for i := 0; i < 600; i++ {
-		var r2cfg *policy.R2
+		var r2cfg *r2.Config
 		if rng.IntN(3) == 0 {
-			r2cfg = &policy.R2{
+			r2cfg = &r2.Config{
 				AccountID:    pick("0123456789abcdef0123456789abcdef", "bad", ""),
 				Bucket:       pick("my-bucket", "a", "BAD", ""),
 				Prefix:       pick("work/", "a/b/", "/", "../x/", "no-slash", ""),

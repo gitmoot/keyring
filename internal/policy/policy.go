@@ -471,7 +471,7 @@ type Service struct {
 	Bitcoin *Bitcoin `json:"bitcoin,omitempty"`
 	// R2 fixes the account, bucket, prefix, permission, lifetime and
 	// jurisdiction of an r2-temp-credentials service (#287).
-	R2 *R2 `json:"r2,omitempty"`
+	R2 *r2.Config `json:"r2,omitempty"`
 	// APNs fixes the public identity of an APNs auth key (auth apns).
 	APNs *APNs `json:"apns,omitempty"`
 	// ForwardRole sends the calling role's name upstream in RoleHeader, so
@@ -564,57 +564,6 @@ type Bitcoin struct {
 // Rules checks the settings and returns them ready for signing.
 func (b *Bitcoin) Rules() (*bitcoin.Rules, error) {
 	return bitcoin.NewRules(b.Network, b.Paths, b.Script, b.Sighash)
-}
-
-// R2 fixes the scope and lifetime of an r2-temp-credentials service (#287).
-// The caller chooses nothing: every minted credential is locked to AccountID,
-// Bucket, Prefix, Permission, Jurisdiction and at most TTLSeconds (default 900).
-type R2 struct {
-	AccountID    string `json:"account_id"`
-	Bucket       string `json:"bucket"`
-	Prefix       string `json:"prefix"`
-	Permission   string `json:"permission"`
-	TTLSeconds   int    `json:"ttl_seconds,omitempty"`
-	Jurisdiction string `json:"jurisdiction,omitempty"`
-}
-
-// Config converts R2 policy settings to an r2.Config.
-func (r *R2) Config() r2.Config {
-	if r == nil {
-		return r2.Config{}
-	}
-	return r2.Config{
-		AccountID:    r.AccountID,
-		Bucket:       r.Bucket,
-		Prefix:       r.Prefix,
-		Permission:   r.Permission,
-		TTLSeconds:   r.TTLSeconds,
-		Jurisdiction: r.Jurisdiction,
-	}
-}
-
-// EffectiveTTL returns the credential lifetime in seconds (default 900).
-func (r *R2) EffectiveTTL() int {
-	if r == nil {
-		return r2.DefaultTTLSeconds
-	}
-	return r2.EffectiveTTL(r.TTLSeconds)
-}
-
-// Endpoint returns the R2 S3 HTTPS endpoint URL for this service.
-func (r *R2) Endpoint() string {
-	if r == nil {
-		return ""
-	}
-	return r2.EndpointURL(r.AccountID, r.Jurisdiction)
-}
-
-// Equal reports whether a and b hold identical R2 settings.
-func (a *R2) Equal(b *R2) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
 }
 
 // Mainnet Bitcoin signing (owner, 2026-11-26; #187 phase 2). Every grant on
@@ -1871,7 +1820,7 @@ func (s *Service) validate() error {
 			if s.AppleAds != nil || s.AppStoreConnect != nil || s.SignInWithApple != nil || s.Minisign != nil || s.Bitcoin != nil || s.APNs != nil || s.EgressProxy != nil || s.R2 == nil {
 				return errors.New("r2-temp-credentials requires only r2 settings")
 			}
-			if err := r2.ValidateConfig(s.R2.Config()); err != nil {
+			if err := r2.ValidateConfig(*s.R2); err != nil {
 				return fmt.Errorf("r2: %w", err)
 			}
 		}

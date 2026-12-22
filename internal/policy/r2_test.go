@@ -3,6 +3,8 @@ package policy
 import (
 	"strings"
 	"testing"
+
+	"github.com/gitmoot/keyring/internal/r2"
 )
 
 func r2Config() *Config {
@@ -10,7 +12,7 @@ func r2Config() *Config {
 	cfg.Services["r2-workspace"] = Service{
 		Key:  "R2_WORKSPACE",
 		Auth: AuthR2TempCredentials,
-		R2: &R2{
+		R2: &r2.Config{
 			AccountID:    "0123456789abcdef0123456789abcdef",
 			Bucket:       "my-bucket",
 			Prefix:       "workspace/",
@@ -179,7 +181,7 @@ func TestValidateR2Service(t *testing.T) {
 func TestCheckProposedServiceR2(t *testing.T) {
 	valid := Service{
 		Auth: AuthR2TempCredentials,
-		R2: &R2{
+		R2: &r2.Config{
 			AccountID:    "0123456789abcdef0123456789abcdef",
 			Bucket:       "my-bucket",
 			Prefix:       "workspace/",
@@ -197,12 +199,12 @@ func TestCheckProposedServiceR2(t *testing.T) {
 		"header set":       {Auth: AuthR2TempCredentials, Header: "X-Key", R2: valid.R2},
 		"param set":        {Auth: AuthR2TempCredentials, Param: "k", R2: valid.R2},
 		"scheme set":       {Auth: AuthR2TempCredentials, Scheme: "Token", R2: valid.R2},
-		"bad account":      {Auth: AuthR2TempCredentials, R2: &R2{AccountID: "bad", Bucket: "my-bucket", Prefix: "a/", Permission: "object-read-only"}},
-		"bad bucket":       {Auth: AuthR2TempCredentials, R2: &R2{AccountID: "0123456789abcdef0123456789abcdef", Bucket: "BAD", Prefix: "a/", Permission: "object-read-only"}},
-		"empty prefix":     {Auth: AuthR2TempCredentials, R2: &R2{AccountID: "0123456789abcdef0123456789abcdef", Bucket: "my-bucket", Prefix: "", Permission: "object-read-only"}},
-		"admin permission": {Auth: AuthR2TempCredentials, R2: &R2{AccountID: "0123456789abcdef0123456789abcdef", Bucket: "my-bucket", Prefix: "a/", Permission: "admin-read-write"}},
-		"ttl too high":     {Auth: AuthR2TempCredentials, R2: &R2{AccountID: "0123456789abcdef0123456789abcdef", Bucket: "my-bucket", Prefix: "a/", Permission: "object-read-only", TTLSeconds: 901}},
-		"bad jurisdiction": {Auth: AuthR2TempCredentials, R2: &R2{AccountID: "0123456789abcdef0123456789abcdef", Bucket: "my-bucket", Prefix: "a/", Permission: "object-read-only", Jurisdiction: "us"}},
+		"bad account":      {Auth: AuthR2TempCredentials, R2: &r2.Config{AccountID: "bad", Bucket: "my-bucket", Prefix: "a/", Permission: "object-read-only"}},
+		"bad bucket":       {Auth: AuthR2TempCredentials, R2: &r2.Config{AccountID: "0123456789abcdef0123456789abcdef", Bucket: "BAD", Prefix: "a/", Permission: "object-read-only"}},
+		"empty prefix":     {Auth: AuthR2TempCredentials, R2: &r2.Config{AccountID: "0123456789abcdef0123456789abcdef", Bucket: "my-bucket", Prefix: "", Permission: "object-read-only"}},
+		"admin permission": {Auth: AuthR2TempCredentials, R2: &r2.Config{AccountID: "0123456789abcdef0123456789abcdef", Bucket: "my-bucket", Prefix: "a/", Permission: "admin-read-write"}},
+		"ttl too high":     {Auth: AuthR2TempCredentials, R2: &r2.Config{AccountID: "0123456789abcdef0123456789abcdef", Bucket: "my-bucket", Prefix: "a/", Permission: "object-read-only", TTLSeconds: 901}},
+		"bad jurisdiction": {Auth: AuthR2TempCredentials, R2: &r2.Config{AccountID: "0123456789abcdef0123456789abcdef", Bucket: "my-bucket", Prefix: "a/", Permission: "object-read-only", Jurisdiction: "us"}},
 	}
 	for name, svc := range bad {
 		if err := CheckProposedService("r2-workspace", svc); err == nil {

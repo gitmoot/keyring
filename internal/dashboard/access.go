@@ -668,8 +668,13 @@ func (b *Backend) saveAndApplyChecked(next policy.AccessList, check func(next *p
 func (b *Backend) saveChecked(next policy.AccessList, name string) (string, error) {
 	var msg string
 	err := b.saveAndApplyChecked(next, func(_ *policy.AccessList, keys map[string]string) error {
-		if next.Services[name].Auth == policy.AuthBitcoinPSBTSign {
+		switch svc := next.Services[name]; svc.Auth {
+		case policy.AuthBitcoinPSBTSign:
 			if msg = bitcoinKeyProblem(next, name, keys); msg != "" {
+				return errRefused
+			}
+		case policy.AuthR2TempCredentials:
+			if msg = r2KeyFormatProblem(keys[svc.Key]); msg != "" {
 				return errRefused
 			}
 		}

@@ -584,8 +584,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		service, rest, ok = signService, "/"+op, true
 		signingAuth, sealOp = policy.AuthAESGCMSeal, op
 	}
-	if signService, action := r2Route(r.URL.Path); signService != "" && signingAuth == "" {
-		service, rest, ok = signService, "/"+action, true
+	if signService, r2OK := r2Route(r.URL.Path); r2OK && signingAuth == "" {
+		service, rest, ok = signService, "/"+r2CredentialsAction, true
 		signingAuth = policy.AuthR2TempCredentials
 	}
 	signing := signingAuth != ""

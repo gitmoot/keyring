@@ -799,7 +799,7 @@ func TestR2ProposalEscapesHostileValuesAndEnforcesAgentBoundaries(t *testing.T) 
 		NewService: &requests.NewService{
 			Name: "r2-long",
 			Auth: policy.AuthR2TempCredentials,
-			R2: &policy.R2{
+			R2: &r2.Config{
 				AccountID:  r2TestAccount,
 				Bucket:     "my-bucket",
 				Prefix:     longPrefix,
@@ -824,5 +824,40 @@ func TestR2ProposalEscapesHostileValuesAndEnforcesAgentBoundaries(t *testing.T) 
 	e.backend.Admin.ServeHTTP(unauthW, req)
 	if unauthW.Code == http.StatusSeeOther && strings.Contains(unauthW.Header().Get("Location"), "done=approved") {
 		t.Fatal("unauthenticated caller approved request")
+	}
+}
+
+func TestR2ApproveExistingMalformedKeyRefused(t *testing.T) {
+	e := newEnv(t)
+	badVal := "malformed-existing-r2-secret-777"
+	if err := store.Set(e.backend.StorePath, "MALFORMED_R2", badVal); err != nil {
+		t.Fatal(err)
+	}
+	payload := `{"role":"phobos","services":[],"new_service":{"name":"r2-existing-bad","auth":"r2-temp-credentials","r2":{"account_id":"` + r2TestAccount + `","bucket":"my-bucket","prefix":"workspace/","permission":"object-read-only"}}}`
+	if w := e.fileRequestHTTP(payload); w.Code != http.StatusAccepted {
+		t.Fatalf("file R2 request: %d %s", w.Code, w.Body.String())
+	}
+	pending, err := e.backend.Requests.Pending()
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("pending = %+v, err = %v", pending, err)
+	}
+	beforeAccess, _ := os.ReadFile(e.proxy.Config().AccessFile)
+
+	w := e.approve(pending[0], url.Values{"key": {"MALFORMED_R2"}})
+	if w.Code != http.StatusConflict {
+		t.Fatalf("approve with existing malformed key: got %d, want 409 (%s)", w.Code, w.Body.String())
+	}
+	body := w.Body.String()
+	if !strings.Contains(body, "The value is not ACCESS_KEY_ID:SECRET_ACCESS_KEY") || !strings.Contains(body, "so it was not saved.") {
+		t.Fatalf("refusal missing shared R2 format message: %s", body)
+	}
+	if strings.Contains(body, badVal) || strings.Contains(e.audit.String(), badVal) {
+		t.Fatal("malformed existing key value was echoed in response or audit")
+	}
+	if afterAccess, _ := os.ReadFile(e.proxy.Config().AccessFile); !bytes.Equal(beforeAccess, afterAccess) {
+		t.Fatal("refused approval changed access file")
+	}
+	if _, exists := e.proxy.Config().Services["r2-existing-bad"]; exists {
+		t.Fatal("refused approval added service")
 	}
 }

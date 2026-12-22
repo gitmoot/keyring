@@ -94,7 +94,7 @@ type NewService struct {
 	Param   string     `json:"param,omitempty"`
 	Scheme  string     `json:"scheme,omitempty"`
 	Network string     `json:"network,omitempty"`
-	R2      *policy.R2 `json:"r2,omitempty"`
+	R2      *r2.Config `json:"r2,omitempty"`
 }
 
 // IsBitcoin reports whether this proposes a test-network Bitcoin signing service.
@@ -184,7 +184,7 @@ func (n NewService) Service(key string) policy.Service {
 		}
 	}
 	if n.IsR2() {
-		var r2Copy *policy.R2
+		var r2Copy *r2.Config
 		if n.R2 != nil {
 			c := *n.R2
 			r2Copy = &c
@@ -398,5 +398,5 @@ func sameNewService(a, b *NewService) bool {
 		a.Param == b.Param &&
 		a.Scheme == b.Scheme &&
 		a.Network == b.Network &&
-		a.R2.Equal(b.R2)
+		(a.R2 == b.R2 || (a.R2 != nil && b.R2 != nil && *a.R2 == *b.R2))
 }

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/gitmoot/keyring/internal/policy"
+	"github.com/gitmoot/keyring/internal/r2"
 	"github.com/gitmoot/keyring/internal/store"
 )
 
@@ -70,7 +71,7 @@ type serviceForm struct {
 	Bitcoin *policy.Bitcoin
 	// R2: an r2-temp-credentials service's account, bucket, prefix, permission,
 	// lifetime and jurisdiction (#287).
-	R2 *policy.R2
+	R2 *r2.Config
 }
 
 func formOf(name string, svc policy.Service) serviceForm {
@@ -354,8 +355,6 @@ func (b *Backend) saveService(w http.ResponseWriter, r *http.Request, sid string
 	}
 	if pasted {
 		updated.R2 = f.R2
-	} else if cur.Auth == policy.AuthR2TempCredentials {
-		updated.R2 = cur.R2
 	}
 	if cur.BitcoinMainnet() != updated.BitcoinMainnet() {
 		// Grants given on one side of mainnet never carry over to the
@@ -467,7 +466,7 @@ func changedFields(old, now policy.Service) []string {
 		{"websocket", old.WebSocket != now.WebSocket},
 		{"extra_headers", !maps.Equal(old.ExtraHeaders, now.ExtraHeaders)},
 		{"oauth2", !old.OAuth2.Equal(now.OAuth2)},
-		{"r2", !old.R2.Equal(now.R2)},
+		{"r2", old.R2 != now.R2 && (old.R2 == nil || now.R2 == nil || *old.R2 != *now.R2)},
 	} {
 		if c.diff {
 			changed = append(changed, c.name)

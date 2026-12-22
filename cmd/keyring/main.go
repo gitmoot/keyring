@@ -27,6 +27,7 @@ import (
 	"github.com/gitmoot/keyring/internal/consent"
 	dashboardpkg "github.com/gitmoot/keyring/internal/dashboard"
 	"github.com/gitmoot/keyring/internal/policy"
+	"github.com/gitmoot/keyring/internal/r2"
 	"github.com/gitmoot/keyring/internal/relay"
 	"github.com/gitmoot/keyring/internal/requests"
 	"github.com/gitmoot/keyring/internal/server"
@@ -271,7 +272,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			}
 		})
 		if r2FlagSet {
-			proposal.R2 = &policy.R2{
+			proposal.R2 = &r2.Config{
 				AccountID:    *r2Account,
 				Bucket:       *r2Bucket,
 				Prefix:       *r2Prefix,
