@@ -20,8 +20,8 @@ import (
 
 // storeAgentKeyCLI reads a key value from stdin (never from arguments or
 // flags) and POSTs it to /<role>/_keyring/keys/<service> through the relay.
-// On a terminal, echo is turned off; on a pipe, at most one trailing newline
-// is trimmed. Neither output nor errors ever contain the value.
+// On a terminal, echo is turned off; on a pipe, surrounding spaces, tabs and
+// line breaks are trimmed. Neither output nor errors ever contain the value.
 func storeAgentKeyCLI(relayURL, role, service string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if role == "" || service == "" {
 		return errors.New("pass --role NAME and --service NAME")

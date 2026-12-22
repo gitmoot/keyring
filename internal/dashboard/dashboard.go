@@ -550,20 +550,22 @@ func writeMeta(path string, meta map[string]KeyMeta) error {
 }
 
 // NoteAgentKeyChange records in the key notes at metaPath that role stored
-// the initial value of key name via POST /_keyring/keys/<service>. Callers
-// hold the lock the dashboard's changes use.
+// the value of key name via POST /_keyring/keys/<service>. Key notes are
+// indexed by the key's base name (the name the key page reads). Callers hold
+// the lock the dashboard's changes use.
 func NoteAgentKeyChange(metaPath, name, role string, now time.Time) error {
+	base, _ := store.SplitPart(name)
 	meta, err := readMeta(metaPath)
 	if err != nil {
 		return err
 	}
 	at := now.UTC()
-	m := meta[name].renewed(at)
+	m := meta[base].renewed(at)
 	if m.CreatedAt == nil {
 		m.CreatedAt = &at
 	}
 	m.AddedBy = role
-	meta[name] = m
+	meta[base] = m
 	return writeMeta(metaPath, meta)
 }
 
@@ -1168,12 +1170,12 @@ var errValueControl = errors.New("the value has a line break or control characte
 // checkValue trims whitespace around a pasted value and refuses a value with
 // a line break or control character inside it (#109).
 func checkValue(raw string) (string, error) {
-	v := strings.Trim(raw, " \t\r\n")
-	if v == "" {
+	v, err := server.NormalizeKeyValue(raw)
+	if err != nil {
+		if errors.Is(err, server.ErrKeyValueControl) {
+			return "", errValueControl
+		}
 		return "", errors.New("paste the key value")
-	}
-	if !server.HeaderSafe(v) {
-		return "", errValueControl
 	}
 	if strings.Contains(v, seal.Prefix) {
 		return "", errSealPasted

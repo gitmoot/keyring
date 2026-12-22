@@ -1,12 +1,15 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
+	"mime"
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gitmoot/keyring/internal/policy"
 	"github.com/gitmoot/keyring/internal/store"
@@ -28,6 +31,9 @@ type AgentKeyCheck struct {
 	Role    string
 	Project string
 	Key     string
+	// NoteErr is non-empty when the key value was stored but the dashboard
+	// "stored by" note could not be saved.
+	NoteErr string
 }
 
 // AgentKeyRefusal is a safe, secret-free HTTP refusal returned by
@@ -52,28 +58,21 @@ func (h *Handler) SetAgentKeySaver(fn AgentKeySaver) {
 	h.saveAgentKey = fn
 }
 
-// trimOneTrailingNewline strips at most one trailing LF or CRLF.
-func trimOneTrailingNewline(s string) string {
-	if strings.HasSuffix(s, "\r\n") {
-		return s[:len(s)-2]
-	}
-	return strings.TrimSuffix(s, "\n")
-}
-
-// ValidateAgentKeyValue trims one trailing newline and checks that the value
-// is non-empty, within AgentKeyMaxBytes, a legal HTTP header value, and not a
+// ValidateAgentKeyValue verifies raw is valid UTF-8, trims surrounding spaces,
+// tabs, CR and LF via NormalizeKeyValue, and checks that the value is
+// non-empty, within AgentKeyMaxBytes, a legal HTTP header value, and not a
 // refused Bitcoin or seal key. Returned errors never contain the value, its
 // length, or a prefix.
 func ValidateAgentKeyValue(raw string) (string, error) {
-	val := trimOneTrailingNewline(raw)
-	if val == "" {
-		return "", &AgentKeyRefusal{Status: http.StatusBadRequest, Note: "value is empty"}
+	if !utf8.ValidString(raw) {
+		return "", &AgentKeyRefusal{Status: http.StatusBadRequest, Note: "value must be valid UTF-8"}
+	}
+	val, err := NormalizeKeyValue(raw)
+	if err != nil {
+		return "", &AgentKeyRefusal{Status: http.StatusBadRequest, Note: err.Error()}
 	}
 	if len(val) > AgentKeyMaxBytes {
 		return "", &AgentKeyRefusal{Status: http.StatusRequestEntityTooLarge, Note: "value exceeds maximum size"}
-	}
-	if !HeaderSafe(val) {
-		return "", &AgentKeyRefusal{Status: http.StatusBadRequest, Note: "value contains a line break or control character"}
 	}
 	if err := policy.RefuseStoredKeys(val); err != nil {
 		return "", &AgentKeyRefusal{Status: http.StatusBadRequest, Note: err.Error()}
@@ -81,8 +80,8 @@ func ValidateAgentKeyValue(raw string) (string, error) {
 	return val, nil
 }
 
-// agentCanStoreKey checks whether roleName (with role) may store the initial
-// key for service against cfg and keys at now.
+// agentCanStoreKey checks whether roleName (with role) may store a key for
+// service against cfg and keys at now.
 func agentCanStoreKey(cfg *policy.Config, keys map[string]string, roleName string, role policy.Role, service string, now time.Time) (AgentKeyCheck, error) {
 	snap := &snapshot{config: cfg, keys: keys}
 	svc, _, status, note := snap.grant(roleName, role, service, now)
@@ -93,25 +92,27 @@ func agentCanStoreKey(cfg *policy.Config, keys map[string]string, roleName strin
 	res.Key = svc.Key
 
 	// Only plain bearer, header, or query services with a single primary key
-	// (no extra_headers, no Google/Workspace account, no OAuth2/signing/seal/
-	// egress/apns/bitfinex/gcloud).
+	// (no extra_headers; policy.Service.validate already guarantees a valid
+	// non-empty Key, empty GoogleAccount, and nil OAuth2 for these auth kinds).
 	if svc.Auth != policy.AuthBearer && svc.Auth != policy.AuthHeader && svc.Auth != policy.AuthQuery {
 		return res, &AgentKeyRefusal{Status: http.StatusForbidden, Note: "this service does not accept an agent-supplied key; the owner must add it"}
 	}
-	if len(svc.ExtraHeaders) > 0 || svc.GoogleAccount != "" || svc.OAuth2 != nil || svc.Key == "" || !store.ValidName(svc.Key) {
+	if len(svc.ExtraHeaders) > 0 {
 		return res, &AgentKeyRefusal{Status: http.StatusForbidden, Note: "this service does not accept an agent-supplied key; the owner must add it"}
 	}
 
 	base, _ := store.SplitPart(svc.Key)
+	sameKey := func(other string) bool {
+		b, _ := store.SplitPart(other)
+		return b == base
+	}
 
 	// Key must not be the notify token key or a default OAuth client secret.
-	if nk := cfg.NotifyTokenKey(); nk != "" {
-		if nb, _ := store.SplitPart(nk); nk == svc.Key || nb == base {
-			return res, &AgentKeyRefusal{Status: http.StatusForbidden, Note: "this key is reserved for signature notices; the owner must add it"}
-		}
+	if nk := cfg.NotifyTokenKey(); nk != "" && sameKey(nk) {
+		return res, &AgentKeyRefusal{Status: http.StatusForbidden, Note: "this key is reserved for signature notices; the owner must add it"}
 	}
 	for _, ck := range cfg.ClientSecretKeys() {
-		if cb, _ := store.SplitPart(ck); ck == svc.Key || cb == base {
+		if sameKey(ck) {
 			return res, &AgentKeyRefusal{Status: http.StatusForbidden, Note: "this key is shared with an OAuth client; the owner must add it"}
 		}
 	}
@@ -122,7 +123,7 @@ func agentCanStoreKey(cfg *policy.Config, keys map[string]string, roleName strin
 			continue
 		}
 		for _, k := range other.KeyNames() {
-			if kb, _ := store.SplitPart(k); k == svc.Key || kb == base {
+			if sameKey(k) {
 				return res, &AgentKeyRefusal{Status: http.StatusForbidden, Note: "this key is shared with another service; the owner must add it"}
 			}
 		}
@@ -143,7 +144,7 @@ func agentCanStoreKey(cfg *policy.Config, keys map[string]string, roleName strin
 		if v == "" {
 			continue
 		}
-		if kb, _ := store.SplitPart(k); k == svc.Key || kb == base {
+		if sameKey(k) {
 			return res, &AgentKeyRefusal{Status: http.StatusConflict, Note: "key already has a stored value; only the owner can replace it"}
 		}
 	}
@@ -153,34 +154,69 @@ func agentCanStoreKey(cfg *policy.Config, keys map[string]string, roleName strin
 
 // ValidateAgentKeyStore checks every precondition for storing value into
 // service on behalf of the caller identified by token against cfg and keys at
-// now. Intended to be called inside CommitStore under the change lock.
-func ValidateAgentKeyStore(cfg *policy.Config, keys map[string]string, token, service, value string, now time.Time) (AgentKeyCheck, error) {
+// now, returning the resolved metadata and the normalized value to store.
+// Intended to be called inside CommitStore under the change lock.
+func ValidateAgentKeyStore(cfg *policy.Config, keys map[string]string, token, service, value string, now time.Time) (AgentKeyCheck, string, error) {
 	snap := &snapshot{config: cfg, keys: keys}
 	roleName, role, status, note := snap.caller(token, now)
 	if status != 0 {
-		return AgentKeyCheck{Role: roleName}, &AgentKeyRefusal{Status: status, Note: note}
+		return AgentKeyCheck{Role: roleName}, "", &AgentKeyRefusal{Status: status, Note: note}
 	}
 	res, err := agentCanStoreKey(cfg, keys, roleName, role, service, now)
 	if err != nil {
-		return res, err
+		return res, "", err
 	}
-	if _, err := ValidateAgentKeyValue(value); err != nil {
-		return res, err
+	normalized, err := ValidateAgentKeyValue(value)
+	if err != nil {
+		return res, "", err
 	}
-	return res, nil
+	return res, normalized, nil
+}
+
+func checkAgentKeyHeaders(r *http.Request) (int, string) {
+	// Refuse browser cross-site / CORS / fetch requests: the CLI sends neither
+	// Origin nor Sec-Fetch-Site. The loopback relay forwards both headers.
+	if len(r.Header.Values("Origin")) > 0 {
+		return http.StatusForbidden, "requests with an Origin header are not allowed"
+	}
+	if sfs := r.Header.Values("Sec-Fetch-Site"); len(sfs) > 0 {
+		if len(sfs) != 1 || !strings.EqualFold(strings.TrimSpace(sfs[0]), "none") {
+			return http.StatusForbidden, "browser cross-site requests are not allowed"
+		}
+	}
+	// Require application/json so a web page cannot trigger a simple
+	// text/plain or form POST through the loopback relay.
+	ctVals := r.Header.Values("Content-Type")
+	if len(ctVals) != 1 {
+		return http.StatusUnsupportedMediaType, "Content-Type must be application/json"
+	}
+	mediaType, _, err := mime.ParseMediaType(ctVals[0])
+	if err != nil || mediaType != "application/json" {
+		return http.StatusUnsupportedMediaType, "Content-Type must be application/json"
+	}
+	return 0, ""
 }
 
 func decodeAgentKeyRequest(w http.ResponseWriter, body io.ReadCloser) (string, error) {
-	var req struct {
-		Value *string `json:"value"`
-	}
-	dec := json.NewDecoder(http.MaxBytesReader(w, body, AgentKeyBodyLimit))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil {
+	raw, err := io.ReadAll(http.MaxBytesReader(w, body, AgentKeyBodyLimit))
+	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			return "", &AgentKeyRefusal{Status: http.StatusRequestEntityTooLarge, Note: "request body too large"}
 		}
+		return "", &AgentKeyRefusal{Status: http.StatusBadRequest, Note: `invalid JSON body: expected {"value":"..."}`}
+	}
+	// Reject raw invalid UTF-8 before encoding/json can silently replace it
+	// with U+FFFD.
+	if !utf8.Valid(raw) {
+		return "", &AgentKeyRefusal{Status: http.StatusBadRequest, Note: "request body must be valid UTF-8"}
+	}
+	var req struct {
+		Value *string `json:"value"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
 		// Never echo decoder error text: it may include bytes from the body.
 		return "", &AgentKeyRefusal{Status: http.StatusBadRequest, Note: `invalid JSON body: expected {"value":"..."}`}
 	}
@@ -234,6 +270,11 @@ func (h *Handler) storeAgentKey(w http.ResponseWriter, r *http.Request, snap *sn
 		return
 	}
 
+	if hStatus, hNote := checkAgentKeyHeaders(r); hStatus != 0 {
+		fail(hStatus, hNote)
+		return
+	}
+
 	// Fast-fail on current snapshot before reading body; everything is
 	// re-checked under the change lock against the live config and store.
 	if check, err := agentCanStoreKey(snap.config, snap.keys, roleName, role, service, now); err != nil {
@@ -278,12 +319,24 @@ func (h *Handler) storeAgentKey(w http.ResponseWriter, r *http.Request, snap *sn
 			fail(ref.Status, ref.Note)
 			return
 		}
-		fail(http.StatusInternalServerError, "could not save key")
+		// Return a generic 500 to the agent, but record the store error in the
+		// audit log (store errors never include key values).
+		auditNote := "could not save key: " + err.Error()
+		if value != "" && strings.Contains(auditNote, value) {
+			auditNote = "could not save key"
+		}
+		rec.Status = http.StatusInternalServerError
+		rec.Note = auditNote
+		http.Error(w, http.StatusText(http.StatusInternalServerError)+": could not save key", http.StatusInternalServerError)
 		return
 	}
 
 	rec.Status = http.StatusCreated
-	rec.Note = "stored"
+	if res.NoteErr != "" {
+		rec.Note = `stored; "stored by" note could not be saved: ` + res.NoteErr
+	} else {
+		rec.Note = "stored"
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
 	_ = json.NewEncoder(w).Encode(map[string]string{

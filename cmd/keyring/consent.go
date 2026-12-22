@@ -139,19 +139,20 @@ func (k storeKeys) RotateRefreshToken(service, keyName string, expected policy.O
 // StoreAgentKey persists an agent-supplied key value for an empty, eligible
 // service under the shared change lock and CommitStore fence. Every
 // precondition (caller, grant, service kind, key sharing, other roles,
-// emptiness, and stored-key checks) is checked against the live config and
-// store map inside CommitStore.
+// emptiness, value normalization, and stored-key checks) is checked against
+// the live config and store map inside CommitStore.
 func (k storeKeys) StoreAgentKey(token, service, value string, now time.Time) (server.AgentKeyCheck, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	var res server.AgentKeyCheck
 	err := dashboardpkg.CommitStore(k.proxy, k.path, dashboardpkg.StoreChange{Edit: func(cfg *policy.Config, keys map[string]string) error {
+		var normalized string
 		var checkErr error
-		res, checkErr = server.ValidateAgentKeyStore(cfg, keys, token, service, value, now)
+		res, normalized, checkErr = server.ValidateAgentKeyStore(cfg, keys, token, service, value, now)
 		if checkErr != nil {
 			return checkErr
 		}
-		keys[res.Key] = value
+		keys[res.Key] = normalized
 		if err := k.proxy.CheckStoredKeyChange(cfg.AccessList, keys); err != nil {
 			return &server.AgentKeyRefusal{Status: http.StatusBadRequest, Note: err.Error()}
 		}
@@ -160,7 +161,9 @@ func (k storeKeys) StoreAgentKey(token, service, value string, now time.Time) (s
 	if err != nil {
 		return res, err
 	}
-	_ = dashboardpkg.NoteAgentKeyChange(k.metaPath, res.Key, res.Role, now)
+	if noteErr := dashboardpkg.NoteAgentKeyChange(k.metaPath, res.Key, res.Role, now); noteErr != nil {
+		res.NoteErr = noteErr.Error()
+	}
 	return res, nil
 }
 

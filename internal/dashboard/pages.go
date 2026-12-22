@@ -146,7 +146,7 @@ First failure: {{.FirstFailure.UTC.Format "2006-01-02T15:04:05Z"}}; last failure
 <div class="card"><dl>
 {{if .Row.Parts}}<dt>Values</dt><dd>{{range .Row.Parts}}<span class="chip mono">{{.Name}}</span>{{with .Label}} · {{.}}{{end}} {{if .HasValue}}<span class="masked">••••••••</span>{{else}}<span class="mute">none stored</span>{{end}}{{if .Pooled}} <span class="pill {{.PoolClass}}">{{.PoolStatus}}</span> <span class="mute">{{.CallsToday}} today · {{.CallsWeek}} in 7 days{{if .FailuresToday}} · {{.FailuresToday}} refused today{{end}}{{with .LastUsed}} · last {{.}}{{end}}</span>{{end}}<br>{{end}}<span class="mute">never shown</span>{{if and (gt (len .Row.Parts) 0) (index .Row.Parts 0).Pooled}}<br><span class="hint">Key pool: each call uses the first value in this list that is not set aside; a value the provider refuses (bad key, no credit, rate limit) is set aside for a while and the call goes out again with the next.</span>{{end}}</dd>
 {{else}}<dt>Value</dt><dd>{{if .Row.HasValue}}<span class="masked">••••••••</span>{{with .Row.Label}} · {{.}}{{end}} <span class="mute">never shown</span>{{else}}none stored{{end}}</dd>{{end}}
-{{with .Meta.AddedBy}}<dt>Stored by</dt><dd>agent <a class="chip" href="/agents/{{.}}">{{.}}</a>{{with $.Meta.UpdatedAt}} · {{.Format "2006-01-02 15:04"}} UTC{{end}} <span class="mute">(write-only)</span></dd>{{end}}
+{{with .Meta.AddedBy}}<dt>Stored by</dt><dd>agent <a class="chip" href="/agents/{{.}}">{{.}}</a>{{with $.Meta.UpdatedAt}} · {{.Format "2006-01-02 15:04"}} UTC{{end}} <span class="mute">(write-only: can store a key whenever it is empty, never read or replace it)</span></dd>{{end}}
 {{with .Meta.Kind}}<dt>File</dt><dd>{{.}}{{with $.Meta.Fingerprint}} · <code>{{.}}</code>{{end}}</dd>{{end}}
 {{with .Bitcoin}}<dt>Bitcoin key</dt><dd>{{.Kind}} · {{.Networks}}{{with .Fingerprint}} · fingerprint <code>{{.}}</code>{{end}} · <span class="mute">never shown</span></dd>{{end}}
 <dt>Services</dt><dd>{{range .Row.Services}}<a class="chip" href="/services/{{.}}">{{.}}</a>{{else}}<span class="mute">not connected yet</span>{{end}}</dd>
@@ -254,7 +254,7 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 {{template "password" .}}<div class="actions"><button class="ghost">Remove value</button></div></form>{{end}}
 <hr>
 <form method="post" action="/keys/{{.Row.Name}}/delete"><input type="hidden" name="csrf" value="{{.CSRF}}">
-<p>Delete only the stored value to keep the service settings for later, or remove this key completely.</p>
+<p>Delete only the stored value to keep the service settings for later, or remove this key completely. An agent with sole access to a bearer, header or query service can store a key whenever it is empty (never read or replace it); after deleting a key, remove the agent's access too if it must not add another.</p>
 {{if .Row.Services}}<p>Remove completely also deletes these services and all agents' access to them: {{range $i, $s := .Row.Services}}{{if $i}}, {{end}}<strong>{{$s}}</strong>{{end}}{{if .SealHeld}}, and the pending reveals of its seal services{{end}}. Other stored keys are kept.</p>{{end}}
 {{if .Row.UsedBy}}<label class="check"><input type="checkbox" name="confirm_in_use" value="yes"> Delete even though {{range $i, $r := .Row.UsedBy}}{{if $i}}, {{end}}{{$r}}{{end}} {{if eq (len .Row.UsedBy) 1}}uses{{else}}use{{end}} it</label>{{end}}
 {{if .SealHeld}}<p class="warnbox">This key holds seal keys: every ciphertext under them becomes unreadable for good.</p>
@@ -280,7 +280,7 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 {{if index $.Taken $rq.ID}}<p class="warnbox">A service named {{.Name}} exists now, so this proposal cannot be approved: decline it.</p>{{end}}
 <div class="two"><label>Key it sends (to {{.Base}})<select name="key"><option value="{{$.NewKeyChoice}}" selected>A new key, added later (by you or the agent)</option>{{range index $.KeyMenu $rq.ID}}<option value="{{.}}">{{.}}</option>{{end}}</select></label>
 <label>Name of the new key<input name="new_key" value="{{index $.KeySuggest $rq.ID}}" autocomplete="off" spellcheck="false" autocapitalize="none"></label></div>
-<p class="hint">Leaving a new key empty lets {{$rq.Role}} add the key itself once (write-only: it can never read or replace it), or you can add it on the Keys page. Pick an existing key only if it belongs to this server: it is sent there on every call.</p>{{end}}{{end}}
+<p class="hint">Leaving a new key empty lets {{$rq.Role}} store a key whenever it is empty (write-only: it can never read or replace it; after deleting a key, remove the agent's access too if it must not add another), or you can add it on the Keys page. Pick an existing key only if it belongs to this server: it is sent there on every call.</p>{{end}}{{end}}
 {{if .Projects}}<p>Full access to the whole project{{if gt (len .Projects) 1}}s{{end}} {{range $i, $p := .Projects}}{{if $i}}, {{end}}<a class="chip" href="/projects/{{$p}}">{{$p}}</a>{{end}}, services added later included</p>
 <p class="hint">To give less, decline and use "Give an agent access" on the project page instead.</p>{{end}}
 {{with .Note}}<p class="mute">“{{.}}”</p>{{end}}

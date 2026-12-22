@@ -109,7 +109,7 @@ func listServices(relayURL, upstream, role, search string, details, asJSON bool,
 		}
 		for _, s := range answer.Services {
 			if s.KeyMissing && s.StoreKey != "" {
-				if _, err := fmt.Fprintf(stdout, "\nKey missing for %s; store it once with: %s\n", s.Name, s.StoreKey); err != nil {
+				if _, err := fmt.Fprintf(stdout, "\nKey missing for %s; store it with: %s\n", s.Name, s.StoreKey); err != nil {
 					return err
 				}
 			}
@@ -152,7 +152,7 @@ func writeServiceDetails(w io.Writer, role string, s server.ServiceEntry) error 
 		return err
 	}
 	if s.KeyMissing && s.StoreKey != "" {
-		if _, err := fmt.Fprintf(w, "  key missing: store it once with: %s\n", s.StoreKey); err != nil {
+		if _, err := fmt.Fprintf(w, "  key missing: store it with: %s\n", s.StoreKey); err != nil {
 			return err
 		}
 	}

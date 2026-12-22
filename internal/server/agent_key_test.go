@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -27,7 +28,7 @@ func wireTestAgentKeySaver(h *Handler, mu *sync.Mutex, liveKeys map[string]strin
 		mu.Lock()
 		defer mu.Unlock()
 		cfg := h.Config()
-		res, err := ValidateAgentKeyStore(cfg, liveKeys, token, service, value, now)
+		res, normalized, err := ValidateAgentKeyStore(cfg, liveKeys, token, service, value, now)
 		if err != nil {
 			return res, err
 		}
@@ -35,11 +36,11 @@ func wireTestAgentKeySaver(h *Handler, mu *sync.Mutex, liveKeys map[string]strin
 		for k, v := range liveKeys {
 			next[k] = v
 		}
-		next[res.Key] = value
+		next[res.Key] = normalized
 		if err := h.CheckStoredKeyChange(cfg.AccessList, next); err != nil {
 			return res, &AgentKeyRefusal{Status: http.StatusBadRequest, Note: err.Error()}
 		}
-		liveKeys[res.Key] = value
+		liveKeys[res.Key] = normalized
 		h.Swap(cfg, next)
 		return res, nil
 	})
@@ -88,6 +89,7 @@ func makeAgentKeyConfig(t *testing.T, baseURL string, mutate func(*policy.Config
 func postAgentKey(h *Handler, token, service, body string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(http.MethodPost, KeysPrefix+service, strings.NewReader(body))
 	req.RemoteAddr = "127.0.0.1:12345"
+	req.Header.Set("Content-Type", "application/json")
 	if token != "" {
 		req.Header.Set(TokenHeader, token)
 	}
@@ -398,9 +400,15 @@ func TestAgentKeyRefusals(t *testing.T) {
 			wantStatus: http.StatusBadRequest,
 		},
 		{
-			name:       "double trailing newline",
+			name:       "only whitespace value",
 			service:    "bearer-svc",
-			body:       `{"value":"sk-double\n\n"}`,
+			body:       `{"value":" \t\r\n"}`,
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "control character CR inside",
+			service:    "bearer-svc",
+			body:       `{"value":"sk-line1\rline2"}`,
 			wantStatus: http.StatusBadRequest,
 		},
 		{
@@ -541,6 +549,7 @@ func TestAgentKeyRefusals(t *testing.T) {
 			}
 			req := httptest.NewRequest(method, KeysPrefix+tc.service, strings.NewReader(body))
 			req.RemoteAddr = "127.0.0.1:12345"
+			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set(TokenHeader, sendTok)
 			w := httptest.NewRecorder()
 			h.ServeHTTP(w, req)
@@ -857,5 +866,226 @@ func TestServicesReportsMissingKeyForEligibleAgent(t *testing.T) {
 	}
 	if byName["header-svc"].KeyMissing || byName["header-svc"].StoreKey != "" {
 		t.Fatalf("header-svc = %+v, want no key_missing", byName["header-svc"])
+	}
+}
+
+type failOnReadBody struct {
+	read bool
+}
+
+func (f *failOnReadBody) Read([]byte) (int, error) {
+	f.read = true
+	return 0, io.EOF
+}
+
+func (f *failOnReadBody) Close() error { return nil }
+
+func TestAgentKeyF1ContentTypeAndBrowserHeaders(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	refusals := []struct {
+		name       string
+		ct         string
+		origin     string
+		secFetch   string
+		wantStatus int
+	}{
+		{name: "text/plain", ct: "text/plain", wantStatus: http.StatusUnsupportedMediaType},
+		{name: "missing content-type", ct: "", wantStatus: http.StatusUnsupportedMediaType},
+		{name: "form content-type", ct: "application/x-www-form-urlencoded", wantStatus: http.StatusUnsupportedMediaType},
+		{name: "Origin header", ct: "application/json", origin: "https://evil.example", wantStatus: http.StatusForbidden},
+		{name: "Sec-Fetch-Site cross-site", ct: "application/json", secFetch: "cross-site", wantStatus: http.StatusForbidden},
+		{name: "Sec-Fetch-Site same-site", ct: "application/json", secFetch: "same-site", wantStatus: http.StatusForbidden},
+	}
+
+	for _, tc := range refusals {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, tok := makeAgentKeyConfig(t, upstream.URL, nil)
+			liveKeys := map[string]string{}
+			var audit bytes.Buffer
+			h := New(cfg, map[string]string{}, &audit)
+			var mu sync.Mutex
+			wireTestAgentKeySaver(h, &mu, liveKeys, nil)
+
+			body := &failOnReadBody{}
+			req := httptest.NewRequest(http.MethodPost, KeysPrefix+"bearer-svc", body)
+			req.RemoteAddr = "127.0.0.1:12345"
+			req.Header.Set(TokenHeader, tok)
+			if tc.ct != "" {
+				req.Header.Set("Content-Type", tc.ct)
+			}
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			if tc.secFetch != "" {
+				req.Header.Set("Sec-Fetch-Site", tc.secFetch)
+			}
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+
+			if w.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d; body = %s", w.Code, tc.wantStatus, w.Body.String())
+			}
+			if body.read {
+				t.Fatalf("body was read despite header refusal")
+			}
+			if len(liveKeys) != 0 {
+				t.Fatalf("store modified: %v", liveKeys)
+			}
+			var rec auditRecord
+			if err := json.Unmarshal(bytes.TrimSpace(audit.Bytes()), &rec); err != nil {
+				t.Fatalf("audit parse: %v (%q)", err, audit.String())
+			}
+			if rec.Status != tc.wantStatus || rec.Note == "" {
+				t.Fatalf("audit = %+v, want status %d with note", rec, tc.wantStatus)
+			}
+		})
+	}
+
+	// Allowed: application/json; charset=utf-8 and Sec-Fetch-Site: none.
+	t.Run("json with charset and Sec-Fetch-Site none", func(t *testing.T) {
+		cfg, tok := makeAgentKeyConfig(t, upstream.URL, nil)
+		liveKeys := map[string]string{}
+		var audit bytes.Buffer
+		h := New(cfg, map[string]string{}, &audit)
+		var mu sync.Mutex
+		wireTestAgentKeySaver(h, &mu, liveKeys, nil)
+
+		req := httptest.NewRequest(http.MethodPost, KeysPrefix+"bearer-svc", strings.NewReader(`{"value":"sk-charset-ok"}`))
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Header.Set(TokenHeader, tok)
+		req.Header.Set("Content-Type", "application/json; charset=utf-8")
+		req.Header.Set("Sec-Fetch-Site", "none")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusCreated {
+			t.Fatalf("status = %d, want 201; body = %s", w.Code, w.Body.String())
+		}
+		if liveKeys["BEARER_KEY"] != "sk-charset-ok" {
+			t.Fatalf("stored = %q, want sk-charset-ok", liveKeys["BEARER_KEY"])
+		}
+	})
+}
+
+func TestAgentKeyF2NormalizationAndInvalidUTF8(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	t.Run("trims surrounding spaces tabs and newlines", func(t *testing.T) {
+		cfg, tok := makeAgentKeyConfig(t, upstream.URL, nil)
+		liveKeys := map[string]string{}
+		var audit bytes.Buffer
+		h := New(cfg, map[string]string{}, &audit)
+		var mu sync.Mutex
+		wireTestAgentKeySaver(h, &mu, liveKeys, nil)
+
+		w := postAgentKey(h, tok, "bearer-svc", `{"value":" \t sk-trimmed-value \t\r\n"}`)
+		if w.Code != http.StatusCreated {
+			t.Fatalf("status = %d, want 201; body = %s", w.Code, w.Body.String())
+		}
+		if liveKeys["BEARER_KEY"] != "sk-trimmed-value" {
+			t.Fatalf("stored = %q, want %q", liveKeys["BEARER_KEY"], "sk-trimmed-value")
+		}
+	})
+
+	t.Run("refuses raw invalid UTF-8 in JSON body", func(t *testing.T) {
+		cfg, tok := makeAgentKeyConfig(t, upstream.URL, nil)
+		liveKeys := map[string]string{}
+		var audit bytes.Buffer
+		h := New(cfg, map[string]string{}, &audit)
+		var mu sync.Mutex
+		wireTestAgentKeySaver(h, &mu, liveKeys, nil)
+
+		rawBody := "{\"value\":\"sk-bad-\xff\xfe-utf8\"}"
+		w := postAgentKey(h, tok, "bearer-svc", rawBody)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400; body = %s", w.Code, w.Body.String())
+		}
+		if len(liveKeys) != 0 {
+			t.Fatalf("store modified on invalid UTF-8: %v", liveKeys)
+		}
+		if strings.Contains(w.Body.String()+audit.String(), "sk-bad-") {
+			t.Fatalf("leaked secret fragment in response or audit")
+		}
+	})
+}
+
+func TestAgentKeyF3AuditStoreAndNoteErrors(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	t.Run("store error returns generic 500 to agent and records cause in audit", func(t *testing.T) {
+		cfg, tok := makeAgentKeyConfig(t, upstream.URL, nil)
+		var audit bytes.Buffer
+		h := New(cfg, map[string]string{}, &audit)
+		h.SetAgentKeySaver(func(token, service, value string, now time.Time) (AgentKeyCheck, error) {
+			return AgentKeyCheck{Role: "agent1", Key: "BEARER_KEY"}, errors.New("open /var/lib/keyring/keys.json: permission denied")
+		})
+
+		const secret = "sk-f3-store-err-secret"
+		w := postAgentKey(h, tok, "bearer-svc", `{"value":"`+secret+`"}`)
+		if w.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500; body = %s", w.Code, w.Body.String())
+		}
+		if strings.Contains(w.Body.String(), "permission denied") {
+			t.Fatalf("agent response leaked store error detail: %s", w.Body.String())
+		}
+		if strings.Contains(w.Body.String()+audit.String(), secret) {
+			t.Fatalf("response or audit leaked secret")
+		}
+		var rec auditRecord
+		if err := json.Unmarshal(bytes.TrimSpace(audit.Bytes()), &rec); err != nil {
+			t.Fatalf("audit parse: %v", err)
+		}
+		if rec.Status != http.StatusInternalServerError || !strings.Contains(rec.Note, "permission denied") {
+			t.Fatalf("audit = %+v, want 500 with store error in note", rec)
+		}
+	})
+
+	t.Run("note error keeps 201 and records stored-by warning in audit", func(t *testing.T) {
+		cfg, tok := makeAgentKeyConfig(t, upstream.URL, nil)
+		var audit bytes.Buffer
+		h := New(cfg, map[string]string{}, &audit)
+		h.SetAgentKeySaver(func(token, service, value string, now time.Time) (AgentKeyCheck, error) {
+			return AgentKeyCheck{
+				Role:    "agent1",
+				Key:     "BEARER_KEY",
+				NoteErr: "open /var/lib/keyring/keymeta.json: read-only file system",
+			}, nil
+		})
+
+		const secret = "sk-f3-note-err-secret"
+		w := postAgentKey(h, tok, "bearer-svc", `{"value":"`+secret+`"}`)
+		if w.Code != http.StatusCreated {
+			t.Fatalf("status = %d, want 201; body = %s", w.Code, w.Body.String())
+		}
+		if strings.Contains(w.Body.String()+audit.String(), secret) {
+			t.Fatalf("response or audit leaked secret")
+		}
+		var rec auditRecord
+		if err := json.Unmarshal(bytes.TrimSpace(audit.Bytes()), &rec); err != nil {
+			t.Fatalf("audit parse: %v", err)
+		}
+		if rec.Status != http.StatusCreated || !strings.Contains(rec.Note, `"stored by" note could not be saved`) || !strings.Contains(rec.Note, "read-only file system") {
+			t.Fatalf("audit = %+v, want 201 with stored-by note failure", rec)
+		}
+	})
+}
+
+func TestAgentKeyF7ValidateStoreReturnsNormalized(t *testing.T) {
+	cfg, tok := makeAgentKeyConfig(t, "https://api.example.com", nil)
+	res, normalized, err := ValidateAgentKeyStore(cfg, map[string]string{}, tok, "bearer-svc", " \t sk-norm-f7 \t\r\n", time.Now())
+	if err != nil {
+		t.Fatalf("ValidateAgentKeyStore: %v", err)
+	}
+	if res.Key != "BEARER_KEY" || normalized != "sk-norm-f7" {
+		t.Fatalf("got key=%q normalized=%q, want BEARER_KEY / sk-norm-f7", res.Key, normalized)
 	}
 }

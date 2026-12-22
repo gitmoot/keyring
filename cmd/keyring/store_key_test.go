@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -347,6 +348,336 @@ func TestStoreKeysStoreAgentKeyConcurrentCommitStore(t *testing.T) {
 	if disk["SVC_KEY"] != winner {
 		t.Fatalf("disk value = %q, want %q", disk["SVC_KEY"], winner)
 	}
+}
+
+func TestStoreKeyF1ThroughRealRelay(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "keys.json")
+	metaPath := filepath.Join(dir, "keymeta.json")
+	if err := os.WriteFile(storePath, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tok := "test-relay-f1-token-0123456789abcdef"
+	sum := sha256.Sum256([]byte(tok))
+	cfg := &policy.Config{
+		Rules: policy.Rules{
+			Listen:       "127.0.0.1:7701",
+			AllowSources: []string{"127.0.0.1"},
+			AuditLog:     filepath.Join(dir, "audit.jsonl"),
+			AccessFile:   filepath.Join(dir, "access.json"),
+		},
+		AccessList: policy.AccessList{
+			Services: map[string]policy.Service{
+				"demo-api": {Base: "https://api.example.com", Key: "DEMO_KEY", Auth: policy.AuthBearer},
+			},
+			Roles: map[string]policy.Role{
+				"worker": {
+					TokenSHA256: hex.EncodeToString(sum[:]),
+					Access:      map[string]policy.Access{"demo-api": {Methods: []string{"GET"}, Paths: []string{"/"}}},
+				},
+			},
+		},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	var audit bytes.Buffer
+	h := server.New(cfg, map[string]string{}, &audit)
+	kw := storeKeys{path: storePath, metaPath: metaPath, mu: &sync.Mutex{}, proxy: h}
+	h.SetAgentKeySaver(kw.StoreAgentKey)
+	keyringSrv := httptest.NewServer(h)
+	defer keyringSrv.Close()
+
+	upURL, err := relay.CheckUpstream(keyringSrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rl := relay.New(upURL, map[string]string{"worker": tok})
+	relaySrv := httptest.NewServer(rl)
+	defer relaySrv.Close()
+
+	cases := []struct {
+		name       string
+		ct         string
+		origin     string
+		secFetch   string
+		wantStatus int
+	}{
+		{name: "simple text/plain POST", ct: "text/plain", wantStatus: http.StatusUnsupportedMediaType},
+		{name: "cross-site Origin header", ct: "application/json", origin: "https://evil.example", wantStatus: http.StatusForbidden},
+		{name: "Sec-Fetch-Site cross-site", ct: "application/json", secFetch: "cross-site", wantStatus: http.StatusForbidden},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			audit.Reset()
+			req, err := http.NewRequest(http.MethodPost, relaySrv.URL+"/worker/_keyring/keys/demo-api", strings.NewReader(`{"value":"sk-csrf-planted"}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.ct != "" {
+				req.Header.Set("Content-Type", tc.ct)
+			}
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			if tc.secFetch != "" {
+				req.Header.Set("Sec-Fetch-Site", tc.secFetch)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("status = %d, want %d", resp.StatusCode, tc.wantStatus)
+			}
+			disk, err := store.Load(storePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(disk) != 0 {
+				t.Fatalf("store modified through relay: %v", disk)
+			}
+			if strings.TrimSpace(audit.String()) == "" {
+				t.Fatalf("expected audit entry for relay refusal")
+			}
+		})
+	}
+}
+
+func TestStoreKeyCLIF2InvalidUTF8AndTrimming(t *testing.T) {
+	t.Run("CLI refuses invalid UTF-8 before sending", func(t *testing.T) {
+		called := false
+		relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			called = true
+			w.WriteHeader(http.StatusCreated)
+		}))
+		defer relaySrv.Close()
+
+		var stdout, stderr bytes.Buffer
+		bad := "sk-cli-bad-\xff\xfe-utf8\n"
+		code := run([]string{"store-key", "--role", "worker", "--service", "demo-api", "--relay", relaySrv.URL}, strings.NewReader(bad), &stdout, &stderr)
+		if code == 0 {
+			t.Fatalf("expected CLI to refuse invalid UTF-8")
+		}
+		if called {
+			t.Fatalf("CLI sent HTTP request despite invalid UTF-8")
+		}
+		if strings.Contains(stdout.String()+stderr.String(), "sk-cli-bad-") {
+			t.Fatalf("CLI output leaked secret prefix: %s", stderr.String())
+		}
+	})
+
+	t.Run("CLI trims surrounding spaces and tabs", func(t *testing.T) {
+		dir := t.TempDir()
+		storePath := filepath.Join(dir, "keys.json")
+		metaPath := filepath.Join(dir, "keymeta.json")
+		if err := os.WriteFile(storePath, []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		tok := "test-cli-trim-token-0123456789abcdef"
+		sum := sha256.Sum256([]byte(tok))
+		cfg := &policy.Config{
+			Rules: policy.Rules{
+				Listen:       "127.0.0.1:7701",
+				AllowSources: []string{"127.0.0.1"},
+				AuditLog:     filepath.Join(dir, "audit.jsonl"),
+				AccessFile:   filepath.Join(dir, "access.json"),
+			},
+			AccessList: policy.AccessList{
+				Services: map[string]policy.Service{
+					"demo-api": {Base: "https://api.example.com", Key: "DEMO_KEY", Auth: policy.AuthBearer},
+				},
+				Roles: map[string]policy.Role{
+					"worker": {
+						TokenSHA256: hex.EncodeToString(sum[:]),
+						Access:      map[string]policy.Access{"demo-api": {Methods: []string{"GET"}, Paths: []string{"/"}}},
+					},
+				},
+			},
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		h := server.New(cfg, map[string]string{}, &bytes.Buffer{})
+		kw := storeKeys{path: storePath, metaPath: metaPath, mu: &sync.Mutex{}, proxy: h}
+		h.SetAgentKeySaver(kw.StoreAgentKey)
+		keyringSrv := httptest.NewServer(h)
+		defer keyringSrv.Close()
+		upURL, _ := relay.CheckUpstream(keyringSrv.URL)
+		relaySrv := httptest.NewServer(relay.New(upURL, map[string]string{"worker": tok}))
+		defer relaySrv.Close()
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"store-key", "--role", "worker", "--service", "demo-api", "--relay", relaySrv.URL}, strings.NewReader(" \t sk-cli-trimmed \t\r\n"), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("store-key failed (%d): %s", code, stderr.String())
+		}
+		disk, err := store.Load(storePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if disk["DEMO_KEY"] != "sk-cli-trimmed" {
+			t.Fatalf("stored = %q, want sk-cli-trimmed", disk["DEMO_KEY"])
+		}
+	})
+}
+
+func TestStoreKeysF3F4F7EndToEnd(t *testing.T) {
+	newCfg := func(t *testing.T, dir, keyName string) (*policy.Config, string) {
+		t.Helper()
+		tok := "test-f347-token-0123456789abcdef"
+		sum := sha256.Sum256([]byte(tok))
+		cfg := &policy.Config{
+			Rules: policy.Rules{
+				Listen:       "127.0.0.1:7701",
+				AllowSources: []string{"127.0.0.1"},
+				AuditLog:     filepath.Join(dir, "audit.jsonl"),
+				AccessFile:   filepath.Join(dir, "access.json"),
+			},
+			AccessList: policy.AccessList{
+				Services: map[string]policy.Service{
+					"svc": {Base: "https://api.example.com", Key: keyName, Auth: policy.AuthBearer},
+				},
+				Roles: map[string]policy.Role{
+					"a1": {
+						TokenSHA256: hex.EncodeToString(sum[:]),
+						Access:      map[string]policy.Access{"svc": {Methods: []string{"GET"}, Paths: []string{"/"}}},
+					},
+				},
+			},
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		return cfg, tok
+	}
+
+	t.Run("F3 store failure audits error without secret", func(t *testing.T) {
+		dir := t.TempDir()
+		// Make storePath a directory so store.Load fails with "is not a regular file".
+		storePath := filepath.Join(dir, "keys-dir")
+		if err := os.Mkdir(storePath, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cfg, tok := newCfg(t, dir, "SVC_KEY")
+		var audit bytes.Buffer
+		h := server.New(cfg, map[string]string{}, &audit)
+		kw := storeKeys{path: storePath, metaPath: filepath.Join(dir, "keymeta.json"), mu: &sync.Mutex{}, proxy: h}
+		h.SetAgentKeySaver(kw.StoreAgentKey)
+
+		const secret = "sk-real-store-err-secret"
+		req := httptest.NewRequest(http.MethodPost, server.KeysPrefix+"svc", strings.NewReader(`{"value":"`+secret+`"}`))
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(server.TokenHeader, tok)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+
+		if w.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500; body = %s", w.Code, w.Body.String())
+		}
+		if strings.Contains(w.Body.String(), "regular file") {
+			t.Fatalf("agent response leaked store error: %s", w.Body.String())
+		}
+		if !strings.Contains(audit.String(), "not a regular file") {
+			t.Fatalf("audit missing store error: %s", audit.String())
+		}
+		if strings.Contains(w.Body.String()+audit.String(), secret) {
+			t.Fatalf("response or audit leaked secret")
+		}
+	})
+
+	t.Run("F3 note failure keeps 201 and audits stored-by failure", func(t *testing.T) {
+		dir := t.TempDir()
+		storePath := filepath.Join(dir, "keys.json")
+		if err := os.WriteFile(storePath, []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Make metaPath a directory so NoteAgentKeyChange fails while store write succeeds.
+		metaPath := filepath.Join(dir, "keymeta-dir")
+		if err := os.Mkdir(metaPath, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cfg, tok := newCfg(t, dir, "SVC_KEY")
+		var audit bytes.Buffer
+		h := server.New(cfg, map[string]string{}, &audit)
+		kw := storeKeys{path: storePath, metaPath: metaPath, mu: &sync.Mutex{}, proxy: h}
+		h.SetAgentKeySaver(kw.StoreAgentKey)
+
+		const secret = "sk-real-note-err-secret"
+		req := httptest.NewRequest(http.MethodPost, server.KeysPrefix+"svc", strings.NewReader(`{"value":"`+secret+`"}`))
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(server.TokenHeader, tok)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+
+		if w.Code != http.StatusCreated {
+			t.Fatalf("status = %d, want 201; body = %s", w.Code, w.Body.String())
+		}
+		disk, err := store.Load(storePath)
+		if err != nil || disk["SVC_KEY"] != secret {
+			t.Fatalf("store = %v err=%v, want %q", disk, err, secret)
+		}
+		if !strings.Contains(audit.String(), `\"stored by\" note could not be saved`) {
+			t.Fatalf("audit missing stored-by note warning: %s", audit.String())
+		}
+		if strings.Contains(w.Body.String()+audit.String(), secret) {
+			t.Fatalf("response or audit leaked secret")
+		}
+	})
+
+	t.Run("F4 KEY.part records AddedBy under base name", func(t *testing.T) {
+		dir := t.TempDir()
+		storePath := filepath.Join(dir, "keys.json")
+		metaPath := filepath.Join(dir, "keymeta.json")
+		if err := os.WriteFile(storePath, []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, tok := newCfg(t, dir, "PARTKEY.api")
+		h := server.New(cfg, map[string]string{}, &bytes.Buffer{})
+		kw := storeKeys{path: storePath, metaPath: metaPath, mu: &sync.Mutex{}, proxy: h}
+		if _, err := kw.StoreAgentKey(tok, "svc", "sk-part-val", time.Now()); err != nil {
+			t.Fatalf("StoreAgentKey: %v", err)
+		}
+		raw, err := os.ReadFile(metaPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var meta map[string]dashboardpkg.KeyMeta
+		if err := json.Unmarshal(raw, &meta); err != nil {
+			t.Fatal(err)
+		}
+		if meta["PARTKEY"].AddedBy != "a1" {
+			t.Fatalf("meta[PARTKEY].AddedBy = %q, want a1 (meta=%+v)", meta["PARTKEY"].AddedBy, meta)
+		}
+		if _, wrong := meta["PARTKEY.api"]; wrong {
+			t.Fatalf("meta should not contain PARTKEY.api: %+v", meta)
+		}
+	})
+
+	t.Run("F7 locked StoreAgentKey stores normalized value", func(t *testing.T) {
+		dir := t.TempDir()
+		storePath := filepath.Join(dir, "keys.json")
+		metaPath := filepath.Join(dir, "keymeta.json")
+		if err := os.WriteFile(storePath, []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, tok := newCfg(t, dir, "SVC_KEY")
+		h := server.New(cfg, map[string]string{}, &bytes.Buffer{})
+		kw := storeKeys{path: storePath, metaPath: metaPath, mu: &sync.Mutex{}, proxy: h}
+		if _, err := kw.StoreAgentKey(tok, "svc", " \t sk-direct-unnorm \t\r\n", time.Now()); err != nil {
+			t.Fatalf("StoreAgentKey: %v", err)
+		}
+		disk, err := store.Load(storePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if disk["SVC_KEY"] != "sk-direct-unnorm" {
+			t.Fatalf("stored = %q, want %q", disk["SVC_KEY"], "sk-direct-unnorm")
+		}
+	})
 }
 
 func extractCSRF(t *testing.T, html string) string {
