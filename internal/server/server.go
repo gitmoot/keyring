@@ -931,7 +931,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			refresh, secret = selected.Refresh, selected.Secret
 			svcName = ""
 		}
-		token, activeRefresh, err := h.accessToken(r.Context(), persistRefreshFor(svcName), svc, refresh, secret)
+		token, activeRefresh, err := h.accessToken(r.Context(), svcName, svc, refresh, secret)
 		if err != nil {
 			h.refund(roleName, service, access.DailyRequests, day)
 			switch {
@@ -1362,7 +1362,7 @@ func (h *Handler) testRequest(ctx context.Context, snap *snapshot, svc policy.Se
 	}
 	if svc.Auth == policy.AuthOAuth2 {
 		_, secret := oauthSecrets(svc, snap.keys)
-		token, _, err := h.accessToken(ctx, noRefreshPersist, svc, key, secret)
+		token, _, err := h.accessToken(ctx, "", svc, key, secret)
 		if err != nil {
 			return nil, err
 		}

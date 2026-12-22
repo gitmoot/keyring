@@ -42,7 +42,7 @@ func workspaceRequest(r *http.Request) (*http.Request, string, error) {
 // WorkspaceIdentity shares the production refresh cache. The caller owns the
 // binding lease and must compare its generation again before publishing email.
 func (h *Handler) WorkspaceIdentity(ctx context.Context, selected workspace.Selection) (string, error) {
-	token, _, err := h.accessToken(ctx, noRefreshPersist, selected.Service, selected.Refresh, selected.Secret)
+	token, _, err := h.accessToken(ctx, "", selected.Service, selected.Refresh, selected.Secret)
 	if err != nil {
 		if errors.Is(err, errOAuthRejected) {
 			return "", workspace.Failure(409, "account_reconnect_required")

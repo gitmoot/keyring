@@ -92,25 +92,14 @@ func oauthSecrets(svc policy.Service, keys map[string]string) (refresh, secret s
 	return refresh, secret
 }
 
-// refreshPersist tells accessToken whether to save a rotated refresh token
-// back to the store, and under which service name.
-type refreshPersist struct {
-	service string
-}
-
-var noRefreshPersist = refreshPersist{}
-
-func persistRefreshFor(service string) refreshPersist {
-	return refreshPersist{service: service}
-}
-
 // accessToken returns a current access token for an oauth2 service, minting
 // one from the refresh token if the cached one is missing or about to expire.
 // It also returns the active refresh token (which is the rotated token if the
-// provider issued one and it was stored). Concurrent callers share one refresh.
+// provider issued one and it was stored); service == "" means the caller does
+// not persist a rotated refresh token. Concurrent callers share one refresh.
 // A failed refresh fails closed: callers get its error until oauthRetry has
 // passed, and nothing else is tried.
-func (h *Handler) accessToken(ctx context.Context, persist refreshPersist, svc policy.Service, refresh, secret string) (string, string, error) {
+func (h *Handler) accessToken(ctx context.Context, service string, svc policy.Service, refresh, secret string) (string, string, error) {
 	cfg := *svc.OAuth2
 	k := oauthKey(cfg, refresh, secret)
 	c := &h.oauth
@@ -158,9 +147,9 @@ func (h *Handler) accessToken(ctx context.Context, persist refreshPersist, svc p
 		cancel()
 
 		activeRefresh := refresh
-		if err == nil && newRefresh != "" && persist.service != "" && h.saveRefreshToken != nil {
+		if err == nil && newRefresh != "" && service != "" && h.saveRefreshToken != nil {
 			var note string
-			if saved, saveErr := h.saveRefreshToken(persist.service, svc.Key, cfg, refresh, newRefresh); saveErr != nil {
+			if saved, saveErr := h.saveRefreshToken(service, svc.Key, cfg, refresh, newRefresh); saveErr != nil {
 				note = "oauth2 rotated refresh token save failed"
 			} else if saved {
 				activeRefresh = newRefresh
@@ -169,7 +158,7 @@ func (h *Handler) accessToken(ctx context.Context, persist refreshPersist, svc p
 			if note != "" {
 				h.writeAudit(auditRecord{
 					Time:    h.now().UTC().Format(time.RFC3339),
-					Service: persist.service,
+					Service: service,
 					Key:     svc.Key,
 					Note:    note,
 				})

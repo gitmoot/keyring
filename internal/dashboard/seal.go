@@ -155,7 +155,9 @@ func (b *Backend) commitGeneratedKey(
 	})
 	if err != nil {
 		if metaErr := b.metaBack(before); metaErr != nil {
-			return errors.Join(err, metaErr)
+			// Do not wrap err: callers must report the failed restore via
+			// b.fail rather than matching errRefused / errSealKeyTaken.
+			return fmt.Errorf("%s\n%w", err, metaErr)
 		}
 		return err
 	}

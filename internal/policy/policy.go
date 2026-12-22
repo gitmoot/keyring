@@ -1588,10 +1588,6 @@ var dashboardRoutePrefixes = map[string]bool{
 	"static":       true,
 }
 
-// DashboardRoutePrefixes returns a copy of the top-level path segments served
-// by the dashboard that consent.public_url may not collide with.
-func DashboardRoutePrefixes() map[string]bool { return maps.Clone(dashboardRoutePrefixes) }
-
 func (k *Consent) validate(c *Config, proxy netip.AddrPort) error {
 	pages, err := c.listenAddr("consent listen", k.Listen)
 	if err != nil {

@@ -355,13 +355,13 @@ func TestOAuthNeverSendsABitcoinKey(t *testing.T) {
 	if _, err := h.WorkspaceIdentity(ctx, workspace.Selection{Service: svc, Refresh: bitcointest.WIF, Secret: testSecret}); err == nil {
 		t.Fatal("a Workspace account's Bitcoin refresh token was used")
 	}
-	if _, _, err := h.accessToken(ctx, noRefreshPersist, svc, testRefresh, bitcointest.Master); !errors.Is(err, errOAuthRejected) || !strings.Contains(err.Error(), policy.ErrBitcoinKeyRefused.Error()) {
+	if _, _, err := h.accessToken(ctx, "", svc, testRefresh, bitcointest.Master); !errors.Is(err, errOAuthRejected) || !strings.Contains(err.Error(), policy.ErrBitcoinKeyRefused.Error()) {
 		t.Fatalf("a Bitcoin client secret: %v", err)
 	}
 	if n := te.calls.Load(); n != 0 {
 		t.Fatalf("the token endpoint got %d requests carrying a Bitcoin key", n)
 	}
-	if _, _, err := h.accessToken(ctx, noRefreshPersist, svc, testRefresh, testSecret); err != nil || te.calls.Load() != 1 {
+	if _, _, err := h.accessToken(ctx, "", svc, testRefresh, testSecret); err != nil || te.calls.Load() != 1 {
 		t.Fatalf("an ordinary refresh: %v after %d requests", err, te.calls.Load())
 	}
 }

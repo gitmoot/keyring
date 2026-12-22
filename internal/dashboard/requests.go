@@ -166,6 +166,27 @@ func suggestedBitcoinKey(service string) string {
 	return name
 }
 
+type bitcoinKeyConflict struct {
+	Key     string // generated key name
+	Service string // existing service using it, if any
+}
+
+// bitcoinKeyInUse reports whether keyName is already claimed by an existing
+// service in services (in sorted order) or present in keys (when non-nil).
+func bitcoinKeyInUse(services map[string]policy.Service, keys map[string]string, keyName string) *bitcoinKeyConflict {
+	for _, svcName := range sortedNames(services) {
+		for _, k := range services[svcName].KeyNames() {
+			if base, _ := store.SplitPart(k); base == keyName {
+				return &bitcoinKeyConflict{Key: keyName, Service: svcName}
+			}
+		}
+	}
+	if keyStored(keys, keyName) {
+		return &bitcoinKeyConflict{Key: keyName}
+	}
+	return nil
+}
+
 func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid string) {
 	id := r.PathValue("id")
 	if b.Requests == nil {
@@ -285,13 +306,9 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 			refuse("generated key name " + keyName + " is not valid.")
 			return
 		}
-		for svcName, other := range next.Services {
-			for _, k := range other.KeyNames() {
-				if base, _ := store.SplitPart(k); base == keyName {
-					refuse("service " + svcName + " already uses a key named " + keyName + ".")
-					return
-				}
-			}
+		if c := bitcoinKeyInUse(next.Services, nil, keyName); c != nil {
+			refuse("service " + c.Service + " already uses a key named " + c.Key + ".")
+			return
 		}
 		if next.Services == nil {
 			next.Services = map[string]policy.Service{}
@@ -315,8 +332,8 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 				meta[keyName] = KeyMeta{UpdatedAt: &now, CreatedAt: &now}
 			},
 			func(keys map[string]string) error {
-				if keyStored(keys, keyName) {
-					msg = "a key named " + keyName + " already exists."
+				if c := bitcoinKeyInUse(nil, keys, keyName); c != nil {
+					msg = "a key named " + c.Key + " already exists."
 					return errRefused
 				}
 				if err := store.MoveIn(keys, nil, map[string]string{keyName: generatedKey}); err != nil {

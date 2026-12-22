@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gitmoot/keyring/internal/bitcoin"
 	"github.com/gitmoot/keyring/internal/policy"
 	"github.com/gitmoot/keyring/internal/store"
 )
@@ -398,4 +399,63 @@ func TestApprovalChecksItsKeyOnTheStoreItPublishes(t *testing.T) {
 			}
 		})
 	}
+}
+
+// F1: if restoring key notes fails after a refusal inside commitGeneratedKey,
+// callers must report the failure via b.fail (500) rather than hiding it
+// behind the refusal sentinel.
+func TestCommitGeneratedKeyMetaRestoreFailureReportsError(t *testing.T) {
+	t.Run("addSeal", func(t *testing.T) {
+		e := newEnv(t)
+		metaDir := filepath.Join(t.TempDir(), "meta")
+		if err := os.MkdirAll(metaDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		e.backend.MetaPath = filepath.Join(metaDir, "meta.json")
+		if err := e.proxy.OpenSeal(e.backend.StorePath); err != nil {
+			t.Fatal(err)
+		}
+		w := e.whileFenced(func() *httptest.ResponseRecorder {
+			return e.request("POST", "/new/seal", url.Values{"service": {"names"}, "password": {password}})
+		}, func() {
+			if err := store.Set(e.backend.StorePath, "NAMES", "existing"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.RemoveAll(metaDir); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if w.Code != http.StatusInternalServerError {
+			t.Fatalf("addSeal status = %d, want 500; body:\n%s", w.Code, w.Body.String())
+		}
+		if !strings.Contains(w.Body.String(), "putting the key notes back failed too") {
+			t.Fatalf("addSeal body missing restore failure:\n%s", w.Body.String())
+		}
+	})
+
+	t.Run("answerRequest bitcoin", func(t *testing.T) {
+		e := newEnv(t)
+		metaDir := filepath.Join(t.TempDir(), "meta")
+		if err := os.MkdirAll(metaDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		e.backend.MetaPath = filepath.Join(metaDir, "meta.json")
+		req := e.proposeBitcoin("btc-signet", bitcoin.Signet)
+		w := e.whileFenced(func() *httptest.ResponseRecorder {
+			return e.approve(req, url.Values{})
+		}, func() {
+			if err := store.Set(e.backend.StorePath, "BTC_SIGNET", "existing"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.RemoveAll(metaDir); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if w.Code != http.StatusInternalServerError {
+			t.Fatalf("answerRequest status = %d, want 500; body:\n%s", w.Code, w.Body.String())
+		}
+		if !strings.Contains(w.Body.String(), "putting the key notes back failed too") {
+			t.Fatalf("answerRequest body missing restore failure:\n%s", w.Body.String())
+		}
+	})
 }

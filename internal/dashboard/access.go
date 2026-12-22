@@ -281,7 +281,6 @@ func (b *Backend) accessPage(w http.ResponseWriter, r *http.Request, sid string)
 	// and requests still show. A name taken since filing offers no key.
 	keyMenu := map[string][]string{}
 	suggest, taken := map[string]string{}, map[string]bool{}
-	type bitcoinKeyConflict struct{ Key, Service string }
 	bitcoinKeyTaken := map[string]*bitcoinKeyConflict{}
 	var keys map[string]string
 	loaded := false
@@ -300,22 +299,8 @@ func (b *Backend) accessPage(w http.ResponseWriter, r *http.Request, sid string)
 				taken[p.ID] = true
 				continue
 			}
-			keyName := suggestedBitcoinKey(p.NewService.Name)
-			usedBy := ""
-			for _, svcName := range sortedNames(cfg.Services) {
-				other := cfg.Services[svcName]
-				for _, k := range other.KeyNames() {
-					if base, _ := store.SplitPart(k); base == keyName {
-						usedBy = svcName
-						break
-					}
-				}
-				if usedBy != "" {
-					break
-				}
-			}
-			if usedBy != "" || keyStored(keys, keyName) {
-				bitcoinKeyTaken[p.ID] = &bitcoinKeyConflict{Key: keyName, Service: usedBy}
+			if c := bitcoinKeyInUse(cfg.Services, keys, suggestedBitcoinKey(p.NewService.Name)); c != nil {
+				bitcoinKeyTaken[p.ID] = c
 			}
 			continue
 		}
