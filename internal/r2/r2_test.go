@@ -33,7 +33,7 @@ func TestMintFixedVector(t *testing.T) {
 		Jurisdiction: JurisdictionEU,
 	}
 
-	cred, expAt, err := Mint(parentID, parentSecret, cfg, now)
+	cred, err := Mint(parentID, parentSecret, cfg, now)
 	if err != nil {
 		t.Fatalf("Mint failed: %v", err)
 	}
@@ -51,9 +51,6 @@ func TestMintFixedVector(t *testing.T) {
 	}
 	if cred.Expiration != "2025-12-22T17:15:00Z" {
 		t.Errorf("Expiration = %q, want 2025-12-22T17:15:00Z", cred.Expiration)
-	}
-	if expAt.Unix() != 1766423700 {
-		t.Errorf("expAt = %d, want 1766423700", expAt.Unix())
 	}
 	if cred.Endpoint != "https://"+accountID+".eu.r2.cloudflarestorage.com" {
 		t.Errorf("Endpoint = %q", cred.Endpoint)

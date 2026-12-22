@@ -37,12 +37,22 @@ const (
 // Config fixes the R2 account, bucket, prefix, permission, lifetime and
 // jurisdiction for minted temporary credentials.
 type Config struct {
-	AccountID    string
-	Bucket       string
-	Prefix       string
-	Permission   string
-	TTLSeconds   int
-	Jurisdiction string
+	AccountID    string `json:"account_id"`
+	Bucket       string `json:"bucket"`
+	Prefix       string `json:"prefix"`
+	Permission   string `json:"permission"`
+	TTLSeconds   int    `json:"ttl_seconds,omitempty"`
+	Jurisdiction string `json:"jurisdiction,omitempty"`
+}
+
+// EffectiveTTL returns the credential lifetime in seconds (default 900).
+func (c Config) EffectiveTTL() int {
+	return EffectiveTTL(c.TTLSeconds)
+}
+
+// Endpoint returns the R2 S3 HTTPS endpoint URL for this config.
+func (c Config) Endpoint() string {
+	return EndpointURL(c.AccountID, c.Jurisdiction)
 }
 
 // Credential is the AWS credential_process-compatible response returned by
@@ -237,14 +247,13 @@ type jwtClaims struct {
 }
 
 // Mint signs a short-lived R2 temporary credential locally using HS256.
-// It returns the credential and its exact expiration timestamp (truncated to
-// whole seconds to match the JWT exp claim).
-func Mint(parentKeyID, parentSecret string, cfg Config, now time.Time) (Credential, time.Time, error) {
+// The expiration timestamp is truncated to whole seconds to match the JWT exp claim.
+func Mint(parentKeyID, parentSecret string, cfg Config, now time.Time) (Credential, error) {
 	if !isLowerHex(parentKeyID, 32) || !isLowerHex(parentSecret, 64) {
-		return Credential{}, time.Time{}, errors.New("parent key must be 32 lowercase hex access key id and 64 lowercase hex secret access key")
+		return Credential{}, errors.New("parent key must be 32 lowercase hex access key id and 64 lowercase hex secret access key")
 	}
 	if err := ValidateConfig(cfg); err != nil {
-		return Credential{}, time.Time{}, err
+		return Credential{}, err
 	}
 	issuedAt := now.UTC().Truncate(time.Second)
 	ttl := EffectiveTTL(cfg.TTLSeconds)
@@ -253,7 +262,7 @@ func Mint(parentKeyID, parentSecret string, cfg Config, now time.Time) (Credenti
 
 	headerJSON, err := json.Marshal(jwtHeader{Alg: "HS256", Typ: "JWT"})
 	if err != nil {
-		return Credential{}, time.Time{}, err
+		return Credential{}, err
 	}
 	claimsJSON, err := json.Marshal(jwtClaims{
 		Sub:    cfg.AccountID,
@@ -269,7 +278,7 @@ func Mint(parentKeyID, parentSecret string, cfg Config, now time.Time) (Credenti
 		},
 	})
 	if err != nil {
-		return Credential{}, time.Time{}, err
+		return Credential{}, err
 	}
 
 	signingInput := base64.RawURLEncoding.EncodeToString(headerJSON) + "." + base64.RawURLEncoding.EncodeToString(claimsJSON)
@@ -294,5 +303,5 @@ func Mint(parentKeyID, parentSecret string, cfg Config, now time.Time) (Credenti
 		Prefix:          cfg.Prefix,
 		Permission:      cfg.Permission,
 	}
-	return cred, expiresAt, nil
+	return cred, nil
 }

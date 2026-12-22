@@ -30,6 +30,12 @@ func fullAccess() policy.Access {
 	return policy.Access{Methods: slices.Clone(fullMethods), Paths: []string{"/"}}
 }
 
+// r2Access is the minimal grant for an r2-temp-credentials service: POST on
+// its credentials path only.
+func r2Access() policy.Access {
+	return policy.Access{Methods: []string{"POST"}, Paths: []string{"/credentials"}}
+}
+
 // pendingRequests is shown on the Agents page; nil when requests are off. A
 // requests file that cannot be read is reported, not shown as empty.
 func (b *Backend) pendingRequests() ([]requests.Request, error) {
@@ -58,6 +64,8 @@ func requestNotice(q url.Values) string {
 	}
 	if q.Get("key") == "waiting" {
 		left = append(left, "The new service works once you add its key on the Keys page or the agent stores it with keyring store-key.")
+	} else if q.Get("key") == "waiting-owner" {
+		left = append(left, "The new service works once you add its key on the Keys page.")
 	}
 	if len(left) == 0 {
 		return requestNotices["approved"]
@@ -83,7 +91,14 @@ const newKeyChoice = "+new"
 // with several values, is not in the store and never offered.
 func keyFits(access policy.AccessList, notifyToken string, keys map[string]string, svc *requests.NewService, name string) bool {
 	value, stored := keys[name]
-	if !stored || value == "" || svc.Auth != policy.AuthQuery && !server.HeaderSafe(value) || bitcoin.IsKey(value) || seal.IsKey(value) {
+	if !stored || value == "" {
+		return false
+	}
+	if svc.IsR2() {
+		if r2KeyFormatProblem(value) != "" {
+			return false
+		}
+	} else if svc.Auth != policy.AuthQuery && !server.HeaderSafe(value) || bitcoin.IsKey(value) || seal.IsKey(value) {
 		return false
 	}
 	return access.CheckKeySharing(svc.Name, svc.Service(name), notifyToken) == nil
@@ -112,6 +127,17 @@ func (b *Backend) proposedKey(r *http.Request, svc *requests.NewService, keys ma
 	choice := r.PostFormValue("key")
 	if choice != newKeyChoice {
 		if !keyFits(access, notifyToken, keys, svc, choice) {
+			if svc.IsR2() {
+				if value, stored := keys[choice]; stored && value != "" {
+					if err := access.CheckKeySharing(svc.Name, svc.Service(choice), notifyToken); err != nil {
+						return "", false, "key " + choice + " cannot be shared with another service: pick an unused R2 key or create a new key."
+					}
+					if msg := r2KeyFormatProblem(value); msg != "" {
+						return "", false, msg
+					}
+				}
+				return "", false, "pick an unused R2 key in ACCESS_KEY_ID:SECRET_ACCESS_KEY format, or name a new key."
+			}
 			return "", false, "pick the key the new service sends, or a name for a key you add later."
 		}
 		return choice, false, ""
@@ -236,6 +262,14 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 		fields["new_service"] = s.Name
 		if s.IsBitcoin() {
 			fields["new_service_network"] = s.Network
+		} else if s.IsR2() && s.R2 != nil {
+			fields["new_service_r2_bucket"] = s.R2.Bucket
+			fields["new_service_r2_prefix"] = s.R2.Prefix
+			fields["new_service_r2_permission"] = s.R2.Permission
+			fields["new_service_r2_ttl"] = s.R2.EffectiveTTL()
+			if s.R2.Jurisdiction != "" {
+				fields["new_service_r2_jurisdiction"] = s.R2.Jurisdiction
+			}
 		} else {
 			fields["new_service_base"] = s.Base
 		}
@@ -296,8 +330,13 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 		role.Projects[p] = fullAccess()
 	}
 	waiting := false
+	waitingOwnerOnly := false
 	if s := req.NewService; s != nil {
-		role.Access[s.Name] = fullAccess()
+		if s.IsR2() {
+			role.Access[s.Name] = r2Access()
+		} else {
+			role.Access[s.Name] = fullAccess()
+		}
 	}
 	next.Roles[req.Role] = role
 	if s := req.NewService; s != nil && s.IsBitcoin() {
@@ -373,6 +412,77 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 			"fingerprint": fingerprint,
 			"service":     s.Name,
 		})
+	} else if s := req.NewService; s != nil && s.IsR2() && strings.TrimSpace(r.PostFormValue("new_key_value")) != "" {
+		if r.PostFormValue("key") != newKeyChoice {
+			refuse("leave the new key value empty when picking an existing key from the list.")
+			return
+		}
+		rawVal := r.PostFormValue("new_key_value")
+		val, valErr := checkValue(rawVal)
+		if valErr != nil {
+			refuse(r2KeyFormatMessage)
+			return
+		}
+		if msg := r2KeyFormatProblem(val); msg != "" {
+			refuse(msg)
+			return
+		}
+		keyName := strings.TrimSpace(r.PostFormValue("new_key"))
+		if !store.ValidName(keyName) || strings.Contains(keyName, ".") {
+			refuse("name the key with letters, digits and _, starting with a letter or _, like EXAMPLE_API_KEY.")
+			return
+		}
+		if next.Services == nil {
+			next.Services = map[string]policy.Service{}
+		}
+		next.Services[s.Name] = s.Service(keyName)
+		if err := (&policy.Config{Rules: b.rules(), AccessList: next}).Validate(); err != nil {
+			refuse(err.Error())
+			return
+		}
+		var msg string
+		err = b.commitGeneratedKey(
+			next,
+			keyName,
+			func(meta map[string]KeyMeta) {
+				now := b.Now().UTC()
+				meta[keyName] = KeyMeta{UpdatedAt: &now, CreatedAt: &now}
+			},
+			func(keys map[string]string) error {
+				// Validate against the store and access list inside the fence.
+				checkAccess := next
+				checkAccess.Services = maps.Clone(next.Services)
+				delete(checkAccess.Services, s.Name)
+				if _, _, msg = b.proposedKey(r, s, keys, checkAccess); msg != "" {
+					return errRefused
+				}
+				if err := store.MoveIn(keys, nil, map[string]string{keyName: val}); err != nil {
+					return err
+				}
+				if err := b.Proxy.CheckStoredKeyChange(next, keys); err != nil {
+					return err
+				}
+				return nil
+			},
+			func(saved *policy.Config, keys map[string]string, _ map[string]KeyMeta) {
+				b.Proxy.Swap(saved, keys)
+			},
+		)
+		if err != nil {
+			if errors.Is(err, errRefused) {
+				refuse(msg)
+				return
+			}
+			if refused := (*policy.StoredKeyError)(nil); errors.As(err, &refused) {
+				refuse(refused.Error())
+				return
+			}
+			b.fail(w, sid, err)
+			return
+		}
+		fields["new_service_key"] = keyName
+		fields["new_service_key_stored"] = true
+		b.Admin.Audit("key_added", sid, map[string]any{"key": keyName, "service": s.Name})
 	} else {
 		// The proposed service's key is picked, and the whole change checked, on
 		// the keys the save puts in force: a choice another writer undid
@@ -385,6 +495,12 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 				var key string
 				if key, waiting, msg = b.proposedKey(r, s, keys, *next); msg != "" {
 					return errRefused
+				}
+				if waiting && s.IsR2() {
+					waitingOwnerOnly = true
+				}
+				if next.Services == nil {
+					next.Services = map[string]policy.Service{}
 				}
 				next.Services[s.Name] = s.Service(key)
 				fields["new_service_key"], fields["new_service_key_waiting"] = key, waiting
@@ -425,7 +541,11 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 		done.Set("seal", "skipped")
 	}
 	if waiting {
-		done.Set("key", "waiting")
+		if waitingOwnerOnly {
+			done.Set("key", "waiting-owner")
+		} else {
+			done.Set("key", "waiting")
+		}
 	}
 	http.Redirect(w, r, "/access?"+done.Encode(), http.StatusSeeOther)
 }

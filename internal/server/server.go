@@ -418,6 +418,8 @@ func (h *Handler) fileRequest(w http.ResponseWriter, r *http.Request, snap *snap
 	if s := filed.NewService; s != nil {
 		if s.IsBitcoin() {
 			asked = append(asked, "new-service:"+s.Name+"=bitcoin:"+s.Network)
+		} else if s.IsR2() && s.R2 != nil {
+			asked = append(asked, "new-service:"+s.Name+"=r2:"+s.R2.Bucket+"/"+s.R2.Prefix)
 		} else {
 			asked = append(asked, "new-service:"+s.Name+"="+s.Base)
 		}
@@ -582,8 +584,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		service, rest, ok = signService, "/"+op, true
 		signingAuth, sealOp = policy.AuthAESGCMSeal, op
 	}
-	if signService, action := r2Route(r.URL.Path); signService != "" && signingAuth == "" {
-		service, rest, ok = signService, "/"+action, true
+	if signService, r2OK := r2Route(r.URL.Path); r2OK && signingAuth == "" {
+		service, rest, ok = signService, "/"+r2CredentialsAction, true
 		signingAuth = policy.AuthR2TempCredentials
 	}
 	signing := signingAuth != ""

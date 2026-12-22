@@ -22,6 +22,7 @@ import (
 	"github.com/gitmoot/keyring/internal/bitcoin"
 	"github.com/gitmoot/keyring/internal/fileutil"
 	"github.com/gitmoot/keyring/internal/policy"
+	"github.com/gitmoot/keyring/internal/r2"
 )
 
 const (
@@ -75,27 +76,32 @@ type Request struct {
 	Filed    time.Time `json:"filed"`
 }
 
-// NewService is a service an agent proposes: either a proxy API (where calls
-// go and how the key is sent) or a test-network Bitcoin signing service
-// (auth bitcoin-psbt-sign with network regtest, testnet or signet). Which key
-// is used is never the agent's choice: for a proxy service the owner picks an
-// existing key or a name for a key added later when approving; for a Bitcoin
-// service approving generates a fresh random key inside the keyring. A test
-// path is not part of it: the key page's Test picks among a shared key's
-// services, so an agent's path would not reliably test this one; the owner
-// sets it on the service page.
+// NewService is a service an agent proposes: a proxy API (where calls go and
+// how the key is sent), a test-network Bitcoin signing service (auth
+// bitcoin-psbt-sign with network regtest, testnet or signet), or a Cloudflare
+// R2 temporary-credentials service (auth r2-temp-credentials with r2 settings).
+// Which key is used is never the agent's choice: for a proxy or R2 service the
+// owner picks an unshared existing key or enters/names a new key when
+// approving; for a Bitcoin service approving generates a fresh random key
+// inside the keyring. A test path is not part of it: the key page's Test picks
+// among a shared key's services, so an agent's path would not reliably test
+// this one; the owner sets it on the service page.
 type NewService struct {
-	Name    string `json:"name"`
-	Base    string `json:"base,omitempty"`
-	Auth    string `json:"auth"`
-	Header  string `json:"header,omitempty"`
-	Param   string `json:"param,omitempty"`
-	Scheme  string `json:"scheme,omitempty"`
-	Network string `json:"network,omitempty"`
+	Name    string     `json:"name"`
+	Base    string     `json:"base,omitempty"`
+	Auth    string     `json:"auth"`
+	Header  string     `json:"header,omitempty"`
+	Param   string     `json:"param,omitempty"`
+	Scheme  string     `json:"scheme,omitempty"`
+	Network string     `json:"network,omitempty"`
+	R2      *r2.Config `json:"r2,omitempty"`
 }
 
 // IsBitcoin reports whether this proposes a test-network Bitcoin signing service.
 func (n NewService) IsBitcoin() bool { return n.Auth == policy.AuthBitcoinPSBTSign }
+
+// IsR2 reports whether this proposes a Cloudflare R2 temporary-credentials service.
+func (n NewService) IsR2() bool { return n.Auth == policy.AuthR2TempCredentials }
 
 // NetworkLabel is the capitalised test-network name for the approval card.
 func (n NewService) NetworkLabel() string {
@@ -111,13 +117,56 @@ func (n NewService) NetworkLabel() string {
 	}
 }
 
-// Check validates the proposed service fields, including Bitcoin network rules.
+// R2Lifetime formats the effective R2 credential lifetime in plain English.
+func (n NewService) R2Lifetime() string {
+	ttl := n.R2.EffectiveTTL()
+	if ttl%60 == 0 {
+		if m := ttl / 60; m == 1 {
+			return "1 minute"
+		} else {
+			return fmt.Sprintf("%d minutes", m)
+		}
+	}
+	return fmt.Sprintf("%d seconds", ttl)
+}
+
+// R2Can describes the R2 object permission in plain English for the approval card.
+func (n NewService) R2Can() string {
+	if n.R2 != nil && n.R2.Permission == r2.PermissionObjectReadOnly {
+		return "read and list only"
+	}
+	return "read, list, write, overwrite and delete"
+}
+
+// R2TokenPermission names the Cloudflare R2 API token permission to choose.
+func (n NewService) R2TokenPermission() string {
+	if n.R2 != nil && n.R2.Permission == r2.PermissionObjectReadOnly {
+		return "Object Read Only"
+	}
+	return "Object Read & Write"
+}
+
+// R2JurisdictionLabel returns the non-default jurisdiction name, or "".
+func (n NewService) R2JurisdictionLabel() string {
+	if n.R2 == nil || n.R2.Jurisdiction == "" || n.R2.Jurisdiction == r2.JurisdictionDefault {
+		return ""
+	}
+	return n.R2.Jurisdiction
+}
+
+// Check validates the proposed service fields, including Bitcoin and R2 rules.
 func (n NewService) Check() error {
 	if !n.IsBitcoin() && n.Network != "" {
 		return fmt.Errorf("service %s: network is only used with auth bitcoin-psbt-sign", n.Name)
 	}
+	if !n.IsR2() && n.R2 != nil {
+		return fmt.Errorf("service %s: r2 settings are only used with auth r2-temp-credentials", n.Name)
+	}
 	if n.IsBitcoin() && (n.Base != "" || n.Header != "" || n.Param != "" || n.Scheme != "") {
 		return fmt.Errorf("service %s: bitcoin-psbt-sign does not take base, header, param or scheme", n.Name)
+	}
+	if n.IsR2() && (n.Base != "" || n.Header != "" || n.Param != "" || n.Scheme != "" || n.Network != "") {
+		return fmt.Errorf("service %s: r2-temp-credentials does not take base, header, param, scheme or network", n.Name)
 	}
 	return policy.CheckProposedService(n.Name, n.Service(""))
 }
@@ -132,6 +181,18 @@ func (n NewService) Service(key string) policy.Service {
 				Network: n.Network,
 				Paths:   slices.Clone(bitcoin.TestPresets.Taproot),
 			},
+		}
+	}
+	if n.IsR2() {
+		var r2Copy *r2.Config
+		if n.R2 != nil {
+			c := *n.R2
+			r2Copy = &c
+		}
+		return policy.Service{
+			Key:  key,
+			Auth: n.Auth,
+			R2:   r2Copy,
 		}
 	}
 	return policy.Service{Base: n.Base, Key: key, Auth: n.Auth, Header: n.Header, Param: n.Param, Scheme: n.Scheme}
@@ -324,5 +385,18 @@ func (s *Store) Take(id string) (Request, bool, error) {
 }
 
 func sameNewService(a, b *NewService) bool {
-	return a == b || a != nil && b != nil && *a == *b
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Name == b.Name &&
+		a.Base == b.Base &&
+		a.Auth == b.Auth &&
+		a.Header == b.Header &&
+		a.Param == b.Param &&
+		a.Scheme == b.Scheme &&
+		a.Network == b.Network &&
+		(a.R2 == b.R2 || (a.R2 != nil && b.R2 != nil && *a.R2 == *b.R2))
 }

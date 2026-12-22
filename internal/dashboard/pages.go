@@ -275,6 +275,15 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 {{with .NewService}}{{if .IsBitcoin}}<p>A new {{.NetworkLabel}} signing service <b>{{.Name}}</b>. Approving makes a fresh random key inside the keyring; nobody sees it, it cannot be shown or exported. Fund it by sending to its addresses.</p>
 {{if index $.Taken $rq.ID}}<p class="warnbox">A service named {{.Name}} exists now, so this proposal cannot be approved: decline it.</p>{{end}}
 {{with index $.BitcoinKeyTaken $rq.ID}}<p class="warnbox">The generated key name <span class="mono">{{.Key}}</span> is already taken{{if .Service}} by service <a class="chip" href="/services/{{.Service}}">{{.Service}}</a>{{else}} in the key store{{end}}, so approving will be refused: {{if .Service}}decline this request and ask for another service name{{else}}delete <a href="/keys/{{.Key}}">{{.Key}}</a> on the Keys page first, or decline this request and ask for another service name{{end}}.</p>{{end}}
+{{else if .IsR2}}<p>A new Cloudflare R2 temporary-credentials service <b>{{.Name}}</b>, with <code>POST /credentials</code> access to it.</p>
+<p>Gives out S3 credentials for up to {{.R2Lifetime}} at a time. Bucket: <code>{{.R2.Bucket}}</code>. Only keys starting with: <code>{{.R2.Prefix}}</code>. Can: {{.R2Can}}.</p>
+<p>Cloudflare account ID: <code>{{.R2.AccountID}}</code>{{with .R2JurisdictionLabel}} · Jurisdiction: <code>{{.}}</code>{{end}}.</p>
+<p class="warnbox">The keyring cannot take back credentials already issued; they end by themselves.</p>
+{{if index $.Taken $rq.ID}}<p class="warnbox">A service named {{.Name}} exists now, so this proposal cannot be approved: decline it.</p>{{end}}
+<div class="two"><label>R2 parent key<select name="key"><option value="{{$.NewKeyChoice}}" selected>A new key (enter below, or leave empty to add later)</option>{{range index $.KeyMenu $rq.ID}}<option value="{{.}}">{{.}}</option>{{end}}</select></label>
+<label>Name of the new key<input name="new_key" value="{{index $.KeySuggest $rq.ID}}" autocomplete="off" spellcheck="false" autocapitalize="none"></label></div>
+<label>New key value (optional; leave empty to add later on the Keys page)<input type="password" name="new_key_value" autocomplete="off" placeholder="ACCESS_KEY_ID:SECRET_ACCESS_KEY"></label>
+<p class="hint">Format: <code>ACCESS_KEY_ID:SECRET_ACCESS_KEY</code> (32 lowercase hex characters, <code>:</code>, 64 lowercase hex characters). In Cloudflare, open <b>R2 → Manage R2 API Tokens → Create API token</b>, choose <b>{{.R2TokenPermission}}</b> for <b>ONLY</b> bucket <code>{{.R2.Bucket}}</code>, and copy the Access Key ID and Secret Access Key. Only keys not used by any other service can be picked; the agent cannot store this key.</p>
 {{else}}<p>A new service <b>{{.Name}}</b>, with full access to it</p>
 <p>Calls go to <code>{{.Base}}</code>; the key is sent as {{.SentAs}}.</p>
 {{if .Plain}}<p class="warnbox">This address is not HTTPS: the key would cross the network unencrypted.</p>{{end}}

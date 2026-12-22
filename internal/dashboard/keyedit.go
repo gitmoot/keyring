@@ -276,9 +276,12 @@ func (b *Backend) moveValues(moves, add map[string]string, notes func(meta map[s
 				return errSealRename
 			}
 		}
-		for to := range add {
+		for to, v := range add {
 			if base, _ := store.SplitPart(to); sealHeld(keys, base) || cfg.SealKeyOf(base) != "" {
 				return errSealEdit
+			}
+			if r2KeyInvalidForServices(cfg.Services, to, v) {
+				return moveRefused{code: "r2-format"}
 			}
 		}
 		if err := checkMoves(cfg, keys, moves, add); err != nil {

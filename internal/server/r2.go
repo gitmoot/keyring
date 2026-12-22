@@ -40,23 +40,23 @@ type R2Audit struct {
 	ExpiresAt  string `json:"expires_at"`
 }
 
-// r2Route resolves "/_keyring/r2/<service>/credentials" to (service, "credentials"),
-// or ("", "") when path is not an R2 credentials route.
-func r2Route(path string) (service, action string) {
+// r2Route resolves "/_keyring/r2/<service>/credentials" to (service, true),
+// or ("", false) when path is not an R2 credentials route.
+func r2Route(path string) (service string, ok bool) {
 	rest, found := strings.CutPrefix(path, r2Prefix)
 	if !found {
-		return "", ""
+		return "", false
 	}
 	svc, act, ok := strings.Cut(rest, "/")
 	if !ok || svc == "" || act != r2CredentialsAction {
-		return "", ""
+		return "", false
 	}
 	for _, r := range svc {
 		if r == '/' || r == '%' || r == '?' || r < 33 || r > 126 {
-			return "", ""
+			return "", false
 		}
 	}
-	return svc, act
+	return svc, true
 }
 
 // decodeR2CredentialsRequest accepts only an empty body (or whitespace) or an
@@ -104,7 +104,7 @@ func (h *Handler) serveR2Credentials(
 		fail(http.StatusServiceUnavailable, fmt.Sprintf("stored key %s is not ACCESS_KEY_ID:SECRET_ACCESS_KEY (32 lowercase hex, ':', 64 lowercase hex); replace it in the dashboard", svc.Key))
 		return
 	}
-	cred, _, err := r2.Mint(accessKeyID, secretAccessKey, svc.R2.Config(), now)
+	cred, err := r2.Mint(accessKeyID, secretAccessKey, *svc.R2, now)
 	if err != nil {
 		h.refund(roleName, service, access.DailyRequests, day)
 		fail(http.StatusServiceUnavailable, "R2 credential minting unavailable")

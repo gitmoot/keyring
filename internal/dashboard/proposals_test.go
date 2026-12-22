@@ -2,6 +2,7 @@ package dashboard
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/gitmoot/keyring/internal/bitcoin"
 	"github.com/gitmoot/keyring/internal/policy"
+	"github.com/gitmoot/keyring/internal/r2"
 	"github.com/gitmoot/keyring/internal/requests"
 	"github.com/gitmoot/keyring/internal/server"
 	"github.com/gitmoot/keyring/internal/store"
@@ -485,4 +487,377 @@ func TestBitcoinProposalCardShowsTakenKeyName(t *testing.T) {
 			t.Fatalf("unexpected taken warning on free key name:\n%s", page)
 		}
 	})
+}
+
+func (e *env) fileRequestHTTP(body string) *httptest.ResponseRecorder {
+	e.t.Helper()
+	if e.backend.Requests == nil {
+		e.backend.Requests = requests.Open(filepath.Join(e.t.TempDir(), "requests.json"))
+		e.proxy.SetRequests(e.backend.Requests)
+	}
+	req := httptest.NewRequest(http.MethodPost, server.RequestsPath, strings.NewReader(body))
+	req.RemoteAddr = "127.0.0.1:12345"
+	w := httptest.NewRecorder()
+	e.proxy.ServeHTTP(w, req)
+	return w
+}
+
+func (e *env) callR2Mint(service, roleToken string) *httptest.ResponseRecorder {
+	e.t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/_keyring/r2/"+service+"/credentials", strings.NewReader("{}"))
+	req.RemoteAddr = "127.0.0.1:12345"
+	req.Header.Set("X-Keyring-Token", roleToken)
+	w := httptest.NewRecorder()
+	e.proxy.ServeHTTP(w, req)
+	return w
+}
+
+func decodeR2JWTClaims(t *testing.T, sessionToken string) map[string]any {
+	t.Helper()
+	raw, err := base64.StdEncoding.DecodeString(sessionToken)
+	if err != nil {
+		t.Fatalf("decode session token: %v", err)
+	}
+	jwtStr, ok := strings.CutPrefix(string(raw), "jwt/")
+	if !ok {
+		t.Fatalf("session token missing jwt/ prefix: %q", string(raw))
+	}
+	parts := strings.Split(jwtStr, ".")
+	if len(parts) != 3 {
+		t.Fatalf("jwt has %d parts, want 3", len(parts))
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		t.Fatalf("decode jwt payload: %v", err)
+	}
+	var claims map[string]any
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		t.Fatalf("unmarshal jwt claims: %v", err)
+	}
+	return claims
+}
+
+func TestR2ProposalEndToEnd(t *testing.T) {
+	e := newEnv(t)
+	// Also store an unused valid R2 key so we verify it IS offered, while API_KEY (used by service "api") is NOT offered.
+	unusedKeyVal := "11111111111111111111111111111111:2222222222222222222222222222222222222222222222222222222222222222"
+	if err := store.Set(e.backend.StorePath, "UNUSED_R2_KEY", unusedKeyVal); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Set(e.backend.StorePath, "UNUSED_NON_R2", "plain-api-token"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Agent files proposal via HTTP intake.
+	payload := `{"role":"phobos","services":[],"new_service":{"name":"r2-workspace","auth":"r2-temp-credentials","r2":{"account_id":"` + r2TestAccount + `","bucket":"my-bucket","prefix":"workspace/sub/","permission":"object-read-write","ttl_seconds":900,"jurisdiction":"eu"}},"note":"sync artifacts"}`
+	w := e.fileRequestHTTP(payload)
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("file R2 request: %d %s", w.Code, w.Body.String())
+	}
+	pending, err := e.backend.Requests.Pending()
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("pending = %+v, err = %v", pending, err)
+	}
+	req := pending[0]
+
+	// 2. Card shows every setting in plain English, offers only unused valid R2 keys, never offers shared API_KEY.
+	page := e.request("GET", "/access", nil).Body.String()
+	for _, want := range []string{
+		"Gives out S3 credentials for up to 15 minutes at a time.",
+		"Bucket: <code>my-bucket</code>.",
+		"Only keys starting with: <code>workspace/sub/</code>.",
+		"Can: read, list, write, overwrite and delete.",
+		"Cloudflare account ID: <code>" + r2TestAccount + "</code>",
+		"Jurisdiction: <code>eu</code>",
+		"The keyring cannot take back credentials already issued; they end by themselves.",
+		"ACCESS_KEY_ID:SECRET_ACCESS_KEY",
+		"Manage R2 API Tokens",
+		"Object Read &amp; Write",
+		"ONLY",
+		`<option value="UNUSED_R2_KEY">UNUSED_R2_KEY</option>`,
+	} {
+		if !strings.Contains(page, want) {
+			t.Errorf("R2 proposal card missing %q:\n%s", want, page)
+		}
+	}
+	if strings.Contains(page, `<option value="API_KEY">`) {
+		t.Fatal("R2 proposal card offered shared key API_KEY")
+	}
+	if strings.Contains(page, `<option value="UNUSED_NON_R2">`) {
+		t.Fatal("R2 proposal card offered non-R2 formatted key UNUSED_NON_R2")
+	}
+
+	// 3. Approve with malformed key value: refused with format message, value never echoed, nothing saved.
+	beforeAccess, _ := os.ReadFile(e.proxy.Config().AccessFile)
+	badVal := "super-secret-malformed-r2-value-999"
+	w = e.approve(req, url.Values{
+		"key":           {newKeyChoice},
+		"new_key":       {"R2_WORKSPACE_API_KEY"},
+		"new_key_value": {badVal},
+	})
+	if w.Code != http.StatusConflict {
+		t.Fatalf("malformed key approval: got %d, want 409", w.Code)
+	}
+	if !strings.Contains(w.Body.String(), "ACCESS_KEY_ID:SECRET_ACCESS_KEY") {
+		t.Fatalf("malformed key refusal missing format hint: %s", w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), badVal) || strings.Contains(e.audit.String(), badVal) {
+		t.Fatal("malformed key value was echoed in response or audit")
+	}
+	if afterAccess, _ := os.ReadFile(e.proxy.Config().AccessFile); !bytes.Equal(beforeAccess, afterAccess) {
+		t.Fatal("refused malformed key changed access file")
+	}
+
+	// 4. Approve with shared key (race simulation): refused with clear message, nothing saved.
+	w = e.approve(req, url.Values{"key": {"API_KEY"}})
+	if w.Code != http.StatusConflict {
+		t.Fatalf("shared key approval: got %d, want 409", w.Code)
+	}
+	if !strings.Contains(w.Body.String(), "cannot be shared") {
+		t.Fatalf("shared key refusal unclear: %s", w.Body.String())
+	}
+	if afterAccess, _ := os.ReadFile(e.proxy.Config().AccessFile); !bytes.Equal(beforeAccess, afterAccess) {
+		t.Fatal("refused shared key changed access file")
+	}
+
+	// 5. Approve with valid key (with surrounding whitespace trimmed) -> mint works and JWT claims match.
+	w = e.approve(req, url.Values{
+		"key":           {newKeyChoice},
+		"new_key":       {"R2_WORKSPACE_API_KEY"},
+		"new_key_value": {"  " + r2TestKeyVal + "\n"},
+	})
+	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/access?done=approved" {
+		t.Fatalf("approve with key: %d loc=%q body=%s", w.Code, w.Header().Get("Location"), w.Body.String())
+	}
+	if strings.Contains(e.audit.String(), r2TestSecret) {
+		t.Fatal("audit leaked R2 secret on approval")
+	}
+
+	// Verify grant is strictly POST /credentials.
+	grant := e.proxy.Config().Roles["phobos"].Access["r2-workspace"]
+	if !slices.Equal(grant.Methods, []string{"POST"}) || !slices.Equal(grant.Paths, []string{"/credentials"}) {
+		t.Fatalf("grant = %+v, want POST [/credentials]", grant)
+	}
+
+	// Mint works and JWT claims match the proposal.
+	mintResp := e.callR2Mint("r2-workspace", token)
+	if mintResp.Code != http.StatusOK {
+		t.Fatalf("mint after approval: %d %s", mintResp.Code, mintResp.Body.String())
+	}
+	var cred r2.Credential
+	if err := json.Unmarshal(mintResp.Body.Bytes(), &cred); err != nil {
+		t.Fatal(err)
+	}
+	if cred.Bucket != "my-bucket" || cred.Prefix != "workspace/sub/" || cred.Permission != "object-read-write" ||
+		cred.AccessKeyId != r2TestID || cred.Endpoint != "https://"+r2TestAccount+".eu.r2.cloudflarestorage.com" {
+		t.Fatalf("unexpected credential: %+v", cred)
+	}
+	claims := decodeR2JWTClaims(t, cred.SessionToken)
+	if claims["sub"] != r2TestAccount || claims["iss"] != r2TestID ||
+		claims["aud"] != r2TestAccount+".eu.r2.cloudflarestorage.com" ||
+		claims["bucket"] != "my-bucket" || claims["scope"] != "object-read-write" {
+		t.Fatalf("unexpected JWT claims: %+v", claims)
+	}
+	pathsClaim, _ := claims["paths"].(map[string]any)
+	prefixes, _ := pathsClaim["prefixPaths"].([]any)
+	if len(prefixes) != 1 || prefixes[0] != "workspace/sub/" {
+		t.Fatalf("unexpected JWT prefixPaths: %+v", pathsClaim)
+	}
+	if int64(claims["exp"].(float64))-int64(claims["iat"].(float64)) != 900 {
+		t.Fatalf("JWT ttl = %v, want 900", claims["exp"].(float64)-claims["iat"].(float64))
+	}
+}
+
+func TestR2ProposalWaitingKeyStoreKeyRefusedAndKeyPageValidation(t *testing.T) {
+	e := newEnv(t)
+	payload := `{"role":"phobos","services":[],"new_service":{"name":"r2-ro","auth":"r2-temp-credentials","r2":{"account_id":"` + r2TestAccount + `","bucket":"ro-bucket","prefix":"logs/","permission":"object-read-only","ttl_seconds":300}}}`
+	if w := e.fileRequestHTTP(payload); w.Code != http.StatusAccepted {
+		t.Fatalf("file R2 request: %d %s", w.Code, w.Body.String())
+	}
+	pending, _ := e.backend.Requests.Pending()
+	req := pending[0]
+
+	// Read-only wording on card.
+	page := e.request("GET", "/access", nil).Body.String()
+	for _, want := range []string{
+		"Gives out S3 credentials for up to 5 minutes at a time.",
+		"Can: read and list only.",
+		"Object Read Only",
+	} {
+		if !strings.Contains(page, want) {
+			t.Errorf("read-only R2 card missing %q:\n%s", want, page)
+		}
+	}
+
+	// Approve leaving key value empty for later.
+	w := e.approve(req, url.Values{
+		"key":     {newKeyChoice},
+		"new_key": {"R2_RO_KEY"},
+	})
+	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/access?done=approved&key=waiting-owner" {
+		t.Fatalf("approve waiting: %d loc=%q body=%s", w.Code, w.Header().Get("Location"), w.Body.String())
+	}
+	noticePage := e.request("GET", "/access?done=approved&key=waiting-owner", nil).Body.String()
+	if !strings.Contains(noticePage, "add its key on the Keys page") || strings.Contains(noticePage, "store-key") {
+		t.Fatalf("waiting notice wrong: %s", noticePage)
+	}
+
+	// Mint before key is stored gives clear 503.
+	if mint := e.callR2Mint("r2-ro", token); mint.Code != http.StatusServiceUnavailable {
+		t.Fatalf("mint before key stored: got %d, want 503 (%s)", mint.Code, mint.Body.String())
+	}
+
+	// store-key stays refused (403) for R2 services.
+	skReq := httptest.NewRequest(http.MethodPost, "/_keyring/services/r2-ro/key", strings.NewReader(r2TestKeyVal))
+	skReq.RemoteAddr = "127.0.0.1:12345"
+	skReq.Header.Set("X-Keyring-Token", token)
+	skW := httptest.NewRecorder()
+	e.proxy.ServeHTTP(skW, skReq)
+	if skW.Code != http.StatusForbidden {
+		t.Fatalf("store-key on R2 service: got %d, want 403 (%s)", skW.Code, skW.Body.String())
+	}
+
+	// Adding malformed key via POST /keys is refused with format message and never echoed.
+	badVal := "bad-add-key-secret-xyz"
+	addW := e.request("POST", "/keys", url.Values{
+		"name":     {"R2_RO_KEY"},
+		"value":    {badVal},
+		"password": {password},
+	})
+	if addW.Code != http.StatusBadRequest || !strings.Contains(addW.Body.String(), "ACCESS_KEY_ID:SECRET_ACCESS_KEY") {
+		t.Fatalf("addKey malformed R2 value: %d %s", addW.Code, addW.Body.String())
+	}
+	if strings.Contains(addW.Body.String(), badVal) {
+		t.Fatal("addKey echoed malformed R2 key value")
+	}
+
+	// Adding malformed value via POST /keys/{name}/add-value is also refused.
+	addValW := e.request("POST", "/keys/R2_RO_KEY/add-value", url.Values{
+		"value":    {badVal},
+		"password": {password},
+	})
+	if addValW.Code != http.StatusSeeOther || !strings.Contains(addValW.Header().Get("Location"), "error=r2-format") {
+		t.Fatalf("addValue malformed R2 value: %d loc=%q", addValW.Code, addValW.Header().Get("Location"))
+	}
+
+	// Owner adds valid key on Keys page -> mint succeeds!
+	if okW := e.request("POST", "/keys", url.Values{
+		"name":     {"R2_RO_KEY"},
+		"value":    {r2TestKeyVal},
+		"password": {password},
+	}); okW.Code != http.StatusSeeOther {
+		t.Fatalf("addKey valid R2 value: %d %s", okW.Code, okW.Body.String())
+	}
+	if mint := e.callR2Mint("r2-ro", token); mint.Code != http.StatusOK {
+		t.Fatalf("mint after adding key: %d %s", mint.Code, mint.Body.String())
+	}
+}
+
+func TestR2ProposalEscapesHostileValuesAndEnforcesAgentBoundaries(t *testing.T) {
+	e := newEnv(t)
+
+	// Agent cannot choose key (unknown JSON field) or overwrite existing service "api".
+	for name, body := range map[string]string{
+		"agent supplies key": `{"role":"phobos","services":[],"new_service":{"name":"r2-x","key":"API_KEY","auth":"r2-temp-credentials","r2":{"account_id":"` + r2TestAccount + `","bucket":"my-bucket","prefix":"a/","permission":"object-read-only"}}}`,
+		"existing service":   `{"role":"phobos","services":[],"new_service":{"name":"api","auth":"r2-temp-credentials","r2":{"account_id":"` + r2TestAccount + `","bucket":"my-bucket","prefix":"a/","permission":"object-read-only"}}}`,
+		"bad prefix":         `{"role":"phobos","services":[],"new_service":{"name":"r2-x","auth":"r2-temp-credentials","r2":{"account_id":"` + r2TestAccount + `","bucket":"my-bucket","prefix":"../escape/","permission":"object-read-only"}}}`,
+	} {
+		if w := e.fileRequestHTTP(body); w.Code != http.StatusBadRequest {
+			t.Errorf("%s: got %d, want 400 (%s)", name, w.Code, w.Body.String())
+		}
+	}
+
+	// Hostile note and long prefix are escaped and shown in full.
+	longPrefix := "team-alpha/env=prod/sub_dir/" + strings.Repeat("a", 80) + "/"
+	hostileNote := `<script>alert("xss")</script> & "quotes"`
+	e.backend.Requests = requests.Open(filepath.Join(e.t.TempDir(), "requests.json"))
+	// Also test escaping if a tampered request file somehow contained HTML in bucket/prefix.
+	rawHostile := `[{"id":"hostile1","role":"phobos","services":[],"new_service":{"name":"r2-xss","auth":"r2-temp-credentials","r2":{"account_id":"` + r2TestAccount + `","bucket":"<b>b</b>","prefix":"<img src=x>/","permission":"object-read-only"}},"note":"` + strings.ReplaceAll(hostileNote, `"`, `\"`) + `","from":"100.64.0.20","filed":"2026-12-22T12:00:00Z"}]`
+	rawPath := filepath.Join(e.t.TempDir(), "hostile.json")
+	if err := os.WriteFile(rawPath, []byte(rawHostile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.backend.Requests = requests.Open(rawPath)
+	page := e.request("GET", "/access", nil).Body.String()
+	for _, forbidden := range []string{`<script>alert`, `<b>b</b>`, `<img src=x>`} {
+		if strings.Contains(page, forbidden) {
+			t.Fatalf("unescaped HTML %q found in card:\n%s", forbidden, page)
+		}
+	}
+	for _, escaped := range []string{`&lt;script&gt;alert`, `&lt;b&gt;b&lt;/b&gt;`, `&lt;img src=x&gt;/`} {
+		if !strings.Contains(page, escaped) {
+			t.Fatalf("escaped text %q missing from card", escaped)
+		}
+	}
+
+	// Valid long prefix is shown in full (never truncated).
+	e.backend.Requests = requests.Open(filepath.Join(e.t.TempDir(), "requests2.json"))
+	e.proxy.SetRequests(e.backend.Requests)
+	if _, err := e.backend.Requests.File(requests.Request{
+		Role: "phobos",
+		Note: hostileNote,
+		NewService: &requests.NewService{
+			Name: "r2-long",
+			Auth: policy.AuthR2TempCredentials,
+			R2: &r2.Config{
+				AccountID:  r2TestAccount,
+				Bucket:     "my-bucket",
+				Prefix:     longPrefix,
+				Permission: r2.PermissionObjectReadOnly,
+			},
+		},
+	}, e.proxy.Config().AccessList, "100.64.0.20", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	page = e.request("GET", "/access", nil).Body.String()
+	if !strings.Contains(page, longPrefix) {
+		t.Fatalf("long prefix was truncated or omitted from card")
+	}
+	if strings.Contains(page, `<script>alert`) {
+		t.Fatal("hostile note was not escaped")
+	}
+
+	// Unauthenticated caller (agent) cannot approve the request.
+	req := httptest.NewRequest(http.MethodPost, "/requests/anything", strings.NewReader("answer=approve&password="+password))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	unauthW := httptest.NewRecorder()
+	e.backend.Admin.ServeHTTP(unauthW, req)
+	if unauthW.Code == http.StatusSeeOther && strings.Contains(unauthW.Header().Get("Location"), "done=approved") {
+		t.Fatal("unauthenticated caller approved request")
+	}
+}
+
+func TestR2ApproveExistingMalformedKeyRefused(t *testing.T) {
+	e := newEnv(t)
+	badVal := "malformed-existing-r2-secret-777"
+	if err := store.Set(e.backend.StorePath, "MALFORMED_R2", badVal); err != nil {
+		t.Fatal(err)
+	}
+	payload := `{"role":"phobos","services":[],"new_service":{"name":"r2-existing-bad","auth":"r2-temp-credentials","r2":{"account_id":"` + r2TestAccount + `","bucket":"my-bucket","prefix":"workspace/","permission":"object-read-only"}}}`
+	if w := e.fileRequestHTTP(payload); w.Code != http.StatusAccepted {
+		t.Fatalf("file R2 request: %d %s", w.Code, w.Body.String())
+	}
+	pending, err := e.backend.Requests.Pending()
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("pending = %+v, err = %v", pending, err)
+	}
+	beforeAccess, _ := os.ReadFile(e.proxy.Config().AccessFile)
+
+	w := e.approve(pending[0], url.Values{"key": {"MALFORMED_R2"}})
+	if w.Code != http.StatusConflict {
+		t.Fatalf("approve with existing malformed key: got %d, want 409 (%s)", w.Code, w.Body.String())
+	}
+	body := w.Body.String()
+	if !strings.Contains(body, "The value is not ACCESS_KEY_ID:SECRET_ACCESS_KEY") || !strings.Contains(body, "so it was not saved.") {
+		t.Fatalf("refusal missing shared R2 format message: %s", body)
+	}
+	if strings.Contains(body, badVal) || strings.Contains(e.audit.String(), badVal) {
+		t.Fatal("malformed existing key value was echoed in response or audit")
+	}
+	if afterAccess, _ := os.ReadFile(e.proxy.Config().AccessFile); !bytes.Equal(beforeAccess, afterAccess) {
+		t.Fatal("refused approval changed access file")
+	}
+	if _, exists := e.proxy.Config().Services["r2-existing-bad"]; exists {
+		t.Fatal("refused approval added service")
+	}
 }

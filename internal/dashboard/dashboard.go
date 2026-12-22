@@ -1185,6 +1185,36 @@ func (b *Backend) renderNewKeyBitcoin(w http.ResponseWriter, sid string, status 
 // call fail (#109).
 var errValueControl = errors.New("the value has a line break or control character")
 
+// r2KeyFormatMessage is the refusal message when a key value entered for an
+// r2-temp-credentials service does not match ACCESS_KEY_ID:SECRET_ACCESS_KEY.
+// It never echoes the entered value.
+const r2KeyFormatMessage = `The value is not ACCESS_KEY_ID:SECRET_ACCESS_KEY (32 lowercase hex, ":", 64 lowercase hex), so it was not saved.`
+
+// r2KeyFormatProblem returns r2KeyFormatMessage when value is non-empty and
+// is not ACCESS_KEY_ID:SECRET_ACCESS_KEY (32 lowercase hex, ':', 64 lowercase
+// hex), or "" when value is empty or valid. It never echoes value.
+func r2KeyFormatProblem(value string) string {
+	if value == "" {
+		return ""
+	}
+	if _, _, ok := r2.ParseParentKey(value); !ok {
+		return r2KeyFormatMessage
+	}
+	return ""
+}
+
+// r2KeyInvalidForServices reports whether target is the key of an
+// r2-temp-credentials service in services and value is a non-empty value that
+// is not a valid R2 parent key.
+func r2KeyInvalidForServices(services map[string]policy.Service, target, value string) bool {
+	for _, svc := range services {
+		if svc.Key == target && svc.Auth == policy.AuthR2TempCredentials {
+			return r2KeyFormatProblem(value) != ""
+		}
+	}
+	return false
+}
+
 // checkValue trims whitespace around a pasted value and refuses a value with
 // a line break or control character inside it (#109) or a seal key prefix.
 func checkValue(raw string) (string, error) {
@@ -1420,10 +1450,17 @@ func (b *Backend) addKey(w http.ResponseWriter, r *http.Request, sid string) {
 				return err
 			}
 			// A service may wait for this name already: no service but a
-			// Bitcoin signing service may get a Bitcoin key.
+			// Bitcoin signing service may get a Bitcoin key, and an R2
+			// service's key must be ACCESS_KEY_ID:SECRET_ACCESS_KEY.
 			if err := b.Proxy.CheckStoredKeyChange(cfg.AccessList, keys); err != nil {
 				status, refusal = http.StatusBadRequest, err.Error()
 				return errRefused
+			}
+			for k, v := range values {
+				if r2KeyInvalidForServices(cfg.Services, k, v) {
+					status, refusal = http.StatusBadRequest, r2KeyFormatMessage
+					return errRefused
+				}
 			}
 			return nil
 		},
@@ -1471,7 +1508,7 @@ type connectForm struct {
 	// Bitcoin: the settings of a bitcoin-psbt-sign service (#201).
 	Bitcoin *policy.Bitcoin
 	// R2: the settings of an r2-temp-credentials service (#287).
-	R2 *policy.R2
+	R2 *r2.Config
 }
 
 // agentSettings is what an agent may hand the owner to paste: the same
@@ -1524,7 +1561,7 @@ type agentSettings struct {
 	// script, sighash (#201).
 	Bitcoin *policy.Bitcoin `json:"bitcoin,omitempty"`
 	// R2 makes an "r2-temp-credentials" service (#287).
-	R2 *policy.R2 `json:"r2,omitempty"`
+	R2 *r2.Config `json:"r2,omitempty"`
 	// TestMethod is taken so a service copied from access.json pastes as
 	// it is; the dashboard does not change it (see testMethodKept).
 	TestMethod string `json:"test_method,omitempty"`
@@ -2073,7 +2110,6 @@ func (b *Backend) testKey(w http.ResponseWriter, r *http.Request, sid string) {
 	var pool server.PoolValues
 	var testErr error
 	r2Local := svc.Auth == policy.AuthR2TempCredentials
-	r2Valid := false
 	if r2Local {
 		v, ok := keys[svc.Key]
 		if !ok || v == "" {
@@ -2084,10 +2120,8 @@ func (b *Backend) testKey(w http.ResponseWriter, r *http.Request, sid string) {
 		id, secret, valid := r2.ParseParentKey(v)
 		if !valid {
 			testErr = errors.New("stored key is not ACCESS_KEY_ID:SECRET_ACCESS_KEY (32 lowercase hex, ':', 64 lowercase hex)")
-		} else if _, _, err := r2.Mint(id, secret, svc.R2.Config(), b.Now()); err != nil {
+		} else if _, err := r2.Mint(id, secret, *svc.R2, b.Now()); err != nil {
 			testErr = err
-		} else {
-			r2Valid = true
 		}
 	} else if svc.KeyPool {
 		// A pool is tested as a call goes (server.TestPool): the proxy
@@ -2125,7 +2159,7 @@ func (b *Backend) testKey(w http.ResponseWriter, r *http.Request, sid string) {
 	switch {
 	case testErr != nil:
 		m.Status, m.Reason = "failing", testErr.Error()
-	case r2Local && r2Valid:
+	case r2Local:
 		m.Status = "format-ok"
 	case status >= 200 && status < 300:
 		m.Status = "working"
@@ -2180,8 +2214,8 @@ func (b *Backend) testKey(w http.ResponseWriter, r *http.Request, sid string) {
 		return
 	}
 	if r2Local {
-		b.Admin.Audit("key_tested", sid, map[string]any{"key": name, "service": sname, "local": true, "valid": r2Valid})
-		if r2Valid {
+		b.Admin.Audit("key_tested", sid, map[string]any{"key": name, "service": sname, "local": true, "valid": testErr == nil})
+		if testErr == nil {
 			http.Redirect(w, r, "/keys/"+name+"?done=r2-tested", http.StatusSeeOther)
 			return
 		}
@@ -2296,12 +2330,8 @@ func (b *Backend) replaceKey(w http.ResponseWriter, r *http.Request, sid string)
 				return refuse(url.Values{"error": {"bitcoin-incompatible"}, "service": {svcName}})
 			}
 		}
-		for _, svc := range cfg.Services {
-			if svc.Key == target && svc.Auth == policy.AuthR2TempCredentials {
-				if _, _, ok := r2.ParseParentKey(value); !ok {
-					return refuse(url.Values{"error": {"r2-format"}})
-				}
-			}
+		if r2KeyInvalidForServices(cfg.Services, target, value) {
+			return refuse(url.Values{"error": {"r2-format"}})
 		}
 		return nil
 	}})

@@ -151,3 +151,74 @@ func TestRequestCLIBitcoinProposal(t *testing.T) {
 		t.Fatalf("bitcoin proposal with --base: exit=%d calls=%d stderr=%q", code, calls, stderr.String())
 	}
 }
+
+func TestRequestCLIR2Proposal(t *testing.T) {
+	var gotBody []byte
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		buf := new(bytes.Buffer)
+		_, _ = buf.ReadFrom(r.Body)
+		gotBody = buf.Bytes()
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"id":"r2-req-1"}`))
+	}))
+	defer srv.Close()
+
+	acct := "0123456789abcdef0123456789abcdef"
+	var stdout, stderr bytes.Buffer
+	code := run([]string{
+		"request", "--upstream", srv.URL, "--role", "phobos",
+		"--new-service", "r2-workspace", "--auth", "r2-temp-credentials",
+		"--r2-account", acct, "--r2-bucket", "my-bucket", "--r2-prefix", "workspace/",
+		"--r2-permission", "object-read-write", "--r2-ttl", "300", "--r2-jurisdiction", "eu",
+		"--note", "workspace sync",
+	}, strings.NewReader(""), &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("r2 proposal exit=%d stderr=%q", code, stderr.String())
+	}
+	if calls != 1 {
+		t.Fatalf("expected 1 server call, got %d", calls)
+	}
+	var req requests.Request
+	if err := json.Unmarshal(gotBody, &req); err != nil {
+		t.Fatalf("decode request JSON %q: %v", gotBody, err)
+	}
+	if req.Role != "phobos" || req.Note != "workspace sync" || req.NewService == nil || req.NewService.R2 == nil {
+		t.Fatalf("unexpected request: %+v", req)
+	}
+	r2c := req.NewService.R2
+	if req.NewService.Name != "r2-workspace" || req.NewService.Auth != "r2-temp-credentials" ||
+		r2c.AccountID != acct || r2c.Bucket != "my-bucket" || r2c.Prefix != "workspace/" ||
+		r2c.Permission != "object-read-write" || r2c.TTLSeconds != 300 || r2c.Jurisdiction != "eu" {
+		t.Fatalf("unexpected r2 proposal: %+v %+v", req.NewService, r2c)
+	}
+	if !strings.Contains(stdout.String(), "request r2-req-1 filed") || !strings.Contains(stdout.String(), "r2-temp-credentials my-bucket/workspace/") {
+		t.Fatalf("unexpected stdout: %q", stdout.String())
+	}
+
+	// Refused locally without contacting the server.
+	refusedCases := map[string][]string{
+		"base with r2":       {"request", "--upstream", srv.URL, "--role", "phobos", "--new-service", "r2-x", "--auth", "r2-temp-credentials", "--r2-account", acct, "--r2-bucket", "my-bucket", "--r2-prefix", "a/", "--r2-permission", "object-read-only", "--base", "https://api.example.com"},
+		"header with r2":     {"request", "--upstream", srv.URL, "--role", "phobos", "--new-service", "r2-x", "--auth", "r2-temp-credentials", "--r2-account", acct, "--r2-bucket", "my-bucket", "--r2-prefix", "a/", "--r2-permission", "object-read-only", "--header", "X-Key"},
+		"param with r2":      {"request", "--upstream", srv.URL, "--role", "phobos", "--new-service", "r2-x", "--auth", "r2-temp-credentials", "--r2-account", acct, "--r2-bucket", "my-bucket", "--r2-prefix", "a/", "--r2-permission", "object-read-only", "--param", "k"},
+		"scheme with r2":     {"request", "--upstream", srv.URL, "--role", "phobos", "--new-service", "r2-x", "--auth", "r2-temp-credentials", "--r2-account", acct, "--r2-bucket", "my-bucket", "--r2-prefix", "a/", "--r2-permission", "object-read-only", "--scheme", "Token"},
+		"network with r2":    {"request", "--upstream", srv.URL, "--role", "phobos", "--new-service", "r2-x", "--auth", "r2-temp-credentials", "--r2-account", acct, "--r2-bucket", "my-bucket", "--r2-prefix", "a/", "--r2-permission", "object-read-only", "--network", "signet"},
+		"r2-bucket w bearer": {"request", "--upstream", srv.URL, "--role", "phobos", "--new-service", "echo", "--auth", "bearer", "--base", "https://api.example.com", "--r2-bucket", "my-bucket"},
+		"r2-ttl w bearer":    {"request", "--upstream", srv.URL, "--role", "phobos", "--new-service", "echo", "--auth", "bearer", "--base", "https://api.example.com", "--r2-ttl", "300"},
+		"r2 without new-svc": {"request", "--upstream", srv.URL, "--role", "phobos", "--r2-bucket", "my-bucket"},
+		"bad prefix":         {"request", "--upstream", srv.URL, "--role", "phobos", "--new-service", "r2-x", "--auth", "r2-temp-credentials", "--r2-account", acct, "--r2-bucket", "my-bucket", "--r2-prefix", "/", "--r2-permission", "object-read-only"},
+		"admin permission":   {"request", "--upstream", srv.URL, "--role", "phobos", "--new-service", "r2-x", "--auth", "r2-temp-credentials", "--r2-account", acct, "--r2-bucket", "my-bucket", "--r2-prefix", "a/", "--r2-permission", "admin-read-write"},
+	}
+	for name, args := range refusedCases {
+		stdout.Reset()
+		stderr.Reset()
+		code = run(args, strings.NewReader(""), &stdout, &stderr)
+		if code == 0 {
+			t.Errorf("%s: unexpectedly succeeded: stdout=%q", name, stdout.String())
+		}
+		if calls != 1 {
+			t.Fatalf("%s: contacted server (%d calls)", name, calls)
+		}
+	}
+}

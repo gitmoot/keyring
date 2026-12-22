@@ -27,6 +27,7 @@ import (
 	"github.com/gitmoot/keyring/internal/consent"
 	dashboardpkg "github.com/gitmoot/keyring/internal/dashboard"
 	"github.com/gitmoot/keyring/internal/policy"
+	"github.com/gitmoot/keyring/internal/r2"
 	"github.com/gitmoot/keyring/internal/relay"
 	"github.com/gitmoot/keyring/internal/requests"
 	"github.com/gitmoot/keyring/internal/server"
@@ -64,6 +65,10 @@ const usage = `Usage:
   keyring request --upstream URL --role NAME --new-service NAME --base URL --auth bearer|header|query
         [--header NAME | --param NAME | --scheme WORD] [--service S ...] [--note TEXT] [--new TOKENS_DIR]
                                              propose a new service; the owner picks its key when approving
+  keyring request --upstream URL --role NAME --new-service NAME --auth r2-temp-credentials
+        --r2-account ID --r2-bucket NAME --r2-prefix PREFIX/ --r2-permission object-read-only|object-read-write
+        [--r2-ttl 900] [--r2-jurisdiction eu|fedramp] [--note TEXT] [--new TOKENS_DIR]
+                                             propose an R2 temporary-credentials service; the owner enters its key
   keyring services --role NAME [--relay http://127.0.0.1:7700] [--search TEXT] [--details] [--json]
                                              list or search the services (name, provider, kind, whether
                                              the role may use them and how; --details adds settings and
@@ -113,10 +118,16 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	var proposal requests.NewService
 	fs.StringVar(&proposal.Name, "new-service", "", "request: propose a new service with this name")
 	fs.StringVar(&proposal.Base, "base", "", "request --new-service: the API's URL, e.g. https://api.example.com/v1")
-	fs.StringVar(&proposal.Auth, "auth", "", "request --new-service: bearer, header, query or bitcoin-psbt-sign")
+	fs.StringVar(&proposal.Auth, "auth", "", "request --new-service: bearer, header, query, bitcoin-psbt-sign or r2-temp-credentials")
 	fs.StringVar(&proposal.Header, "header", "", "request --new-service --auth header: the header carrying the key")
 	fs.StringVar(&proposal.Param, "param", "", "request --new-service --auth query: the query parameter carrying the key")
 	fs.StringVar(&proposal.Scheme, "scheme", "", "request --new-service --auth bearer: a scheme other than Bearer, e.g. Token")
+	r2Account := fs.String("r2-account", "", "request --new-service --auth r2-temp-credentials: Cloudflare account ID (32 lowercase hex)")
+	r2Bucket := fs.String("r2-bucket", "", "request --new-service --auth r2-temp-credentials: R2 bucket name")
+	r2Prefix := fs.String("r2-prefix", "", "request --new-service --auth r2-temp-credentials: non-empty key prefix ending in /")
+	r2Permission := fs.String("r2-permission", "", "request --new-service --auth r2-temp-credentials: object-read-only or object-read-write")
+	r2TTL := fs.Int("r2-ttl", 0, "request --new-service --auth r2-temp-credentials: credential lifetime in seconds (60-900, default 900)")
+	r2Jurisdiction := fs.String("r2-jurisdiction", "", "request --new-service --auth r2-temp-credentials: optional jurisdiction (eu or fedramp)")
 	relayURL := fs.String("relay", "http://127.0.0.1:7700", "services: the agent machine's relay")
 	search := fs.String("search", "", "services: words to look for in names, providers and projects")
 	details := fs.Bool("details", false, "services: show non-secret service settings and granted pool health")
@@ -254,10 +265,26 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return 2
 		}
 		proposal.Network = *network
+		r2FlagSet := false
+		fs.Visit(func(f *flag.Flag) {
+			if strings.HasPrefix(f.Name, "r2-") {
+				r2FlagSet = true
+			}
+		})
+		if r2FlagSet {
+			proposal.R2 = &r2.Config{
+				AccountID:    *r2Account,
+				Bucket:       *r2Bucket,
+				Prefix:       *r2Prefix,
+				Permission:   *r2Permission,
+				TTLSeconds:   *r2TTL,
+				Jurisdiction: *r2Jurisdiction,
+			}
+		}
 		var newService *requests.NewService
 		if proposal != (requests.NewService{}) {
 			if proposal.Name == "" {
-				fmt.Fprintln(stderr, "keyring request: --base, --auth, --header, --param, --scheme and --network describe a --new-service NAME")
+				fmt.Fprintln(stderr, "keyring request: --base, --auth, --header, --param, --scheme, --network and --r2-* describe a --new-service NAME")
 				return 2
 			}
 			newService = &proposal

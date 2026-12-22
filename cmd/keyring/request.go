@@ -106,6 +106,8 @@ func fileRequest(upstream, role string, services, projects []string, newService 
 	if newService != nil {
 		if newService.IsBitcoin() {
 			asked = append(asked, "new service "+newService.Name+" ("+newService.Network+" bitcoin-psbt-sign)")
+		} else if newService.IsR2() && newService.R2 != nil {
+			asked = append(asked, "new service "+newService.Name+" (r2-temp-credentials "+newService.R2.Bucket+"/"+newService.R2.Prefix+")")
 		} else {
 			asked = append(asked, "new service "+newService.Name+" ("+newService.Base+")")
 		}
