@@ -28,6 +28,7 @@ import (
 	"github.com/gitmoot/keyring/internal/fileutil"
 	"github.com/gitmoot/keyring/internal/minisign"
 	"github.com/gitmoot/keyring/internal/plainhttp"
+	"github.com/gitmoot/keyring/internal/r2"
 	"github.com/gitmoot/keyring/internal/seal"
 	"github.com/gitmoot/keyring/internal/store"
 )
@@ -53,6 +54,10 @@ const (
 	// keyring generates, and compares or reveals them inside (#221); the
 	// key never leaves and a plaintext never goes back to a caller.
 	AuthAESGCMSeal = "aes-gcm-seal"
+	// AuthR2TempCredentials mints short-lived Cloudflare R2 temporary S3
+	// credentials locally, locked to one bucket and prefix (#287); the parent
+	// R2 token never leaves the keyring.
+	AuthR2TempCredentials = "r2-temp-credentials"
 	// AuthOAuth2 sends Authorization: Bearer <access token>, minted from the
 	// refresh token stored under Key; the refresh token never goes upstream.
 	AuthOAuth2 = "oauth2"
@@ -464,6 +469,9 @@ type Service struct {
 	Minisign *Minisign `json:"minisign,omitempty"`
 	// Bitcoin restricts what a bitcoin-psbt-sign service signs.
 	Bitcoin *Bitcoin `json:"bitcoin,omitempty"`
+	// R2 fixes the account, bucket, prefix, permission, lifetime and
+	// jurisdiction of an r2-temp-credentials service (#287).
+	R2 *R2 `json:"r2,omitempty"`
 	// APNs fixes the public identity of an APNs auth key (auth apns).
 	APNs *APNs `json:"apns,omitempty"`
 	// ForwardRole sends the calling role's name upstream in RoleHeader, so
@@ -556,6 +564,57 @@ type Bitcoin struct {
 // Rules checks the settings and returns them ready for signing.
 func (b *Bitcoin) Rules() (*bitcoin.Rules, error) {
 	return bitcoin.NewRules(b.Network, b.Paths, b.Script, b.Sighash)
+}
+
+// R2 fixes the scope and lifetime of an r2-temp-credentials service (#287).
+// The caller chooses nothing: every minted credential is locked to AccountID,
+// Bucket, Prefix, Permission, Jurisdiction and at most TTLSeconds (default 900).
+type R2 struct {
+	AccountID    string `json:"account_id"`
+	Bucket       string `json:"bucket"`
+	Prefix       string `json:"prefix"`
+	Permission   string `json:"permission"`
+	TTLSeconds   int    `json:"ttl_seconds,omitempty"`
+	Jurisdiction string `json:"jurisdiction,omitempty"`
+}
+
+// Config converts R2 policy settings to an r2.Config.
+func (r *R2) Config() r2.Config {
+	if r == nil {
+		return r2.Config{}
+	}
+	return r2.Config{
+		AccountID:    r.AccountID,
+		Bucket:       r.Bucket,
+		Prefix:       r.Prefix,
+		Permission:   r.Permission,
+		TTLSeconds:   r.TTLSeconds,
+		Jurisdiction: r.Jurisdiction,
+	}
+}
+
+// EffectiveTTL returns the credential lifetime in seconds (default 900).
+func (r *R2) EffectiveTTL() int {
+	if r == nil {
+		return r2.DefaultTTLSeconds
+	}
+	return r2.EffectiveTTL(r.TTLSeconds)
+}
+
+// Endpoint returns the R2 S3 HTTPS endpoint URL for this service.
+func (r *R2) Endpoint() string {
+	if r == nil {
+		return ""
+	}
+	return r2.EndpointURL(r.AccountID, r.Jurisdiction)
+}
+
+// Equal reports whether a and b hold identical R2 settings.
+func (a *R2) Equal(b *R2) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 // Mainnet Bitcoin signing (owner, 2026-11-26; #187 phase 2). Every grant on
@@ -1163,7 +1222,7 @@ var tunnelName = regexp.MustCompile(`^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9]
 
 // SignOnly services never send their private key to an upstream.
 func (s Service) SignOnly() bool {
-	return s.Auth == AuthAppleAdsSign || s.Auth == AuthAppStoreConnectSign || s.Auth == AuthEd25519Sign || s.Auth == AuthMinisignSign || s.Auth == AuthSignInWithAppleSign || s.Auth == AuthBitcoinPSBTSign || s.Auth == AuthAESGCMSeal
+	return s.Auth == AuthAppleAdsSign || s.Auth == AuthAppStoreConnectSign || s.Auth == AuthEd25519Sign || s.Auth == AuthMinisignSign || s.Auth == AuthSignInWithAppleSign || s.Auth == AuthBitcoinPSBTSign || s.Auth == AuthAESGCMSeal || s.Auth == AuthR2TempCredentials
 }
 
 type Role struct {
@@ -1735,6 +1794,9 @@ func (s *Service) validate() error {
 	if s.Bitcoin != nil && s.Auth != AuthBitcoinPSBTSign {
 		return errors.New("bitcoin settings require auth bitcoin-psbt-sign")
 	}
+	if s.R2 != nil && s.Auth != AuthR2TempCredentials {
+		return errors.New("r2 settings require auth r2-temp-credentials")
+	}
 	if s.Auth == AuthGcloudLogin {
 		if s.GoogleAccount != "me" || s.Base != "" || s.Key != "" || s.Header != "" || s.Param != "" ||
 			s.TestMethod != "" || s.TestPath != "" || s.TLSPinSHA256 != "" || s.OAuth2 != nil ||
@@ -1804,6 +1866,13 @@ func (s *Service) validate() error {
 			}
 			if _, err := s.Bitcoin.Rules(); err != nil {
 				return fmt.Errorf("bitcoin: %w", err)
+			}
+		case AuthR2TempCredentials:
+			if s.AppleAds != nil || s.AppStoreConnect != nil || s.SignInWithApple != nil || s.Minisign != nil || s.Bitcoin != nil || s.APNs != nil || s.EgressProxy != nil || s.R2 == nil {
+				return errors.New("r2-temp-credentials requires only r2 settings")
+			}
+			if err := r2.ValidateConfig(s.R2.Config()); err != nil {
+				return fmt.Errorf("r2: %w", err)
 			}
 		}
 		for _, value := range identity {

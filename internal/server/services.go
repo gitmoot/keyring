@@ -70,6 +70,7 @@ type ServiceSettings struct {
 	ForwardRole  bool            `json:"forward_role,omitempty"`
 	TLSPin       bool            `json:"tls_pin,omitempty"`
 	OAuth2       *OAuth2Settings `json:"oauth2,omitempty"`
+	R2           *R2Settings     `json:"r2,omitempty"`
 
 	// WebSocketKeyPath: WebSocket calls get the key at this path in the
 	// first message (#255).
@@ -84,6 +85,18 @@ type ServiceSettings struct {
 type OAuth2Settings struct {
 	TokenOrigin string `json:"token_origin,omitempty"`
 	ClientID    string `json:"client_id,omitempty"`
+}
+
+// R2Settings holds the non-secret configuration of an r2-temp-credentials
+// service.
+type R2Settings struct {
+	AccountID    string `json:"account_id"`
+	Bucket       string `json:"bucket"`
+	Prefix       string `json:"prefix"`
+	Permission   string `json:"permission"`
+	TTLSeconds   int    `json:"ttl_seconds"`
+	Jurisdiction string `json:"jurisdiction,omitempty"`
+	Endpoint     string `json:"endpoint"`
 }
 
 // PoolMember is one pooled value's health as a granted agent sees it.
@@ -137,6 +150,8 @@ func serviceCall(name string, s policy.Service) string {
 		return "POST " + bitcoinPrefix + name + "/" + bitcoinSignAction
 	case policy.AuthAESGCMSeal:
 		return "POST " + sealPrefix + name + "/<" + strings.Join(policy.SealOps, "|") + ">"
+	case policy.AuthR2TempCredentials:
+		return "POST " + r2Prefix + name + "/" + r2CredentialsAction
 	case policy.AuthEgressProxy, policy.AuthGcloudLogin:
 		return ""
 	}
@@ -273,6 +288,17 @@ func serviceSettings(svc policy.Service, keyValues int) *ServiceSettings {
 				TokenOrigin: tokenOrigin,
 				ClientID:    svc.OAuth2.ClientID,
 			}
+		}
+	}
+	if svc.R2 != nil {
+		st.R2 = &R2Settings{
+			AccountID:    svc.R2.AccountID,
+			Bucket:       svc.R2.Bucket,
+			Prefix:       svc.R2.Prefix,
+			Permission:   svc.R2.Permission,
+			TTLSeconds:   svc.R2.EffectiveTTL(),
+			Jurisdiction: svc.R2.Jurisdiction,
+			Endpoint:     svc.R2.Endpoint(),
 		}
 	}
 	return st

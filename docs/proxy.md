@@ -107,6 +107,8 @@ dashboard password. Do not paste or replace the stored API credential. Creating
 the service does not grant agent access. Separately configure the intended role
 with only the approved methods and paths (for object backups, `GET`, `PUT`,
 `DELETE` and `/objects`), then verify the effective scope before enabling use.
+For S3 clients that need short-lived credentials scoped to one bucket and prefix
+without proxying object traffic, see [Cloudflare R2 temporary credentials](r2.md).
 
 A one-time consent link collects the primary credential and every extra header
 in password fields, never displays stored values, and saves the complete bundle
