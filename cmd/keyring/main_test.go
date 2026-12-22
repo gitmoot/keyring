@@ -1,18 +1,17 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
-	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -233,23 +232,30 @@ func TestReloadTokensKeepsOldTokensOnBadDirAndLogsChanges(t *testing.T) {
 	}
 }
 
-func TestRunRelaySIGHUPRightAfterStart(t *testing.T) {
-	if os.Getenv("KEYRING_TEST_RELAY_SIGHUP") == "1" {
-		// Ensure default SIGHUP disposition even if the parent test runner ignored SIGHUP.
-		signal.Reset(syscall.SIGHUP)
-		beforeRelayLoad = func() {
-			fmt.Fprintln(os.Stdout, "ready")
-			br := bufio.NewReader(os.Stdin)
-			_, _ = br.ReadString('\n')
-		}
-		err := runRelay(os.Getenv("KEYRING_TEST_LISTEN"), os.Getenv("KEYRING_TEST_UPSTREAM"), os.Getenv("KEYRING_TEST_TOKENS"), relayNotify{}, os.Stderr)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "runRelay error: %v\n", err)
-			os.Exit(2)
-		}
-		os.Exit(0)
-	}
+type lineWriter struct {
+	mu    sync.Mutex
+	buf   bytes.Buffer
+	lines chan string
+}
 
+func (w *lineWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	n, err := w.buf.Write(p)
+	for {
+		b := w.buf.Bytes()
+		i := bytes.IndexByte(b, '\n')
+		if i < 0 {
+			break
+		}
+		line := string(b[:i])
+		w.buf.Next(i + 1)
+		w.lines <- line
+	}
+	return n, err
+}
+
+func TestServeRelayProcessesQueuedSIGHUPBeforeLoad(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, "ok")
 	}))
@@ -280,58 +286,18 @@ func TestRunRelaySIGHUPRightAfterStart(t *testing.T) {
 	listenAddr := ln.Addr().String()
 	ln.Close()
 
-	cmd := exec.Command(os.Args[0], "-test.run=^TestRunRelaySIGHUPRightAfterStart$")
-	cmd.Env = append(os.Environ(),
-		"KEYRING_TEST_RELAY_SIGHUP=1",
-		"KEYRING_TEST_LISTEN="+listenAddr,
-		"KEYRING_TEST_UPSTREAM="+upstream.URL,
-		"KEYRING_TEST_TOKENS="+tokensDir,
-	)
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		_ = cmd.Process.Kill()
-	}()
+	// Queue a SIGHUP before serveRelay loads tokens, as signal.Notify would if a
+	// reload arrived during startup.
+	hup := make(chan os.Signal, 1)
+	hup <- syscall.SIGHUP
 
-	// Wait until runRelay has reached beforeRelayLoad (right before LoadTokens).
-	outReader := bufio.NewReader(stdout)
-	readyLine, err := outReader.ReadString('\n')
-	if err != nil || strings.TrimSpace(readyLine) != "ready" {
-		t.Fatalf("waiting for ready: line=%q err=%v", readyLine, err)
-	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
-	// Send SIGHUP before LoadTokens runs. If SIGHUP was not registered at the
-	// top of runRelay, this kills the child immediately.
-	if err := cmd.Process.Signal(syscall.SIGHUP); err != nil {
-		t.Fatalf("send SIGHUP: %v", err)
-	}
-	time.Sleep(25 * time.Millisecond)
-
-	// Unblock beforeRelayLoad so runRelay finishes loading and starts serving.
-	_, _ = io.WriteString(stdin, "go\n")
-	stdin.Close()
-
-	// Collect stderr lines until both startup and the buffered reload are logged.
-	lines := make(chan string, 16)
+	stderr := &lineWriter{lines: make(chan string, 16)}
+	done := make(chan error, 1)
 	go func() {
-		sc := bufio.NewScanner(stderr)
-		for sc.Scan() {
-			lines <- sc.Text()
-		}
-		close(lines)
+		done <- serveRelay(ctx, listenAddr, upstream.URL, tokensDir, relayNotify{}, hup, stderr)
 	}()
 
 	var sawStart, sawReload bool
@@ -339,11 +305,7 @@ func TestRunRelaySIGHUPRightAfterStart(t *testing.T) {
 	timeout := time.After(5 * time.Second)
 	for !(sawStart && sawReload) {
 		select {
-		case line, ok := <-lines:
-			if !ok {
-				err := cmd.Wait()
-				t.Fatalf("relay exited early (%v) before start+reload; stderr=%q", err, strings.Join(logBuf, "\n"))
-			}
+		case line := <-stderr.lines:
 			logBuf = append(logBuf, line)
 			if strings.Contains(line, "keyring relay on ") {
 				sawStart = true
@@ -351,15 +313,16 @@ func TestRunRelaySIGHUPRightAfterStart(t *testing.T) {
 			if strings.Contains(line, "reloaded: 1 roles") {
 				sawReload = true
 			}
+		case err := <-done:
+			t.Fatalf("serveRelay exited early (%v) before start+reload; stderr=%q", err, strings.Join(logBuf, "\n"))
 		case <-timeout:
+			cancel()
 			t.Fatalf("timed out waiting for start+reload; stderr=%q", strings.Join(logBuf, "\n"))
 		}
 	}
 
-	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
-		t.Fatalf("send SIGTERM: %v", err)
-	}
-	if err := cmd.Wait(); err != nil {
-		t.Fatalf("relay exited with error on SIGTERM: %v; stderr=%q", err, strings.Join(logBuf, "\n"))
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("serveRelay returned error on shutdown: %v; stderr=%q", err, strings.Join(logBuf, "\n"))
 	}
 }

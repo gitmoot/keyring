@@ -184,27 +184,28 @@ var defaultDialRetry = dialRetry{
 	maxWait: 500 * time.Millisecond,
 }
 
-type noDialRetryKey struct{}
-type callerDoneKey struct{}
+// dialRetryDoneKey carries the caller's Done channel on requests that may wait
+// on ECONNREFUSED. Only bodyless calls (ContentLength == 0) set it: Go's
+// net/http server only notices a client disconnect once a request body is read,
+// so waiting on a call with a body could send it after the caller gave up and
+// retried.
+type dialRetryDoneKey struct{}
 
 // wrapDialContext retries TCP dials that fail with ECONNREFUSED for up to
-// retry.window, backing off from retry.initial up to retry.maxWait. Because
-// this runs before a connection opens, no request byte has been sent. Other
-// dial errors and contexts marked with noDialRetryKey are not retried.
+// retry.window, backing off from retry.initial up to retry.maxWait. Only
+// contexts carrying dialRetryDoneKey are retried; other dial errors and calls
+// without the marker (health checks, calls with a body) fail immediately.
 func wrapDialContext(base func(context.Context, string, string) (net.Conn, error), retry dialRetry) func(context.Context, string, string) (net.Conn, error) {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
-		if ctx.Value(noDialRetryKey{}) != nil || retry.window <= 0 {
+		callerDone, ok := ctx.Value(dialRetryDoneKey{}).(<-chan struct{})
+		if !ok {
 			return base(ctx, network, addr)
 		}
 		// http.Transport detaches dialCtx from the request's cancellation via
 		// context.WithoutCancel, keeping values. Watch the caller's Done channel
 		// too so a cancelled caller stops the retry loop at once.
-		callerDone, _ := ctx.Value(callerDoneKey{}).(<-chan struct{})
 		deadline := time.Now().Add(retry.window)
 		wait := retry.initial
-		if wait <= 0 {
-			wait = time.Millisecond
-		}
 		for {
 			conn, err := base(ctx, network, addr)
 			if err == nil || !errors.Is(err, syscall.ECONNREFUSED) {
@@ -214,11 +215,7 @@ func wrapDialContext(base func(context.Context, string, string) (net.Conn, error
 			if remaining <= 0 {
 				return nil, err
 			}
-			sleep := wait
-			if sleep > remaining {
-				sleep = remaining
-			}
-			timer := time.NewTimer(sleep)
+			timer := time.NewTimer(min(wait, remaining))
 			select {
 			case <-ctx.Done():
 				timer.Stop()
@@ -228,12 +225,7 @@ func wrapDialContext(base func(context.Context, string, string) (net.Conn, error
 				return nil, context.Canceled
 			case <-timer.C:
 			}
-			if retry.maxWait > 0 && wait < retry.maxWait {
-				wait *= 2
-				if wait > retry.maxWait {
-					wait = retry.maxWait
-				}
-			}
+			wait = min(wait*2, retry.maxWait)
 		}
 	}
 }
@@ -249,11 +241,7 @@ func newRelay(upstream *url.URL, tokens map[string]string, retry dialRetry) *Rel
 	transport.Proxy = nil
 	transport.ResponseHeaderTimeout = 5 * time.Minute
 	transport.DisableCompression = true // pass bodies through untouched
-	baseDial := transport.DialContext
-	if baseDial == nil {
-		baseDial = (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext
-	}
-	transport.DialContext = wrapDialContext(baseDial, retry)
+	transport.DialContext = wrapDialContext(transport.DialContext, retry)
 	rl := &Relay{
 		upstream: upstream,
 		client: &http.Client{
@@ -327,7 +315,10 @@ func (rl *Relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	target.RawQuery = r.URL.RawQuery
 	target.ForceQuery = r.URL.ForceQuery
-	outCtx := context.WithValue(r.Context(), callerDoneKey{}, r.Context().Done())
+	outCtx := r.Context()
+	if r.ContentLength == 0 {
+		outCtx = context.WithValue(outCtx, dialRetryDoneKey{}, r.Context().Done())
+	}
 	out, err := http.NewRequestWithContext(outCtx, r.Method, target.String(), r.Body)
 	if err != nil {
 		http.Error(w, "relay: bad request", http.StatusBadRequest)
@@ -420,8 +411,7 @@ func (rl *Relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (rl *Relay) health(w http.ResponseWriter, r *http.Request) {
-	ctx := context.WithValue(r.Context(), noDialRetryKey{}, struct{}{})
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rl.upstream.String()+keyringHealth, nil)
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, rl.upstream.String()+keyringHealth, nil)
 	if err == nil {
 		if resp, err := rl.client.Do(req); err == nil {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))

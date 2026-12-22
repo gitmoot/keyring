@@ -523,15 +523,18 @@ func serve(configPath, storePath string, stderr io.Writer) error {
 	return nil
 }
 
-// beforeRelayLoad is a test hook run right before relay.LoadTokens in runRelay.
-var beforeRelayLoad func()
-
 func runRelay(listen, upstreamURL, tokensDir string, notify relayNotify, stderr io.Writer) error {
 	// Register SIGHUP before loading so a reload right after start cannot kill the relay.
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
 	defer signal.Stop(hup)
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return serveRelay(ctx, listen, upstreamURL, tokensDir, notify, hup, stderr)
+}
+
+func serveRelay(ctx context.Context, listen, upstreamURL, tokensDir string, notify relayNotify, hup <-chan os.Signal, stderr io.Writer) error {
 	addr, err := netip.ParseAddrPort(listen)
 	if err != nil || !addr.Addr().IsLoopback() {
 		return fmt.Errorf("--listen %q: the relay must listen on a loopback address", listen)
@@ -539,9 +542,6 @@ func runRelay(listen, upstreamURL, tokensDir string, notify relayNotify, stderr 
 	upstream, err := relay.CheckUpstream(upstreamURL)
 	if err != nil {
 		return err
-	}
-	if beforeRelayLoad != nil {
-		beforeRelayLoad()
 	}
 	tokens, err := relay.LoadTokens(tokensDir)
 	if err != nil {
@@ -569,7 +569,7 @@ func runRelay(listen, upstreamURL, tokensDir string, notify relayNotify, stderr 
 		ReadTimeout:       5 * time.Minute,
 		IdleTimeout:       2 * time.Minute,
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := context.WithCancel(ctx)
 	defer stop()
 	hupDone := make(chan struct{})
 	go func() {
