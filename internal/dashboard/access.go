@@ -281,16 +281,11 @@ func (b *Backend) accessPage(w http.ResponseWriter, r *http.Request, sid string)
 	// and requests still show. A name taken since filing offers no key.
 	keyMenu := map[string][]string{}
 	suggest, taken := map[string]string{}, map[string]bool{}
+	bitcoinKeyTaken := map[string]*bitcoinKeyConflict{}
 	var keys map[string]string
 	loaded := false
 	for _, p := range pending {
 		if p.NewService == nil {
-			continue
-		}
-		if p.NewService.IsBitcoin() {
-			if _, isTaken := cfg.Services[p.NewService.Name]; isTaken {
-				taken[p.ID] = true
-			}
 			continue
 		}
 		if !loaded {
@@ -298,6 +293,16 @@ func (b *Backend) accessPage(w http.ResponseWriter, r *http.Request, sid string)
 			if keys, err = store.Load(b.StorePath); err != nil && errMsg == "" {
 				errMsg = "Keys cannot be read for the proposed services: " + err.Error()
 			}
+		}
+		if p.NewService.IsBitcoin() {
+			if _, isTaken := cfg.Services[p.NewService.Name]; isTaken {
+				taken[p.ID] = true
+				continue
+			}
+			if c := bitcoinKeyInUse(cfg.Services, keys, suggestedBitcoinKey(p.NewService.Name)); c != nil {
+				bitcoinKeyTaken[p.ID] = c
+			}
+			continue
 		}
 		suggest[p.ID] = suggestedKey(p.NewService.Name)
 		choices, isTaken := proposedKeyChoices(cfg.AccessList, cfg.NotifyTokenKey(), keys, p.NewService)
@@ -311,6 +316,7 @@ func (b *Backend) accessPage(w http.ResponseWriter, r *http.Request, sid string)
 		"Project": project, "ProjectFilters": projectChips, "Mainnet": mainnet,
 		"MainnetMaxTx": policy.BitcoinMainnetMaxSatsPerTx, "MainnetMaxDay": policy.BitcoinMainnetMaxSatsPerDay,
 		"KeyMenu": keyMenu, "KeySuggest": suggest, "NewKeyChoice": newKeyChoice, "Taken": taken,
+		"BitcoinKeyTaken": bitcoinKeyTaken,
 		// Reveals whose seal service was removed: never opened, only
 		// marked done.
 		"SealOrphans": b.Proxy.SealOrphanReveals(),

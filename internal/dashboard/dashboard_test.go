@@ -5,12 +5,16 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"go/ast"
+	"go/parser"
+	gotoken "go/token"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -801,5 +805,104 @@ func TestOAuthRefreshFailureShowsOnAKeyWithNamedValues(t *testing.T) {
 	page := e.request("GET", "/keys/GMAIL_LENSCALE", nil).Body.String()
 	if !strings.Contains(page, "Failing: oauth2 refresh failed: the provider rejected the refresh token or client (invalid_grant)") {
 		t.Fatalf("refresh failure not shown on the key with named values:\n%s", page)
+	}
+}
+
+// PR #282 F1: every dashboard route prefix (registered in internal/admin or
+// internal/dashboard, plus every OAuth provider ID) must be refused as a
+// consent public_url path sharing admin_https.host.
+func TestDashboardRoutePrefixesRefusedByConsent(t *testing.T) {
+	prefixes := map[string]bool{}
+	for _, p := range oauthProviders {
+		prefixes[p.ID] = true
+	}
+	note := func(pattern string) {
+		if _, path, ok := strings.Cut(pattern, " "); ok {
+			pattern = path
+		}
+		seg := strings.TrimPrefix(pattern, "/")
+		if i := strings.IndexByte(seg, '/'); i >= 0 {
+			seg = seg[:i]
+		}
+		if seg != "" && seg != "{$}" {
+			prefixes[seg] = true
+		}
+	}
+	fset := gotoken.NewFileSet()
+	for _, dir := range []struct {
+		path   string
+		method string
+	}{
+		{"../admin", "HandleFunc"},
+		{".", "Handle"},
+	} {
+		entries, err := os.ReadDir(dir.path)
+		if err != nil {
+			t.Fatalf("readdir %s: %v", dir.path, err)
+		}
+		for _, ent := range entries {
+			name := ent.Name()
+			if ent.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+				continue
+			}
+			f, err := parser.ParseFile(fset, filepath.Join(dir.path, name), nil, 0)
+			if err != nil {
+				t.Fatalf("parse %s: %v", name, err)
+			}
+			ast.Inspect(f, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok || len(call.Args) == 0 {
+					return true
+				}
+				sel, ok := call.Fun.(*ast.SelectorExpr)
+				if !ok || sel.Sel.Name != dir.method {
+					return true
+				}
+				lit, ok := call.Args[0].(*ast.BasicLit)
+				if !ok || lit.Kind != gotoken.STRING {
+					return true
+				}
+				if s, err := strconv.Unquote(lit.Value); err == nil {
+					note(s)
+				}
+				return true
+			})
+		}
+	}
+	if len(prefixes) < 10 {
+		t.Fatalf("expected to discover dashboard route prefixes, got only %v", prefixes)
+	}
+
+	dir := t.TempDir()
+	makeCfg := func(path string) *policy.Config {
+		return &policy.Config{
+			Rules: policy.Rules{
+				Listen:            "127.0.0.1:7701",
+				AdminListen:       "127.0.0.1:7702",
+				AdminPasswordFile: filepath.Join(dir, "admin.pw"),
+				AuditLog:          filepath.Join(dir, "audit.log"),
+				AllowSources:      []string{"127.0.0.1/32"},
+				AdminHTTPS: &policy.AdminHTTPS{
+					Host:    "keyring.example.com",
+					Devices: []string{"100.64.0.5"},
+				},
+				Consent: &policy.Consent{
+					Listen:          "127.0.0.1:7703",
+					APIListen:       "127.0.0.1:7704",
+					PublicURL:       "https://keyring.example.com/" + path,
+					APIAllowSources: []string{"127.0.0.1/32"},
+					APITokenSHA256:  strings.Repeat("a", 64),
+				},
+			},
+		}
+	}
+	if err := makeCfg("connect").Validate(); err != nil {
+		t.Fatalf("non-colliding consent path /connect rejected: %v", err)
+	}
+	for prefix := range prefixes {
+		err := makeCfg(prefix).Validate()
+		if err == nil || !strings.Contains(err.Error(), "collides with a dashboard route") {
+			t.Errorf("consent public_url /%s: got %v, want dashboard route collision error", prefix, err)
+		}
 	}
 }

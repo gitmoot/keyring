@@ -147,10 +147,10 @@ func masterFromSeed(seed []byte, p *chaincfg.Params) (key, fingerprint string, e
 // (regtest, testnet or signet), returning the key and its 8-hex-char master
 // fingerprint. Mainnet is always refused.
 func GenerateTestMasterKey(network string) (key, fingerprint string, err error) {
-	if network == Mainnet {
+	switch {
+	case network == Mainnet:
 		return "", "", ErrMainnetGenerate
-	}
-	if !IsTestNetwork(network) {
+	case !IsTestNetwork(network):
 		return "", "", ErrInvalidNetwork
 	}
 	p, err := params(network)

@@ -251,3 +251,58 @@ func TestNoteAgentKeyChangePartShownOnKeyPage(t *testing.T) {
 		t.Fatalf("key page for MODAL missing Stored by phobos:\n%s", keyPage)
 	}
 }
+
+// N2: "Stored by" must not stay on the key page once a KEY.part value is
+// removed via the dashboard or replaced/removed via NoteKeyChange.
+func TestStoredByClearedWhenPartRemovedOrReplaced(t *testing.T) {
+	t.Run("removeValue clears AddedBy on key page", func(t *testing.T) {
+		e := newEnv(t)
+		if err := store.Set(e.backend.StorePath, "MODAL.id", "sk-part-agent"); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Set(e.backend.StorePath, "MODAL.secret", "sk-part-owner"); err != nil {
+			t.Fatal(err)
+		}
+		if err := NoteAgentKeyChange(e.backend.MetaPath, "MODAL.id", "phobos", time.Now()); err != nil {
+			t.Fatalf("NoteAgentKeyChange: %v", err)
+		}
+		if page := e.request("GET", "/keys/MODAL", nil).Body.String(); !strings.Contains(page, "Stored by") {
+			t.Fatalf("expected Stored by before removeValue")
+		}
+		w := e.request("POST", "/keys/MODAL/remove-value", url.Values{
+			"part":     {"id"},
+			"password": {password},
+		})
+		if w.Code != http.StatusSeeOther || !strings.Contains(w.Header().Get("Location"), "done=value-removed") {
+			t.Fatalf("remove-value: %d loc=%q body=%s", w.Code, w.Header().Get("Location"), w.Body.String())
+		}
+		if page := e.request("GET", "/keys/MODAL", nil).Body.String(); strings.Contains(page, "Stored by") {
+			t.Fatalf("key page still shows Stored by after removeValue:\n%s", page)
+		}
+	})
+
+	t.Run("NoteKeyChange delete and replace on KEY.part clear base AddedBy", func(t *testing.T) {
+		for _, deleted := range []bool{true, false} {
+			e := newEnv(t)
+			if err := store.Set(e.backend.StorePath, "MODAL.id", "sk-part-agent"); err != nil {
+				t.Fatal(err)
+			}
+			if err := NoteAgentKeyChange(e.backend.MetaPath, "MODAL.id", "phobos", time.Now()); err != nil {
+				t.Fatalf("NoteAgentKeyChange: %v", err)
+			}
+			if err := NoteKeyChange(e.backend.MetaPath, "MODAL.id", deleted, time.Now()); err != nil {
+				t.Fatalf("NoteKeyChange(deleted=%v): %v", deleted, err)
+			}
+			meta, err := readMeta(e.backend.MetaPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if meta["MODAL"].AddedBy != "" {
+				t.Fatalf("deleted=%v: meta[MODAL].AddedBy = %q, want empty", deleted, meta["MODAL"].AddedBy)
+			}
+			if page := e.request("GET", "/keys/MODAL", nil).Body.String(); strings.Contains(page, "Stored by") {
+				t.Fatalf("deleted=%v: key page still shows Stored by", deleted)
+			}
+		}
+	})
+}

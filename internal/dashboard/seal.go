@@ -115,6 +115,55 @@ func (b *Backend) renderNewSeal(w http.ResponseWriter, sid string, status int, m
 	b.render(w, status, "newkey", sid, map[string]any{"MaxParts": maxParts, "SealError": msg})
 }
 
+// commitGeneratedKey writes key notes, claims a newly generated key in the
+// store and saves next inside one seal fence (rolling back the stored key on a
+// SaveAccess failure, and restoring key notes on any failure), then swaps the
+// saved config and keys into the proxy. Callers hold b.Mu.
+func (b *Backend) commitGeneratedKey(
+	next policy.AccessList,
+	storeKey string,
+	setMeta func(meta map[string]KeyMeta),
+	claim func(keys map[string]string) error,
+	swap func(saved *policy.Config, keys map[string]string, meta map[string]KeyMeta),
+) error {
+	before, err := b.loadMeta()
+	if err != nil {
+		return err
+	}
+	meta := maps.Clone(before)
+	if meta == nil {
+		meta = map[string]KeyMeta{}
+	}
+	setMeta(meta)
+	if err := writeMeta(b.MetaPath, meta); err != nil {
+		return err
+	}
+	err = b.Proxy.SealFence(func() error {
+		keys, err := store.Update(b.StorePath, claim)
+		if err != nil {
+			return err
+		}
+		saved, err := policy.SaveAccess(b.rules(), next)
+		if err != nil {
+			if delErr := store.Delete(b.StorePath, storeKey); delErr != nil {
+				err = errors.Join(err, fmt.Errorf("removing the generated key failed too: %w", delErr))
+			}
+			return err
+		}
+		swap(saved, keys, meta)
+		return nil
+	})
+	if err != nil {
+		if metaErr := b.metaBack(before); metaErr != nil {
+			// Do not wrap err: callers must report the failed restore via
+			// b.fail rather than matching errRefused / errSealKeyTaken.
+			return fmt.Errorf("%s\n%w", err, metaErr)
+		}
+		return err
+	}
+	return nil
+}
+
 // addSeal creates a seal service with a new key of its own, KEY.<n>.
 func (b *Backend) addSeal(w http.ResponseWriter, r *http.Request, sid string) {
 	f := sealSettings{Service: strings.TrimSpace(r.PostFormValue("service")), Key: strings.TrimSpace(r.PostFormValue("key")),
@@ -178,11 +227,6 @@ func (b *Backend) addSeal(w http.ResponseWriter, r *http.Request, sid string) {
 		again(http.StatusBadRequest, err.Error())
 		return
 	}
-	before, err := b.loadMeta()
-	if err != nil {
-		b.fail(w, sid, err)
-		return
-	}
 	// The key is new: its first value is .1. A ciphertext of an earlier key
 	// of this name never opens under it: its key_id names the key itself
 	// (seal.KeyID).
@@ -194,24 +238,20 @@ func (b *Backend) addSeal(w http.ResponseWriter, r *http.Request, sid string) {
 		b.fail(w, sid, err)
 		return
 	}
-	meta := maps.Clone(before)
-	if meta == nil {
-		meta = map[string]KeyMeta{}
-	}
-	now := b.Now().UTC()
-	meta[f.Key] = KeyMeta{UpdatedAt: &now, CreatedAt: &now, Values: []ValueNote{{Name: part}}, LastNumber: last}
-	if err := writeMeta(b.MetaPath, meta); err != nil {
-		b.fail(w, sid, err)
-		return
-	}
 	// Inside one seal fence: the key is claimed and checked on the store
 	// read the write makes, so a value written under the key since it was
 	// loaded is never joined by a seal key; the access file is saved once
 	// the key is stored (and the key removed again if that fails); both are
 	// published together.
 	var refusal string
-	err = b.Proxy.SealFence(func() error {
-		keys, err := store.Update(b.StorePath, func(keys map[string]string) error {
+	err = b.commitGeneratedKey(
+		next,
+		full,
+		func(meta map[string]KeyMeta) {
+			now := b.Now().UTC()
+			meta[f.Key] = KeyMeta{UpdatedAt: &now, CreatedAt: &now, Values: []ValueNote{{Name: part}}, LastNumber: last}
+		},
+		func(keys map[string]string) error {
 			if err := sealKeyClaim(keys, f.Key, full, value); err != nil {
 				return err
 			}
@@ -220,25 +260,12 @@ func (b *Backend) addSeal(w http.ResponseWriter, r *http.Request, sid string) {
 				return errRefused
 			}
 			return nil
-		})
-		if err != nil {
-			return err
-		}
-		saved, err := policy.SaveAccess(b.rules(), next)
-		if err != nil {
-			if delErr := store.Delete(b.StorePath, full); delErr != nil {
-				err = errors.Join(err, fmt.Errorf("removing the new seal key failed too: %w", delErr))
-			}
-			return err
-		}
-		b.Proxy.SwapWithOrder(saved, keys, valueOrder(meta))
-		return nil
-	})
+		},
+		func(saved *policy.Config, keys map[string]string, meta map[string]KeyMeta) {
+			b.Proxy.SwapWithOrder(saved, keys, valueOrder(meta))
+		},
+	)
 	if err != nil {
-		if metaErr := b.metaBack(before); metaErr != nil {
-			b.fail(w, sid, errors.Join(err, metaErr))
-			return
-		}
 		switch {
 		case errors.Is(err, errSealKeyTaken):
 			again(http.StatusConflict, "A key named "+f.Key+" exists already: a seal service gets a new key of its own. Pick another key name.")

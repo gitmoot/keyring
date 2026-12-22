@@ -27,6 +27,7 @@ const (
 var (
 	deviceErrorCodeRe = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
 	errServiceChanged = errors.New("service changed during sign-in")
+	errFlowSuperseded = errors.New("sign-in flow superseded")
 )
 
 type deviceFlowState string
@@ -374,14 +375,14 @@ func (b *Backend) startDeviceSignIn(w http.ResponseWriter, r *http.Request, sid 
 // storeOAuthRefreshToken validates a token response from an interactive sign-in
 // (device code or PKCE link) and commits the refresh token to the store if the
 // service is unchanged. beforeCommit, if non-nil, runs under b.Mu right before
-// CommitStore; returning ok=false aborts silently when reason=="" or fails with
-// reason otherwise.
+// CommitStore; returning errFlowSuperseded aborts silently, any other non-nil
+// error fails with its message as the reason.
 func (b *Backend) storeOAuthRefreshToken(
 	service, key string,
 	oauth policy.OAuth2,
 	refreshToken string,
 	grantedScope *string,
-	beforeCommit func() (reason string, ok bool),
+	beforeCommit func() error,
 ) (reason string, aborted bool) {
 	if !policy.GrantedScopesCover(oauth.Scopes, grantedScope) {
 		return "scope_missing", false
@@ -395,12 +396,12 @@ func (b *Backend) storeOAuthRefreshToken(
 
 	b.Mu.Lock()
 	if beforeCommit != nil {
-		if r, ok := beforeCommit(); !ok {
+		if err := beforeCommit(); err != nil {
 			b.Mu.Unlock()
-			if r == "" {
+			if errors.Is(err, errFlowSuperseded) {
 				return "", true
 			}
-			return r, false
+			return err.Error(), false
 		}
 	}
 	err := CommitStore(b.Proxy, b.StorePath, StoreChange{
@@ -540,14 +541,14 @@ func (b *Backend) pollDeviceFlow(ctx context.Context, flow *deviceFlow, deviceCo
 			fail("invalid_json")
 			return
 		}
-		reason, aborted := b.storeOAuthRefreshToken(flow.service, flow.key, flow.oauth, body.RefreshToken, body.Scope, func() (string, bool) {
+		reason, aborted := b.storeOAuthRefreshToken(flow.service, flow.key, flow.oauth, body.RefreshToken, body.Scope, func() error {
 			if !b.isCurrentDeviceFlow(flow) {
-				return "", false
+				return errFlowSuperseded
 			}
 			if !b.Now().Before(flow.expiresAt) {
-				return "expired_token", false
+				return errors.New("expired_token")
 			}
-			return "", true
+			return nil
 		})
 		if aborted {
 			return

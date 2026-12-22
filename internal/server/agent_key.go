@@ -12,7 +12,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/gitmoot/keyring/internal/policy"
-	"github.com/gitmoot/keyring/internal/seal"
 	"github.com/gitmoot/keyring/internal/store"
 )
 
@@ -76,9 +75,6 @@ func ValidateAgentKeyValue(raw string) (string, error) {
 	// presence means the value is not the one the agent sent.
 	if strings.ContainsRune(val, utf8.RuneError) {
 		return "", &AgentKeyRefusal{Status: http.StatusBadRequest, Note: "value must be valid Unicode text"}
-	}
-	if strings.Contains(val, seal.Prefix) {
-		return "", &AgentKeyRefusal{Status: http.StatusBadRequest, Note: "a seal key is never typed or pasted; the keyring generates seal keys"}
 	}
 	if len(val) > AgentKeyMaxBytes {
 		return "", &AgentKeyRefusal{Status: http.StatusRequestEntityTooLarge, Note: "value exceeds maximum size"}

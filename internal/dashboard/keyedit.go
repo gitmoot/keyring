@@ -844,12 +844,19 @@ func (b *Backend) removeValue(w http.ResponseWriter, r *http.Request, sid string
 		b.fail(w, sid, err)
 		return
 	}
-	if !bare && metaErr == nil {
-		delete(meta, full)
-		m := meta[name]
-		m.Values = slices.DeleteFunc(keyRow{Parts: parts}.notes(), func(n ValueNote) bool { return n.Name == part })
-		meta[name] = m
-		_ = b.saveMeta(meta)
+	if metaErr == nil {
+		if !bare {
+			delete(meta, full)
+			m := meta[name]
+			m.Values = slices.DeleteFunc(keyRow{Parts: parts}.notes(), func(n ValueNote) bool { return n.Name == part })
+			m.AddedBy = ""
+			meta[name] = m
+			_ = b.saveMeta(meta)
+		} else if m, ok := meta[name]; ok && m.AddedBy != "" {
+			m.AddedBy = ""
+			meta[name] = m
+			_ = b.saveMeta(meta)
+		}
 	}
 	b.Admin.Audit("key_value_removed", sid, map[string]any{"key": full})
 	http.Redirect(w, r, "/keys/"+name+"?done=value-removed", http.StatusSeeOther)

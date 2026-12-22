@@ -251,8 +251,8 @@ func (p *oauthProvider) templatesForBase(base string) []oauthTemplate {
 	return out
 }
 
-func (p *oauthProvider) matchingTemplateID(scopes []string) string {
-	for _, t := range p.Templates {
+func (p *oauthProvider) matchingTemplateID(base string, scopes []string) string {
+	for _, t := range p.templatesForBase(base) {
 		if slices.Equal(t.Scopes, scopes) {
 			return t.ID
 		}
@@ -470,7 +470,7 @@ func (b *Backend) renderOAuthConnect(w http.ResponseWriter, r *http.Request, sid
 					Name:        name,
 					Key:         svc.Key,
 					Scopes:      slices.Clone(svc.OAuth2.Scopes),
-					TemplateID:  p.matchingTemplateID(svc.OAuth2.Scopes),
+					TemplateID:  p.matchingTemplateID(svc.Base, svc.OAuth2.Scopes),
 					Templates:   p.templatesForBase(svc.Base),
 					HasValue:    hasVal,
 					CanPKCELink: p.PublicClientID != "" && canPKCELink,

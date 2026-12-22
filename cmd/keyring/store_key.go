@@ -72,11 +72,33 @@ func storeAgentKeyCLI(relayURL, role, service string, stdin io.Reader, stdout, s
 	return err
 }
 
+// agentKeyPromptLimit is the conservative maximum length accepted from a
+// terminal prompt. Canonical (cooked) TTY input silently truncates long lines
+// at the OS line buffer limit (1024 bytes on macOS MAX_CANON, 4095 bytes on
+// Linux N_TTY_BUF_SIZE). Refusing any prompt value at or above 1000 bytes
+// catches silently cut pastes on both systems (leaving margin for \r\n or
+// multi-byte boundaries) and tells the user to pipe stdin instead.
+const agentKeyPromptLimit = 1000
+
+var isTerminalReader = func(r io.Reader) bool {
+	f, ok := r.(*os.File)
+	if !ok {
+		return false
+	}
+	info, err := f.Stat()
+	return err == nil && info.Mode()&os.ModeCharDevice != 0
+}
+
 func readAgentKeyStdin(stdin io.Reader, stderr io.Writer, service string) (string, error) {
-	if f, ok := stdin.(*os.File); ok {
-		if info, err := f.Stat(); err == nil && info.Mode()&os.ModeCharDevice != 0 {
-			return readHidden(bufio.NewReader(stdin), stdin, stderr, "key value for "+service+" (not shown): ")
+	if isTerminalReader(stdin) {
+		value, err := readHidden(bufio.NewReader(stdin), stdin, stderr, "key value for "+service+" (not shown): ")
+		if err != nil {
+			return "", err
 		}
+		if len(value) >= agentKeyPromptLimit {
+			return "", errors.New("value is too long for a terminal prompt (terminals silently cut long lines); pipe it on stdin instead")
+		}
+		return value, nil
 	}
 	// Input that does not fit is refused, never cut: trimming a cut value
 	// could bring it under the limit and store a shortened key.
