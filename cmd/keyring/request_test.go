@@ -27,7 +27,7 @@ func TestFileRequestRefusalPrintsNoRequestIDAndAddsCLIHint(t *testing.T) {
 	if stdout.Len() != 0 {
 		t.Fatalf("refused request printed to stdout: %q", stdout.String())
 	}
-	if !strings.Contains(stderr.String(), "reload the relay so it uses it (systemctl reload keyring-relay; open streams stay up)") {
+	if !strings.Contains(stderr.String(), "reload the relay") || !strings.Contains(stderr.String(), "docker kill -s HUP") {
 		t.Fatalf("refused request after creating token omitted reload notice on stderr: %q", stderr.String())
 	}
 
@@ -68,7 +68,7 @@ func TestFileRequest503Then202RetryShowsReloadNotice(t *testing.T) {
 	if stdout1.Len() != 0 {
 		t.Fatalf("503 printed to stdout: %q", stdout1.String())
 	}
-	if !strings.Contains(stderr1.String(), "made ") || !strings.Contains(stderr1.String(), "reload the relay so it uses it (systemctl reload keyring-relay; open streams stay up)") {
+	if !strings.Contains(stderr1.String(), "made ") || !strings.Contains(stderr1.String(), "reload the relay") {
 		t.Fatalf("503 omitted token creation / reload notice on stderr: %q", stderr1.String())
 	}
 
@@ -78,7 +78,7 @@ func TestFileRequest503Then202RetryShowsReloadNotice(t *testing.T) {
 		t.Fatalf("retry err = %v", err)
 	}
 	got := stdout2.String() + stderr2.String()
-	if !strings.Contains(got, "reload the relay so it uses it (systemctl reload keyring-relay; open streams stay up)") {
+	if !strings.Contains(got, "reload the relay") {
 		t.Fatalf("202 retry omitted reload notice: stdout=%q stderr=%q", stdout2.String(), stderr2.String())
 	}
 	if !strings.Contains(stdout2.String(), "request req-42 filed") {

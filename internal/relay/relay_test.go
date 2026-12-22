@@ -3,6 +3,7 @@ package relay
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
@@ -12,8 +13,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -112,7 +115,11 @@ func TestUnreachableKeyringGivesAClearError(t *testing.T) {
 	dead := httptest.NewServer(http.NotFoundHandler())
 	base := dead.URL
 	dead.Close()
-	rl := New(mustUpstream(t, base), map[string]string{"phobos": tokenPhobos})
+	rl := newRelay(mustUpstream(t, base), map[string]string{"phobos": tokenPhobos}, dialRetry{
+		window:  60 * time.Millisecond,
+		initial: 15 * time.Millisecond,
+		maxWait: 30 * time.Millisecond,
+	})
 	w := do(rl, "GET", "/phobos/openrouter/x", nil)
 	if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), "never fall back to local keys") {
 		t.Fatalf("status %d %q", w.Code, w.Body.String())
@@ -434,5 +441,337 @@ func TestReloadKeepsOpenWebSocketAlive(t *testing.T) {
 	}
 	if w := do(rl, "GET", "/joltra/svc/ping", nil); w.Code != http.StatusOK || w.Body.String() != tokenJoltra {
 		t.Fatalf("new request for added role = %d %q, want 200 %q", w.Code, w.Body.String(), tokenJoltra)
+	}
+}
+
+// reserveClosedAddr returns a loopback host:port that is currently refusing TCP connections.
+func reserveClosedAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+	return addr
+}
+
+func TestDialRetrySucceedsWhenKeyringReturns(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		method string
+		body   string
+	}{
+		{name: "GET", method: http.MethodGet},
+		{name: "POST", method: http.MethodPost, body: `{"action":"charge","amount":42}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			addr := reserveClosedAddr(t)
+			var hits atomic.Int32
+			var gotBody atomic.Value
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				b, _ := io.ReadAll(r.Body)
+				gotBody.Store(string(b))
+				_, _ = io.WriteString(w, "ok-"+tc.name)
+			}))
+
+			rl := newRelay(mustUpstream(t, "http://"+addr), map[string]string{"phobos": tokenPhobos}, dialRetry{
+				window:  2 * time.Second,
+				initial: 10 * time.Millisecond,
+				maxWait: 40 * time.Millisecond,
+			})
+
+			started := make(chan error, 1)
+			go func() {
+				time.Sleep(45 * time.Millisecond)
+				ln, err := net.Listen("tcp", addr)
+				if err != nil {
+					started <- err
+					return
+				}
+				srv.Listener = ln
+				srv.Start()
+				started <- nil
+			}()
+
+			req := httptest.NewRequest(tc.method, "/phobos/svc/call", strings.NewReader(tc.body))
+			w := httptest.NewRecorder()
+			rl.ServeHTTP(w, req)
+
+			if err := <-started; err != nil {
+				t.Fatalf("start delayed keyring: %v", err)
+			}
+			defer srv.Close()
+
+			if w.Code != http.StatusOK || w.Body.String() != "ok-"+tc.name {
+				t.Fatalf("status=%d body=%q, want 200 ok-%s", w.Code, w.Body.String(), tc.name)
+			}
+			if n := hits.Load(); n != 1 {
+				t.Fatalf("keyring received %d requests, want exactly 1", n)
+			}
+			if got, _ := gotBody.Load().(string); got != tc.body {
+				t.Fatalf("keyring saw body %q, want %q", got, tc.body)
+			}
+		})
+	}
+}
+
+func TestDialRetryGivesUpWith502AfterWindow(t *testing.T) {
+	addr := reserveClosedAddr(t)
+	rl := newRelay(mustUpstream(t, "http://"+addr), map[string]string{"phobos": tokenPhobos}, dialRetry{
+		window:  120 * time.Millisecond,
+		initial: 15 * time.Millisecond,
+		maxWait: 40 * time.Millisecond,
+	})
+	start := time.Now()
+	w := do(rl, http.MethodGet, "/phobos/svc/call", nil)
+	elapsed := time.Since(start)
+	if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), "never fall back to local keys") {
+		t.Fatalf("status=%d body=%q, want 502 unreachable", w.Code, w.Body.String())
+	}
+	if elapsed < 100*time.Millisecond {
+		t.Fatalf("elapsed %v < 100ms; did not wait for the retry window", elapsed)
+	}
+	if elapsed > 1*time.Second {
+		t.Fatalf("elapsed %v exceeded retry window limit", elapsed)
+	}
+}
+
+func TestDialRetryDoesNotRetryAfterConnectionOpened(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	var accepted atomic.Int32
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted.Add(1)
+			// Read the start of the request, then drop the connection without replying.
+			buf := make([]byte, 64)
+			_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+			_, _ = conn.Read(buf)
+			conn.Close()
+		}
+	}()
+
+	rl := newRelay(mustUpstream(t, "http://"+ln.Addr().String()), map[string]string{"phobos": tokenPhobos}, dialRetry{
+		window:  500 * time.Millisecond,
+		initial: 10 * time.Millisecond,
+		maxWait: 40 * time.Millisecond,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/phobos/svc/charge", strings.NewReader(`{"id":1}`))
+	w := httptest.NewRecorder()
+	rl.ServeHTTP(w, req)
+
+	ln.Close()
+	<-done
+
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("status=%d, want 502", w.Code)
+	}
+	if n := accepted.Load(); n != 1 {
+		t.Fatalf("server accepted %d connections, want 1 (POST must not be retried after connect)", n)
+	}
+}
+
+func TestDialRetryStopsPromptlyWhenCallerCancels(t *testing.T) {
+	addr := reserveClosedAddr(t)
+	rl := New(mustUpstream(t, "http://"+addr), map[string]string{"phobos": tokenPhobos})
+	tr := rl.client.Transport.(*http.Transport)
+	origDial := tr.DialContext
+	dialDone := make(chan struct{}, 1)
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		defer func() { dialDone <- struct{}{} }()
+		return origDial(ctx, network, addr)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		cancel()
+	}()
+
+	req := httptest.NewRequest(http.MethodGet, "/phobos/svc/call", nil).WithContext(ctx)
+	w := httptest.NewRecorder()
+	start := time.Now()
+	rl.ServeHTTP(w, req)
+	elapsed := time.Since(start)
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("ServeHTTP took %v after caller cancel, want prompt return", elapsed)
+	}
+	select {
+	case <-dialDone:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("DialContext kept waiting after caller cancelled")
+	}
+}
+
+func TestHealthDoesNotWaitWhenKeyringIsDown(t *testing.T) {
+	addr := reserveClosedAddr(t)
+	rl := New(mustUpstream(t, "http://"+addr), map[string]string{"phobos": tokenPhobos})
+
+	start := time.Now()
+	w := do(rl, http.MethodGet, HealthPath, nil)
+	elapsed := time.Since(start)
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("health status=%d, want 502", w.Code)
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("health took %v while keyring was down, want immediate response", elapsed)
+	}
+}
+
+func TestDialRetryWebSocketUpgradeSucceedsAfterWait(t *testing.T) {
+	addr := reserveClosedAddr(t)
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isWebSocketUpgrade(r) {
+			http.Error(w, "not ws", http.StatusBadRequest)
+			return
+		}
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "no hijack", http.StatusInternalServerError)
+			return
+		}
+		conn, brw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		accept := wsAcceptFor(r.Header.Get("Sec-WebSocket-Key"))
+		_, _ = io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "+accept+"\r\n\r\n")
+		op, payload, err := readWS(brw.Reader)
+		if err != nil {
+			return
+		}
+		writeWS(conn, true, op, payload, false)
+	}))
+
+	rl := newRelay(mustUpstream(t, "http://"+addr), map[string]string{"phobos": tokenPhobos}, dialRetry{
+		window:  2 * time.Second,
+		initial: 10 * time.Millisecond,
+		maxWait: 40 * time.Millisecond,
+	})
+	relaySrv := httptest.NewServer(rl)
+	defer relaySrv.Close()
+
+	started := make(chan error, 1)
+	go func() {
+		time.Sleep(45 * time.Millisecond)
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			started <- err
+			return
+		}
+		upstream.Listener = ln
+		upstream.Start()
+		started <- nil
+	}()
+
+	u, err := url.Parse(relaySrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.DialTimeout("tcp", u.Host, 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	const wsKey = "dGhlIHNhbXBsZSBub25jZQ=="
+	_, err = io.WriteString(conn, "GET /phobos/svc/stream HTTP/1.1\r\nHost: "+u.Host+"\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: "+wsKey+"\r\nSec-WebSocket-Version: 13\r\n\r\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
+	if err != nil {
+		t.Fatalf("read upgrade response: %v", err)
+	}
+	if err := <-started; err != nil {
+		t.Fatalf("start delayed ws upstream: %v", err)
+	}
+	defer upstream.Close()
+
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("upgrade status = %d, want 101", resp.StatusCode)
+	}
+	writeWS(conn, true, 1, []byte("after-wait"), true)
+	op, got, err := readWS(br)
+	if err != nil || op != 1 || string(got) != "after-wait" {
+		t.Fatalf("ws frame = (%d, %q, %v), want (1, %q, nil)", op, got, err, "after-wait")
+	}
+}
+
+func TestDialRetryDoesNotRetryNonRefusedDialErrors(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{name: "no-route", err: &net.OpError{Op: "dial", Net: "tcp", Err: syscall.EHOSTUNREACH}},
+		{name: "dns", err: &net.DNSError{Err: "no such host", Name: "keyring.example"}},
+		{name: "timeout", err: context.DeadlineExceeded},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rl := New(mustUpstream(t, "http://127.0.0.1:1"), map[string]string{"phobos": tokenPhobos})
+			var calls atomic.Int32
+			tr := rl.client.Transport.(*http.Transport)
+			tr.DialContext = wrapDialContext(func(context.Context, string, string) (net.Conn, error) {
+				calls.Add(1)
+				return nil, tc.err
+			}, defaultDialRetry)
+
+			start := time.Now()
+			w := do(rl, http.MethodGet, "/phobos/svc/call", nil)
+			elapsed := time.Since(start)
+			if w.Code != http.StatusBadGateway {
+				t.Fatalf("status=%d, want 502", w.Code)
+			}
+			if n := calls.Load(); n != 1 {
+				t.Fatalf("dial called %d times for %s, want 1 (no retry)", n, tc.name)
+			}
+			if elapsed > 500*time.Millisecond {
+				t.Fatalf("elapsed %v for %s, want no wait", elapsed, tc.name)
+			}
+		})
+	}
+}
+
+func TestReloadReturnsDiffAndHandlesNilMap(t *testing.T) {
+	rl := New(mustUpstream(t, "http://127.0.0.1:1"), nil)
+	if roles := rl.Roles(); len(roles) != 0 {
+		t.Fatalf("Roles on nil map = %v, want empty", roles)
+	}
+	if w := do(rl, http.MethodGet, "/phobos/svc/ping", nil); w.Code != http.StatusForbidden {
+		t.Fatalf("ServeHTTP on nil map = %d, want 403", w.Code)
+	}
+
+	added, removed, changed := rl.Reload(map[string]string{"alpha": tokenPhobos, "beta": tokenJoltra})
+	if !reflect.DeepEqual(added, []string{"alpha", "beta"}) || len(removed) != 0 || len(changed) != 0 {
+		t.Fatalf("first reload = (%v, %v, %v)", added, removed, changed)
+	}
+
+	added, removed, changed = rl.Reload(map[string]string{"beta": "beta-rotated-0123456789abcdef", "gamma": tokenPhobos})
+	if !reflect.DeepEqual(added, []string{"gamma"}) || !reflect.DeepEqual(removed, []string{"alpha"}) || !reflect.DeepEqual(changed, []string{"beta"}) {
+		t.Fatalf("second reload = (added=%v, removed=%v, changed=%v)", added, removed, changed)
+	}
+
+	added, removed, changed = rl.Reload(nil)
+	if len(added) != 0 || !reflect.DeepEqual(removed, []string{"beta", "gamma"}) || len(changed) != 0 {
+		t.Fatalf("nil reload = (%v, %v, %v)", added, removed, changed)
+	}
+	if w := do(rl, http.MethodGet, "/beta/svc/ping", nil); w.Code != http.StatusForbidden {
+		t.Fatalf("ServeHTTP after nil reload = %d, want 403", w.Code)
 	}
 }

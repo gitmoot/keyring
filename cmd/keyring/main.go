@@ -523,7 +523,15 @@ func serve(configPath, storePath string, stderr io.Writer) error {
 	return nil
 }
 
+// beforeRelayLoad is a test hook run right before relay.LoadTokens in runRelay.
+var beforeRelayLoad func()
+
 func runRelay(listen, upstreamURL, tokensDir string, notify relayNotify, stderr io.Writer) error {
+	// Register SIGHUP before loading so a reload right after start cannot kill the relay.
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	defer signal.Stop(hup)
+
 	addr, err := netip.ParseAddrPort(listen)
 	if err != nil || !addr.Addr().IsLoopback() {
 		return fmt.Errorf("--listen %q: the relay must listen on a loopback address", listen)
@@ -531,6 +539,9 @@ func runRelay(listen, upstreamURL, tokensDir string, notify relayNotify, stderr 
 	upstream, err := relay.CheckUpstream(upstreamURL)
 	if err != nil {
 		return err
+	}
+	if beforeRelayLoad != nil {
+		beforeRelayLoad()
 	}
 	tokens, err := relay.LoadTokens(tokensDir)
 	if err != nil {
@@ -560,10 +571,6 @@ func runRelay(listen, upstreamURL, tokensDir string, notify relayNotify, stderr 
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	// SIGHUP re-reads --tokens without dropping open connections.
-	hup := make(chan os.Signal, 1)
-	signal.Notify(hup, syscall.SIGHUP)
-	defer signal.Stop(hup)
 	hupDone := make(chan struct{})
 	go func() {
 		defer close(hupDone)
@@ -623,25 +630,8 @@ func reloadTokens(dir string, rl *relay.Relay, logf func(string, ...any)) error 
 		logf("reload refused, previous tokens kept: %v", err)
 		return err
 	}
-	prev := make(map[string]struct{})
-	for _, role := range rl.Roles() {
-		prev[role] = struct{}{}
-	}
-	rl.Reload(tokens)
-	var added, removed []string
-	for role := range tokens {
-		if _, ok := prev[role]; !ok {
-			added = append(added, role)
-		}
-	}
-	for role := range prev {
-		if _, ok := tokens[role]; !ok {
-			removed = append(removed, role)
-		}
-	}
-	sort.Strings(added)
-	sort.Strings(removed)
-	logf("reloaded: %d roles; added: %s; removed: %s", len(tokens), formatRoleList(added), formatRoleList(removed))
+	added, removed, changed := rl.Reload(tokens)
+	logf("reloaded: %d roles; added: %s; removed: %s; changed: %s", len(tokens), formatRoleList(added), formatRoleList(removed), formatRoleList(changed))
 	return nil
 }
 
