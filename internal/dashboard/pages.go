@@ -274,6 +274,7 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 {{if .Services}}<p>Full access to {{range $i, $s := .Services}}{{if $i}}, {{end}}<span class="chip">{{$s}}</span>{{end}}</p>{{end}}
 {{with .NewService}}{{if .IsBitcoin}}<p>A new {{.NetworkLabel}} signing service <b>{{.Name}}</b>. Approving makes a fresh random key inside the keyring; nobody sees it, it cannot be shown or exported. Fund it by sending to its addresses.</p>
 {{if index $.Taken $rq.ID}}<p class="warnbox">A service named {{.Name}} exists now, so this proposal cannot be approved: decline it.</p>{{end}}
+{{with index $.BitcoinKeyTaken $rq.ID}}<p class="warnbox">The generated key name <span class="mono">{{.Key}}</span> is already taken{{if .Service}} by service <a class="chip" href="/services/{{.Service}}">{{.Service}}</a>{{else}} in the key store{{end}}, so approving will be refused: {{if .Service}}decline this request and ask for another service name{{else}}delete <a href="/keys/{{.Key}}">{{.Key}}</a> on the Keys page first, or decline this request and ask for another service name{{end}}.</p>{{end}}
 {{else}}<p>A new service <b>{{.Name}}</b>, with full access to it</p>
 <p>Calls go to <code>{{.Base}}</code>; the key is sent as {{.SentAs}}.</p>
 {{if .Plain}}<p class="warnbox">This address is not HTTPS: the key would cross the network unencrypted.</p>{{end}}

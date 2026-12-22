@@ -443,3 +443,46 @@ func TestApprovingMainnetBitcoinProposalIsRefused(t *testing.T) {
 		t.Fatal("mainnet key was generated!")
 	}
 }
+
+func TestBitcoinProposalCardShowsTakenKeyName(t *testing.T) {
+	t.Run("key already in store", func(t *testing.T) {
+		e := newEnv(t)
+		if err := store.Set(e.backend.StorePath, "BTC_SIGNET", "existing-secret-value"); err != nil {
+			t.Fatal(err)
+		}
+		e.proposeBitcoin("btc-signet", bitcoin.Signet)
+		page := e.request("GET", "/access", nil).Body.String()
+		for _, want := range []string{"BTC_SIGNET", "already taken", "/keys/BTC_SIGNET", "decline"} {
+			if !strings.Contains(page, want) {
+				t.Fatalf("access page missing %q:\n%s", want, page)
+			}
+		}
+	})
+
+	t.Run("key used by another service", func(t *testing.T) {
+		e := newEnv(t)
+		if _, w := e.addAndConnect("BTC_SIGNET", "sk-other-svc-value", url.Values{
+			"service": {"other-api"},
+			"base":    {"https://api.example.com"},
+			"auth":    {"bearer"},
+		}); w.Code != http.StatusSeeOther {
+			t.Fatalf("connect: %d %s", w.Code, w.Body.String())
+		}
+		e.proposeBitcoin("btc-signet", bitcoin.Signet)
+		page := e.request("GET", "/access", nil).Body.String()
+		for _, want := range []string{"BTC_SIGNET", "already taken", "other-api", "decline"} {
+			if !strings.Contains(page, want) {
+				t.Fatalf("access page missing %q:\n%s", want, page)
+			}
+		}
+	})
+
+	t.Run("free key name shows no conflict", func(t *testing.T) {
+		e := newEnv(t)
+		e.proposeBitcoin("btc-signet-free", bitcoin.Signet)
+		page := e.request("GET", "/access", nil).Body.String()
+		if strings.Contains(page, "already taken") {
+			t.Fatalf("unexpected taken warning on free key name:\n%s", page)
+		}
+	})
+}

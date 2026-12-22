@@ -578,14 +578,27 @@ func NoteKeyChange(metaPath, name string, deleted bool, now time.Time) error {
 	if err != nil {
 		return err
 	}
+	base, part := store.SplitPart(name)
+	changed := false
 	if deleted {
-		if _, ok := meta[name]; !ok {
-			return nil
+		if _, ok := meta[name]; ok {
+			delete(meta, name)
+			changed = true
 		}
-		delete(meta, name)
 	} else {
 		at := now.UTC()
 		meta[name] = meta[name].renewed(at)
+		changed = true
+	}
+	if part != "" {
+		if m, ok := meta[base]; ok && m.AddedBy != "" {
+			m.AddedBy = ""
+			meta[base] = m
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
 	}
 	return writeMeta(metaPath, meta)
 }

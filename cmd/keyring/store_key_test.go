@@ -706,6 +706,54 @@ func TestStoreKeysF3F4F7EndToEnd(t *testing.T) {
 	})
 }
 
+func TestStoreKeyTerminalPromptRefusesLongValue(t *testing.T) {
+	orig := isTerminalReader
+	t.Cleanup(func() { isTerminalReader = orig })
+
+	t.Run("prompt refuses value at or above limit", func(t *testing.T) {
+		isTerminalReader = func(io.Reader) bool { return true }
+		for _, n := range []int{agentKeyPromptLimit, 1024, 4095} {
+			val := strings.Repeat("a", n)
+			var stdout, stderr bytes.Buffer
+			code := run([]string{"store-key", "--role", "worker", "--service", "demo-api", "--relay", "http://127.0.0.1:1"}, strings.NewReader(val+"\n"), &stdout, &stderr)
+			if code == 0 {
+				t.Fatalf("len=%d: expected refusal, got exit 0", n)
+			}
+			if !strings.Contains(stderr.String(), "pipe") {
+				t.Fatalf("len=%d: stderr = %q, want pipe guidance", n, stderr.String())
+			}
+			if strings.Contains(stderr.String(), val[:32]) {
+				t.Fatalf("len=%d: stderr leaked key value", n)
+			}
+		}
+	})
+
+	t.Run("prompt accepts short value", func(t *testing.T) {
+		isTerminalReader = func(io.Reader) bool { return true }
+		var stderr bytes.Buffer
+		got, err := readAgentKeyStdin(strings.NewReader("sk-short-prompt-key\n"), &stderr, "demo-api")
+		if err != nil {
+			t.Fatalf("readAgentKeyStdin: %v", err)
+		}
+		if got != "sk-short-prompt-key" {
+			t.Fatalf("got %q, want sk-short-prompt-key", got)
+		}
+	})
+
+	t.Run("pipe accepts long value", func(t *testing.T) {
+		isTerminalReader = func(io.Reader) bool { return false }
+		long := strings.Repeat("b", 2000)
+		var stderr bytes.Buffer
+		got, err := readAgentKeyStdin(strings.NewReader(long+"\n"), &stderr, "demo-api")
+		if err != nil {
+			t.Fatalf("readAgentKeyStdin pipe: %v", err)
+		}
+		if strings.TrimSpace(got) != long {
+			t.Fatalf("pipe len = %d, want %d", len(strings.TrimSpace(got)), len(long))
+		}
+	})
+}
+
 func extractCSRF(t *testing.T, html string) string {
 	t.Helper()
 	const marker = `name="csrf" value="`

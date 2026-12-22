@@ -574,3 +574,53 @@ func TestSaveOAuthClientCleansUpEarlierUnreferencedSecret(t *testing.T) {
 		t.Fatalf("new secret not stored under %s_2", googleConnectSecretKey)
 	}
 }
+
+func TestMatchingTemplateIDScopedToServiceBase(t *testing.T) {
+	tmpl, ok := googleProvider.templateByID("youtube-analytics-read")
+	if !ok {
+		t.Fatal("youtube-analytics-read template not found")
+	}
+	if got := googleProvider.matchingTemplateID(tmpl.Base, tmpl.Scopes); got != "youtube-analytics-read" {
+		t.Fatalf("matchingTemplateID(same base) = %q, want youtube-analytics-read", got)
+	}
+	if got := googleProvider.matchingTemplateID("https://www.googleapis.com", tmpl.Scopes); got != "" {
+		t.Fatalf("matchingTemplateID(cross base) = %q, want empty", got)
+	}
+
+	e := newEnv(t)
+	enableConsent(t, e)
+	if w := e.request("POST", "/google/client", url.Values{
+		"client_id":     {testGoogleClientID},
+		"client_secret": {testGoogleClientSecret},
+		"password":      {password},
+	}); w.Code != http.StatusSeeOther {
+		t.Fatalf("set client: %d %s", w.Code, w.Body.String())
+	}
+	// Hand-edited service: googleapis.com base with YouTube Analytics scopes.
+	access, err := policy.LoadAccess(e.proxy.Config().AccessFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	access.Services["cross-base"] = policy.Service{
+		Base: "https://www.googleapis.com",
+		Key:  "CROSS_BASE_REFRESH_TOKEN",
+		Auth: policy.AuthOAuth2,
+		OAuth2: &policy.OAuth2{
+			TokenURL:        googleProvider.TokenURL(""),
+			ClientID:        testGoogleClientID,
+			ClientSecretKey: googleConnectSecretKey,
+			AuthURL:         googleProvider.AuthURL(""),
+			Scopes:          tmpl.Scopes,
+		},
+	}
+	saved, err := policy.SaveAccess(e.proxy.Config().Rules, access)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.proxy.Swap(saved, map[string]string{googleConnectSecretKey: testGoogleClientSecret})
+
+	page := e.request("GET", "/google", nil).Body.String()
+	if !strings.Contains(page, "Current: custom scopes (pick one)") {
+		t.Fatalf("cross-base service should fall to custom scopes placeholder:\n%s", page)
+	}
+}
