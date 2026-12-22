@@ -558,14 +558,14 @@ func serveRelay(ctx context.Context, listen, upstreamURL, tokensDir string, uidR
 	}
 	var uidRoles map[uint32]string
 	if len(uidRoleSpecs) > 0 {
-		if !relay.PeerUIDSupported() {
-			return errors.New("--uid-role is only supported on Linux")
+		if err := relay.SelfTestPeerUID(listen); err != nil {
+			return err
 		}
 		uidRoles, err = relay.ParseUIDRoles(uidRoleSpecs)
 		if err != nil {
 			return err
 		}
-		if err := relay.SelfTestPeerUID(listen); err != nil {
+		if err := relay.CheckSubUIDs(uidRoles); err != nil {
 			return err
 		}
 	}
@@ -596,7 +596,7 @@ func serveRelay(ctx context.Context, listen, upstreamURL, tokensDir string, uidR
 		IdleTimeout:       2 * time.Minute,
 	}
 	if len(uidRoles) > 0 {
-		rl.SetUIDRoles(uidRoles, nil)
+		rl.SetUIDRoles(uidRoles)
 		srv.ConnContext = rl.ConnContext
 	}
 	ctx, stop := context.WithCancel(ctx)

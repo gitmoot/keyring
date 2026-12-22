@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -80,6 +82,96 @@ func TestParseUIDRoles(t *testing.T) {
 	}
 	if _, err := ParseUIDRoles([]string{"definitely-no-such-user-keyring-301=alpha"}); err == nil {
 		t.Fatal("ParseUIDRoles accepted unknown user")
+	}
+}
+
+func TestCheckSubUIDs(t *testing.T) {
+	names := map[uint32]string{
+		1001: "seat-alpha",
+		1002: "seat-beta",
+	}
+	lookupName := func(uid uint32) string { return names[uid] }
+
+	// Unrelated users and count == 0 entries are allowed.
+	okData := []byte("\nother:100000:65536\nseat-alpha:200000:0\n1002:300000:0\n")
+	if err := checkSubUIDs(okData, map[uint32]string{1001: "alpha", 1002: "beta"}, lookupName); err != nil {
+		t.Fatalf("unexpected error for non-overlapping/zero-count subuid: %v", err)
+	}
+
+	// Empty file is allowed.
+	if err := checkSubUIDs(nil, map[uint32]string{1001: "alpha"}, lookupName); err != nil {
+		t.Fatalf("unexpected error for empty subuid: %v", err)
+	}
+
+	// Match by username (even when locked by numeric UID).
+	err := checkSubUIDs([]byte("seat-alpha:100000:65536\n"), map[uint32]string{1001: "alpha"}, lookupName)
+	if err == nil {
+		t.Fatal("expected refusal for subuid entry matching username, got nil")
+	}
+	for _, want := range []string{"seat-alpha", "1001", "usermod --del-subuids 100000-165535 seat-alpha"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %q does not contain %q", err.Error(), want)
+		}
+	}
+
+	// Match by numeric UID in /etc/subuid.
+	err = checkSubUIDs([]byte("1003:165536:65536\n"), map[uint32]string{1003: "gamma"}, lookupName)
+	if err == nil {
+		t.Fatal("expected refusal for subuid entry matching numeric uid, got nil")
+	}
+	for _, want := range []string{"1003", "usermod --del-subuids 165536-231071 1003"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %q does not contain %q", err.Error(), want)
+		}
+	}
+
+	// Malformed lines are refused even if no locked account appears.
+	badLines := []struct {
+		name string
+		data string
+	}{
+		{"too few fields", "alice:100000\n"},
+		{"too many fields", "alice:100000:65536:extra\n"},
+		{"empty owner", ":100000:65536\n"},
+		{"space in owner", "al ice:100000:65536\n"},
+		{"bad start", "alice:abc:65536\n"},
+		{"negative start", "alice:-1:65536\n"},
+		{"bad count", "alice:100000:abc\n"},
+		{"negative count", "alice:100000:-5\n"},
+		{"garbage", "not-a-subuid-line\n"},
+	}
+	for _, tc := range badLines {
+		t.Run("malformed/"+tc.name, func(t *testing.T) {
+			if err := checkSubUIDs([]byte(tc.data), map[uint32]string{1001: "alpha"}, lookupName); err == nil {
+				t.Fatalf("expected error for malformed subuid %q, got nil", tc.data)
+			}
+		})
+	}
+
+	// File handling: missing = ok, unreadable (directory) = refuse, present with range = refuse.
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "no-such-subuid")
+	if err := checkSubUIDFile(missing, map[uint32]string{1001: "alpha"}, lookupName); err != nil {
+		t.Fatalf("missing subuid file should be allowed, got: %v", err)
+	}
+	if err := checkSubUIDFile(dir, map[uint32]string{1001: "alpha"}, lookupName); err == nil {
+		t.Fatal("unreadable subuid path (directory) should be refused, got nil")
+	}
+
+	// Exercise exported CheckSubUIDs via etcSubUIDPath override.
+	subPath := filepath.Join(dir, "subuid")
+	if err := os.WriteFile(subPath, []byte("65533:100000:65536\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oldPath := etcSubUIDPath
+	etcSubUIDPath = subPath
+	t.Cleanup(func() { etcSubUIDPath = oldPath })
+
+	if err := CheckSubUIDs(map[uint32]string{65533: "alpha"}); err == nil {
+		t.Fatal("CheckSubUIDs accepted uid 65533 with subuid range")
+	}
+	if err := CheckSubUIDs(map[uint32]string{65532: "alpha"}); err != nil {
+		t.Fatalf("CheckSubUIDs refused uid 65532 without subuid range: %v", err)
 	}
 }
 
@@ -160,12 +252,13 @@ func TestUIDRoleDecisionTable(t *testing.T) {
 	rl.SetUIDRoles(map[uint32]string{
 		1001: "phobos",
 		1003: "gamma",
-	}, func(client, server net.Addr) (uint32, error) {
+	})
+	rl.peerUIDLookup = func(client, server net.Addr) (uint32, error) {
 		if lookupErr.Load() {
 			return 0, errors.New("simulated lookup failure")
 		}
 		return uint32(currentUID.Load()), nil
-	})
+	}
 
 	srv := httptest.NewUnstartedServer(rl)
 	srv.Config.ConnContext = rl.ConnContext
@@ -246,9 +339,10 @@ func TestUIDRoleMissingConnContextFailsClosed(t *testing.T) {
 	defer upstream.Close()
 
 	rl := New(mustUpstream(t, upstream.URL), map[string]string{"phobos": tokenPhobos})
-	rl.SetUIDRoles(map[uint32]string{1001: "phobos"}, func(net.Addr, net.Addr) (uint32, error) {
+	rl.SetUIDRoles(map[uint32]string{1001: "phobos"})
+	rl.peerUIDLookup = func(net.Addr, net.Addr) (uint32, error) {
 		return 1001, nil
-	})
+	}
 
 	// Direct ServeHTTP without ConnContext must fail closed for proxied calls.
 	w := do(rl, http.MethodGet, "/phobos/svc/x", nil)
@@ -275,9 +369,10 @@ func TestUIDRoleRefusesBeforeDialWait(t *testing.T) {
 		"phobos": tokenPhobos,
 		"joltra": tokenJoltra,
 	}, dialRetry{window: 10 * time.Second, initial: 100 * time.Millisecond, maxWait: 500 * time.Millisecond})
-	rl.SetUIDRoles(map[uint32]string{1001: "phobos"}, func(net.Addr, net.Addr) (uint32, error) {
+	rl.SetUIDRoles(map[uint32]string{1001: "phobos"})
+	rl.peerUIDLookup = func(net.Addr, net.Addr) (uint32, error) {
 		return 1001, nil
-	})
+	}
 
 	req := httptest.NewRequest(http.MethodGet, "/joltra/svc/x", nil)
 	req = req.WithContext(context.WithValue(req.Context(), peerUIDKey{}, peerUIDResult{uid: 1001, ok: true}))
@@ -308,12 +403,13 @@ func TestUIDRoleNewConnectionDoesNotInheritIdentity(t *testing.T) {
 	rl.SetUIDRoles(map[uint32]string{
 		1001: "phobos",
 		1002: "joltra",
-	}, func(client, server net.Addr) (uint32, error) {
+	})
+	rl.peerUIDLookup = func(client, server net.Addr) (uint32, error) {
 		if calls.Add(1) == 1 {
 			return 1001, nil
 		}
 		return 1002, nil
-	})
+	}
 
 	srv := httptest.NewUnstartedServer(rl)
 	srv.Config.ConnContext = rl.ConnContext

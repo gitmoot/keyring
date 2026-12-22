@@ -29,13 +29,16 @@ keyring relay --listen 127.0.0.1:7700 --upstream http://192.0.2.10:7701 --tokens
   --uid-role seat-alpha=alpha --uid-role 1002=beta
 ```
 
-When at least one `--uid-role` is set, the relay looks up the owner of each accepted client TCP socket once via `NETLINK_SOCK_DIAG` and keeps that identity for the life of the connection (including keep-alive reuse and WebSocket upgrades). A listed account may call only its mapped role; any other role gets `403` without revealing whether that role exists. If the kernel lookup fails, or the socket is not `ESTABLISHED` with a non-zero inode, every proxied call on that connection fails closed with `403`. `/_relay/health` stays open to all. At startup the relay runs a loopback self-test and refuses to start if `NETLINK_SOCK_DIAG` cannot identify its own UID (under systemd, `RestrictAddressFamilies` needs `AF_NETLINK`).
+When at least one `--uid-role` is set, the relay looks up the owner of each accepted client TCP socket once via `NETLINK_SOCK_DIAG` and keeps that identity for the life of the connection (including keep-alive reuse and WebSocket upgrades). A listed account may call only its mapped role; any other role gets `403` without revealing whether that role exists. If the kernel lookup fails, or the socket is not in `ESTABLISHED`, `FIN_WAIT1` or `FIN_WAIT2` with a non-zero inode, every proxied call on that connection fails closed with `403`. `/_relay/health` stays open to all. At startup the relay refuses to start unless `/proc/self/uid_map` is the full identity map (`0 0 4294967295`, initial user namespace), no locked account has a subordinate UID range in `/etc/subuid`, and a loopback `NETLINK_SOCK_DIAG` self-test identifies its own UID.
 
 Limits:
 - The relay identifies the account that opened the TCP connection, so any other local proxy or tunnel run by another account and reachable by the locked account bypasses the restriction.
 - Other relays on the same host (on another port) need the same `--uid-role` setting or a firewall rule blocking the locked account.
 - Accounts not listed in `--uid-role` are not limited.
-- The locked account must not have `sudo`, `docker`, or read access to the token directory.
+- The relay must run in the initial user namespace (under systemd, do not set `PrivateUsers=yes`).
+- Locked accounts must not have `sudo`, `docker`, subordinate UID ranges, or read access to the token directory. The startup check reads `/etc/subuid`; ranges supplied only by NSS (not `/etc/subuid`) are not seen.
+
+Rollout note: update the systemd unit so `RestrictAddressFamilies` includes `AF_NETLINK` before enabling `--uid-role`, and create the locked Unix accounts first (unknown accounts are refused at startup).
 
 ## Signature notices
 

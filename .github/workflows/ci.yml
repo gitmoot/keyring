@@ -19,6 +19,13 @@ jobs:
       - run: go build ./...
       - run: GOOS=darwin GOARCH=arm64 go build ./...
       - run: go test -race ./... -count=1
+      - name: Two-account --uid-role test as root
+        run: |
+          set -o pipefail
+          go test -c -o "$RUNNER_TEMP/relay.test" ./internal/relay
+          sudo "$RUNNER_TEMP/relay.test" -test.v -test.count=1 -test.run '^TestUIDRoleAsRootMultiUIDSubprocesses$' | tee "$RUNNER_TEMP/uidrole-root.log"
+          ! grep -q -- '--- SKIP: TestUIDRoleAsRootMultiUIDSubprocesses' "$RUNNER_TEMP/uidrole-root.log"
+          grep -q -- '--- PASS: TestUIDRoleAsRootMultiUIDSubprocesses' "$RUNNER_TEMP/uidrole-root.log"
       - name: Installer import lines against the pinned keyring-caddy
         run: |
           set -o pipefail

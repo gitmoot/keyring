@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -17,19 +18,23 @@ const (
 	netlinkSockDiag   = 4
 	sockDiagByFamily  = 20
 	tcpEstablished    = 1
+	tcpSynSent        = 2
+	tcpFinWait1       = 4
+	tcpFinWait2       = 5
+	allowedPeerStates = (1 << tcpEstablished) | (1 << tcpFinWait1) | (1 << tcpFinWait2)
 	inetDiagReqV2Len  = 56
 	inetDiagMsgLen    = 72
 	netlinkMsgHdrLen  = 16
 	netlinkErrPayload = 4
 )
 
-// PeerUIDSupported reports whether this platform supports --uid-role.
-func PeerUIDSupported() bool { return true }
+var procSelfUIDMap = "/proc/self/uid_map"
 
 // LookupPeerUID asks the Linux kernel (NETLINK_SOCK_DIAG) which local UID owns
 // the client TCP socket connected from client to server. It fails closed: only
-// an ESTABLISHED socket with a non-zero inode matching the exact 4-tuple is
-// accepted, because closed or orphaned sockets are reported with uid 0.
+// an ESTABLISHED, FIN_WAIT1 or FIN_WAIT2 socket with a non-zero inode matching
+// the exact 4-tuple is accepted, because closed or orphaned sockets are
+// reported with uid 0.
 func LookupPeerUID(client, server net.Addr) (uint32, error) {
 	cAP, err := addrPortFromNetAddr(client)
 	if err != nil {
@@ -128,7 +133,7 @@ func buildSockDiagReq(seq uint32, family uint8, src netip.Addr, sport uint16, ds
 	body[1] = syscall.IPPROTO_TCP
 	body[2] = 0 // idiag_ext
 	body[3] = 0 // pad
-	binary.NativeEndian.PutUint32(body[4:8], 1<<tcpEstablished)
+	binary.NativeEndian.PutUint32(body[4:8], allowedPeerStates)
 
 	// inet_diag_sockid (48 bytes) at body[8:56]
 	id := body[8:]
@@ -189,8 +194,14 @@ func parseSockDiagReply(buf []byte, wantSeq uint32, wantSrc netip.Addr, wantSpor
 
 	family := payload[0]
 	state := payload[1]
-	if state != tcpEstablished {
-		return 0, fmt.Errorf("sock_diag: socket state %d is not ESTABLISHED", state)
+	// Accept ESTABLISHED and client half-close states (FIN_WAIT1, FIN_WAIT2): a
+	// client that called shutdown(SHUT_WR) still holds its socket and real owner
+	// UID. Refuse all other states, especially SYN_SENT, which could belong to a
+	// different, newly dialed socket reusing the 4-tuple.
+	switch state {
+	case tcpEstablished, tcpFinWait1, tcpFinWait2:
+	default:
+		return 0, fmt.Errorf("sock_diag: socket state %d is not allowed", state)
 	}
 
 	id := payload[4:52]
@@ -219,10 +230,35 @@ func parseSockDiagReply(buf []byte, wantSeq uint32, wantSrc netip.Addr, wantSpor
 	return uid, nil
 }
 
-// SelfTestPeerUID opens a real loopback TCP connection from this process to
-// itself and verifies that LookupPeerUID returns our own effective UID.
-// If it fails, the relay must refuse to start.
+// checkFullIdentityUIDMap verifies that /proc/self/uid_map is the exact
+// initial user namespace identity mapping ("0 0 4294967295").
+func checkFullIdentityUIDMap(data []byte) error {
+	s := strings.TrimSuffix(string(data), "\n")
+	if s == "" {
+		return errors.New("/proc/self/uid_map is empty; --uid-role requires the initial user namespace (0 0 4294967295)")
+	}
+	if strings.Contains(s, "\n") {
+		return errors.New("/proc/self/uid_map has multiple mappings; --uid-role requires the full identity map (0 0 4294967295), not a user namespace (under systemd, do not set PrivateUsers=yes)")
+	}
+	fields := strings.Fields(s)
+	if len(fields) != 3 || fields[0] != "0" || fields[1] != "0" || fields[2] != "4294967295" {
+		return fmt.Errorf("/proc/self/uid_map is %q; --uid-role requires the full identity map (0 0 4294967295), not a user namespace (under systemd, do not set PrivateUsers=yes)", strings.Join(fields, " "))
+	}
+	return nil
+}
+
+// SelfTestPeerUID verifies that the relay is in the initial user namespace and
+// opens a real loopback TCP connection from this process to itself to confirm
+// that LookupPeerUID returns our own effective UID. If any check fails, the
+// relay must refuse to start.
 func SelfTestPeerUID(listen string) error {
+	uidMap, err := os.ReadFile(procSelfUIDMap)
+	if err != nil {
+		return fmt.Errorf("uid-role self-test: read %s: %w", procSelfUIDMap, err)
+	}
+	if err := checkFullIdentityUIDMap(uidMap); err != nil {
+		return fmt.Errorf("uid-role self-test: %w", err)
+	}
 	host := "127.0.0.1"
 	if ap, err := netip.ParseAddrPort(listen); err == nil && ap.Addr().IsLoopback() {
 		host = ap.Addr().String()

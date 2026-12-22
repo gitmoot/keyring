@@ -2,14 +2,19 @@ package relay
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
 	"net"
+	"os"
 	"os/user"
+	"slices"
 	"strconv"
 	"strings"
 )
+
+var etcSubUIDPath = "/etc/subuid"
 
 // PeerUIDLookup identifies the local UID that opened a TCP connection from
 // client to server.
@@ -99,19 +104,112 @@ func lookupLocalUser(name string) (uint32, error) {
 	return uint32(n), nil
 }
 
-// SetUIDRoles locks each mapped UID to its own role. When lookup is nil,
-// LookupPeerUID is used. Must be called before the relay starts serving.
-func (rl *Relay) SetUIDRoles(roles map[uint32]string, lookup PeerUIDLookup) {
-	if len(roles) == 0 {
-		rl.uidRoles = nil
-		rl.peerUIDLookup = nil
-		return
+func lookupLocalUsername(uid uint32) string {
+	u, err := user.LookupId(strconv.FormatUint(uint64(uid), 10))
+	if err != nil {
+		return ""
 	}
+	return u.Username
+}
+
+type subUIDEntry struct {
+	owner string
+	first uint32
+	count uint32
+}
+
+// parseSubUID parses /etc/subuid lines of the form NAME:START:COUNT.
+// Blank lines are ignored; any malformed line returns an error.
+func parseSubUID(data []byte) ([]subUIDEntry, error) {
+	lines := strings.Split(string(data), "\n")
+	var out []subUIDEntry
+	for i, raw := range lines {
+		line := strings.TrimSuffix(raw, "\r")
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		parts := strings.Split(line, ":")
+		if len(parts) != 3 {
+			return nil, fmt.Errorf("line %d: want NAME:START:COUNT", i+1)
+		}
+		owner := parts[0]
+		if owner == "" || strings.ContainsAny(owner, " \t") {
+			return nil, fmt.Errorf("line %d: invalid account %q", i+1, owner)
+		}
+		first, err := strconv.ParseUint(parts[1], 10, 32)
+		if err != nil {
+			return nil, fmt.Errorf("line %d: invalid start uid %q", i+1, parts[1])
+		}
+		count, err := strconv.ParseUint(parts[2], 10, 32)
+		if err != nil {
+			return nil, fmt.Errorf("line %d: invalid count %q", i+1, parts[2])
+		}
+		out = append(out, subUIDEntry{
+			owner: owner,
+			first: uint32(first),
+			count: uint32(count),
+		})
+	}
+	return out, nil
+}
+
+func checkSubUIDs(data []byte, roles map[uint32]string, lookupName func(uint32) string) error {
+	entries, err := parseSubUID(data)
+	if err != nil {
+		return fmt.Errorf("--uid-role: malformed /etc/subuid: %w", err)
+	}
+	uids := make([]uint32, 0, len(roles))
+	for uid := range roles {
+		uids = append(uids, uid)
+	}
+	slices.Sort(uids)
+	for _, uid := range uids {
+		uidStr := strconv.FormatUint(uint64(uid), 10)
+		username := ""
+		if lookupName != nil {
+			username = lookupName(uid)
+		}
+		for _, e := range entries {
+			if e.count == 0 {
+				continue
+			}
+			if e.owner == uidStr || (username != "" && e.owner == username) {
+				last := uint64(e.first) + uint64(e.count) - 1
+				acct := e.owner
+				if username != "" {
+					acct = username
+				}
+				return fmt.Errorf("--uid-role: account %s (uid %d) has a subordinate UID range %d-%d in /etc/subuid; remove it first (usermod --del-subuids %d-%d %s)",
+					acct, uid, e.first, last, e.first, last, acct)
+			}
+		}
+	}
+	return nil
+}
+
+func checkSubUIDFile(path string, roles map[uint32]string, lookupName func(uint32) string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("--uid-role: cannot read %s: %w", path, err)
+	}
+	return checkSubUIDs(data, roles, lookupName)
+}
+
+// CheckSubUIDs refuses to lock any account in roles that has a subordinate UID
+// range (count > 0) in /etc/subuid. A missing /etc/subuid means no ranges; an
+// unreadable or malformed file is refused.
+func CheckSubUIDs(roles map[uint32]string) error {
+	return checkSubUIDFile(etcSubUIDPath, roles, lookupLocalUsername)
+}
+
+// SetUIDRoles locks each mapped UID to its own role using LookupPeerUID.
+// Must be called before the relay starts serving.
+func (rl *Relay) SetUIDRoles(roles map[uint32]string) {
 	rl.uidRoles = maps.Clone(roles)
-	if lookup == nil {
-		lookup = LookupPeerUID
-	}
-	rl.peerUIDLookup = lookup
+	rl.peerUIDLookup = LookupPeerUID
 }
 
 // ConnContext looks up the peer UID once when a connection is accepted and
