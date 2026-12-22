@@ -1709,11 +1709,6 @@ func (h *Handler) openTunnel(w http.ResponseWriter, r *http.Request, svc policy.
 	rec.Note = "tunnel " + net.JoinHostPort(host, strconv.Itoa(port))
 	proxy, cred, err := e.Resolve(credential)
 	if err != nil {
-		if isDrainCut(r.Context()) {
-			rec.Note = drainCutNote
-			*abort = true
-			return
-		}
 		h.refund(role, service, access.DailyRequests, day)
 		fail(http.StatusServiceUnavailable, "proxy not connected: "+err.Error()+"; connect it again")
 		return

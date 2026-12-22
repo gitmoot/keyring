@@ -366,6 +366,56 @@ func TestOAuthNeverSendsABitcoinKey(t *testing.T) {
 	}
 }
 
+// A drain that cuts the call which started a token refresh must not cancel the
+// refresh: the provider may already have replaced the old refresh token, and
+// losing the new one disconnects the account.
+func TestOAuth2DrainCutKeepsRotatedRefreshToken(t *testing.T) {
+	up, _ := upstream(t)
+	asked, answer := make(chan struct{}), make(chan struct{})
+	te := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(asked)
+		<-answer
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"access_token":"access-token-rotated","refresh_token":"rotated-refresh-token-2","token_type":"Bearer","expires_in":3600}`)
+	}))
+	t.Cleanup(te.Close)
+	h, _, _ := newOAuthHandler(t, up.URL, te.URL, policy.Access{Paths: []string{"/"}})
+	saved := make(chan string, 1)
+	h.SetOAuthRefreshSaver(func(_, _ string, _ policy.OAuth2, _, newToken string) (bool, error) {
+		saved <- newToken
+		return true, nil
+	})
+
+	ctx, cut := context.WithCancelCause(context.Background())
+	req := httptest.NewRequest("GET", "/api/v1/ok", nil).WithContext(ctx)
+	req.RemoteAddr = caller + ":51000"
+	req.Header.Set(TokenHeader, testToken)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer func() { _ = recover() }() // a cut call ends with http.ErrAbortHandler
+		h.ServeHTTP(httptest.NewRecorder(), req)
+	}()
+	<-asked
+	cut(ErrDrainCut)
+	select {
+	case <-done:
+		close(answer)
+		t.Fatal("the drain cancelled the refresh")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(answer)
+	<-done
+	select {
+	case got := <-saved:
+		if got != "rotated-refresh-token-2" {
+			t.Fatalf("saved refresh token %q", got)
+		}
+	default:
+		t.Fatal("the rotated refresh token was not saved")
+	}
+}
+
 func TestOAuth2RotatedRefreshTokenStoredAndServed(t *testing.T) {
 	up, lastAuth := upstream(t)
 	var tokenCalls atomic.Int32
