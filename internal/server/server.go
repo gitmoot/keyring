@@ -366,6 +366,8 @@ type auditRecord struct {
 	// Bitcoin records one PSBT signature: network, txid, inputs signed and
 	// the sats it spends (#187).
 	Bitcoin *BitcoinAudit `json:"bitcoin,omitempty"`
+	// R2 records one minted R2 temporary credential without any secret (#287).
+	R2 *R2Audit `json:"r2,omitempty"`
 }
 
 // SetRequests turns on RequestsPath, filing into store. Call before serving.
@@ -580,6 +582,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		service, rest, ok = signService, "/"+op, true
 		signingAuth, sealOp = policy.AuthAESGCMSeal, op
 	}
+	if signService, action := r2Route(r.URL.Path); signService != "" && signingAuth == "" {
+		service, rest, ok = signService, "/"+action, true
+		signingAuth = policy.AuthR2TempCredentials
+	}
 	signing := signingAuth != ""
 	rec.Service, rec.Path = service, rest
 	if !ok {
@@ -643,6 +649,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		} else if signingAuth == policy.AuthAESGCMSeal {
 			// serveSeal reads the body once the operation is known granted.
+		} else if signingAuth == policy.AuthR2TempCredentials {
+			if reqErr := decodeR2CredentialsRequest(r.Body); reqErr != nil {
+				fail(http.StatusBadRequest, reqErr.Error())
+				return
+			}
 		} else {
 			var probe [1]byte
 			if n, err := io.ReadFull(r.Body, probe[:]); n != 0 || err != io.EOF {
@@ -858,6 +869,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if signingAuth == policy.AuthBitcoinPSBTSign {
 		h.serveBitcoin(w, snap, svc, key, roleName, service, access, bitcoinAction, bitcoinSign, bitcoinQuery, day, &rec, fail)
+		return
+	}
+	if signingAuth == policy.AuthR2TempCredentials {
+		h.serveR2Credentials(w, svc, key, roleName, service, access, start, day, &rec, fail)
 		return
 	}
 	if signingAuth == policy.AuthEd25519Sign {

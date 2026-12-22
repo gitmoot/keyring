@@ -31,6 +31,7 @@ import (
 	"github.com/gitmoot/keyring/internal/bitcoin"
 	"github.com/gitmoot/keyring/internal/fileutil"
 	"github.com/gitmoot/keyring/internal/policy"
+	"github.com/gitmoot/keyring/internal/r2"
 	"github.com/gitmoot/keyring/internal/requests"
 	"github.com/gitmoot/keyring/internal/server"
 	"github.com/gitmoot/keyring/internal/store"
@@ -447,6 +448,9 @@ func providerOf(svc policy.Service) string {
 	}
 	if svc.Auth == policy.AuthBitcoinPSBTSign {
 		return "Bitcoin PSBT (sign only)"
+	}
+	if svc.Auth == policy.AuthR2TempCredentials {
+		return "Cloudflare R2 (temp credentials)"
 	}
 	for _, p := range presets {
 		if strings.TrimSuffix(svc.Base, "/") == strings.TrimSuffix(p.Base, "/") {
@@ -914,6 +918,8 @@ func describe(hasValue bool, m KeyMeta) (string, string) {
 		return "Leaked — replace", "warn"
 	case m.Status == "working":
 		return "Working", "ok"
+	case m.Status == "format-ok":
+		return "Key format valid (not checked with Cloudflare)", "ok"
 	case m.Status == "failing":
 		return "Failing: " + m.Reason, "bad"
 	}
@@ -927,7 +933,7 @@ func state(hasValue bool, m KeyMeta) string {
 		return "novalue"
 	case m.LeakedAt != nil:
 		return "leaked"
-	case m.Status == "working":
+	case m.Status == "working", m.Status == "format-ok":
 		return "working"
 	case m.Status == "failing":
 		return "failing"
@@ -1464,6 +1470,8 @@ type connectForm struct {
 	WebSocket        bool
 	// Bitcoin: the settings of a bitcoin-psbt-sign service (#201).
 	Bitcoin *policy.Bitcoin
+	// R2: the settings of an r2-temp-credentials service (#287).
+	R2 *policy.R2
 }
 
 // agentSettings is what an agent may hand the owner to paste: the same
@@ -1515,6 +1523,8 @@ type agentSettings struct {
 	// Bitcoin makes a "bitcoin-psbt-sign" service: network, paths or
 	// script, sighash (#201).
 	Bitcoin *policy.Bitcoin `json:"bitcoin,omitempty"`
+	// R2 makes an "r2-temp-credentials" service (#287).
+	R2 *policy.R2 `json:"r2,omitempty"`
 	// TestMethod is taken so a service copied from access.json pastes as
 	// it is; the dashboard does not change it (see testMethodKept).
 	TestMethod string `json:"test_method,omitempty"`
@@ -1767,7 +1777,7 @@ func (b *Backend) connectKey(w http.ResponseWriter, r *http.Request, sid string)
 		if a.ExtraHeaders != nil {
 			f.ExtraHeaders = *a.ExtraHeaders
 		}
-		f.APNs, f.SignInWithApple, f.KeyPart, f.OAuth2, f.Bitcoin = a.APNs, a.SignInWithApple, a.KeyPart, a.OAuth2, a.Bitcoin
+		f.APNs, f.SignInWithApple, f.KeyPart, f.OAuth2, f.Bitcoin, f.R2 = a.APNs, a.SignInWithApple, a.KeyPart, a.OAuth2, a.Bitcoin, a.R2
 		f.PartHeaders = nil
 	} else if formProblem != "" {
 		again(http.StatusBadRequest, formProblem)
@@ -1875,7 +1885,7 @@ func (b *Backend) connectKey(w http.ResponseWriter, r *http.Request, sid string)
 	if len(f.ExtraHeaders) > 0 {
 		extra = f.ExtraHeaders
 	}
-	svc := policy.Service{Base: f.Base, Key: keyName, Auth: f.Auth, Scheme: f.Scheme, Header: f.Header, Param: f.Param, TestPath: f.TestPath, TLSPinSHA256: f.TLSPin, FixedHeaders: f.FixedHeaders, ExtraHeaders: extra, Project: f.Project, ForwardRole: f.ForwardRole, KeyPool: f.KeyPool, WebSocketKeyPath: f.WebSocketKeyPath, WebSocket: f.WebSocket, APNs: f.APNs, SignInWithApple: f.SignInWithApple, OAuth2: f.OAuth2, Bitcoin: f.Bitcoin}
+	svc := policy.Service{Base: f.Base, Key: keyName, Auth: f.Auth, Scheme: f.Scheme, Header: f.Header, Param: f.Param, TestPath: f.TestPath, TLSPinSHA256: f.TLSPin, FixedHeaders: f.FixedHeaders, ExtraHeaders: extra, Project: f.Project, ForwardRole: f.ForwardRole, KeyPool: f.KeyPool, WebSocketKeyPath: f.WebSocketKeyPath, WebSocket: f.WebSocket, APNs: f.APNs, SignInWithApple: f.SignInWithApple, OAuth2: f.OAuth2, Bitcoin: f.Bitcoin, R2: f.R2}
 	next.Services[f.Service] = svc
 	if err := (&policy.Config{Rules: b.rules(), AccessList: next}).Validate(); err != nil {
 		again(http.StatusBadRequest, err.Error())
@@ -2002,7 +2012,7 @@ func (b *Backend) storedRow(name string) (keyRow, map[string]string, bool, error
 func (b *Backend) testService(cfg *policy.Config, name string) string {
 	var names []string
 	for sname, svc := range cfg.Services {
-		if base, _ := store.SplitPart(svc.Key); base == name && !svc.SignOnly() && svc.TestPath != "" {
+		if base, _ := store.SplitPart(svc.Key); base == name && ((!svc.SignOnly() && svc.TestPath != "") || svc.Auth == policy.AuthR2TempCredentials) {
 			names = append(names, sname)
 		}
 	}
@@ -2062,7 +2072,24 @@ func (b *Backend) testKey(w http.ResponseWriter, r *http.Request, sid string) {
 	var sent map[string]string
 	var pool server.PoolValues
 	var testErr error
-	if svc.KeyPool {
+	r2Local := svc.Auth == policy.AuthR2TempCredentials
+	r2Valid := false
+	if r2Local {
+		v, ok := keys[svc.Key]
+		if !ok || v == "" {
+			http.Redirect(w, r, "/keys/"+name+"?error=no-value", http.StatusSeeOther)
+			return
+		}
+		sent = map[string]string{svc.Key: v}
+		id, secret, valid := r2.ParseParentKey(v)
+		if !valid {
+			testErr = errors.New("stored key is not ACCESS_KEY_ID:SECRET_ACCESS_KEY (32 lowercase hex, ':', 64 lowercase hex)")
+		} else if _, _, err := r2.Mint(id, secret, svc.R2.Config(), b.Now()); err != nil {
+			testErr = err
+		} else {
+			r2Valid = true
+		}
+	} else if svc.KeyPool {
 		// A pool is tested as a call goes (server.TestPool): the proxy
 		// checks the service still pools the key chosen here, takes its
 		// values and their order from one snapshot and moves on only when
@@ -2098,6 +2125,8 @@ func (b *Backend) testKey(w http.ResponseWriter, r *http.Request, sid string) {
 	switch {
 	case testErr != nil:
 		m.Status, m.Reason = "failing", testErr.Error()
+	case r2Local && r2Valid:
+		m.Status = "format-ok"
 	case status >= 200 && status < 300:
 		m.Status = "working"
 	default:
@@ -2148,6 +2177,15 @@ func (b *Backend) testKey(w http.ResponseWriter, r *http.Request, sid string) {
 	err = b.saveMeta(meta)
 	if err != nil {
 		b.fail(w, sid, err)
+		return
+	}
+	if r2Local {
+		b.Admin.Audit("key_tested", sid, map[string]any{"key": name, "service": sname, "local": true, "valid": r2Valid})
+		if r2Valid {
+			http.Redirect(w, r, "/keys/"+name+"?done=r2-tested", http.StatusSeeOther)
+			return
+		}
+		http.Redirect(w, r, "/keys/"+name+"?done=tested", http.StatusSeeOther)
 		return
 	}
 	b.Admin.Audit("key_tested", sid, map[string]any{"key": name, "service": sname, "status": status})
@@ -2256,6 +2294,13 @@ func (b *Backend) replaceKey(w http.ResponseWriter, r *http.Request, sid string)
 		for _, svcName := range targetBitcoinSvcs {
 			if bitcoinKeyProblem(cfg.AccessList, svcName, keys) != "" {
 				return refuse(url.Values{"error": {"bitcoin-incompatible"}, "service": {svcName}})
+			}
+		}
+		for _, svc := range cfg.Services {
+			if svc.Key == target && svc.Auth == policy.AuthR2TempCredentials {
+				if _, _, ok := r2.ParseParentKey(value); !ok {
+					return refuse(url.Values{"error": {"r2-format"}})
+				}
 			}
 		}
 		return nil

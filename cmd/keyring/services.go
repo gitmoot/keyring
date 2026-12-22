@@ -250,6 +250,18 @@ func formatSettings(st *server.ServiceSettings) []string {
 			parts = append(parts, "oauth2.client_id="+st.OAuth2.ClientID)
 		}
 	}
+	if st.R2 != nil {
+		parts = append(parts,
+			"r2.bucket="+st.R2.Bucket,
+			"r2.prefix="+st.R2.Prefix,
+			"r2.permission="+st.R2.Permission,
+			fmt.Sprintf("r2.ttl_seconds=%d", st.R2.TTLSeconds),
+			"r2.endpoint="+st.R2.Endpoint,
+		)
+		if st.R2.Jurisdiction != "" {
+			parts = append(parts, "r2.jurisdiction="+st.R2.Jurisdiction)
+		}
+	}
 	return parts
 }
 

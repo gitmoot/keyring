@@ -35,6 +35,10 @@ func editableService(svc policy.Service) bool {
 		if svc.Bitcoin == nil {
 			return false
 		}
+	case policy.AuthR2TempCredentials:
+		if svc.R2 == nil {
+			return false
+		}
 	default:
 		return false
 	}
@@ -64,11 +68,14 @@ type serviceForm struct {
 	// Bitcoin: a bitcoin-psbt-sign service's network, paths or script and
 	// sighash, from the form or pasted.
 	Bitcoin *policy.Bitcoin
+	// R2: an r2-temp-credentials service's account, bucket, prefix, permission,
+	// lifetime and jurisdiction (#287).
+	R2 *policy.R2
 }
 
 func formOf(name string, svc policy.Service) serviceForm {
 	f := serviceForm{Name: name, Key: svc.Key, Base: svc.Base, Auth: svc.Auth, Scheme: svc.Scheme, Header: svc.Header, Param: svc.Param,
-		TestPath: svc.TestPath, TLSPin: svc.TLSPinSHA256, Project: svc.Project, FixedHeaders: svc.FixedHeaders, ForwardRole: svc.ForwardRole, KeyPool: svc.KeyPool, Bitcoin: svc.Bitcoin,
+		TestPath: svc.TestPath, TLSPin: svc.TLSPinSHA256, Project: svc.Project, FixedHeaders: svc.FixedHeaders, ForwardRole: svc.ForwardRole, KeyPool: svc.KeyPool, Bitcoin: svc.Bitcoin, R2: svc.R2,
 		WebSocketKeyPath: svc.WebSocketKeyPath, WebSocket: svc.WebSocket}
 	f.KeyBase, _ = store.SplitPart(svc.Key)
 	if o := svc.OAuth2; o != nil {
@@ -160,7 +167,7 @@ func (b *Backend) renderService(w http.ResponseWriter, sid string, status int, f
 		sentAs = svc.AuthorizationScheme()
 	}
 	data := map[string]any{
-		"OAuth2": svc.OAuth2, "SecretStored": secretStored, "SentAs": sentAs,
+		"OAuth2": svc.OAuth2, "R2": svc.R2, "SecretStored": secretStored, "SentAs": sentAs,
 		"Name": f.Name, "F": f, "Editable": editableService(svc), "Kind": svc.Auth,
 		"Keys": keys, "Agents": agents, "Notice": notice, "EditError": msg, "NoticeError": noticeError, "TestMethod": method, "ProjectStopped": cfg.ProjectStopped(svc, b.Now()),
 	}
@@ -242,7 +249,7 @@ func (b *Backend) saveService(w http.ResponseWriter, r *http.Request, sid string
 		}
 		f.Base, f.Auth, f.Scheme, f.Header, f.Param, f.TestPath, f.TLSPin, f.Project = a.Base, a.Auth, a.Scheme, a.Header, a.Param, a.TestPath, a.TLSPin, a.Project
 		fixed, extra, oauth, forwardRole, keyPool, wsKeyPath, ws = a.FixedHeaders, a.ExtraHeaders, a.OAuth2, a.ForwardRole, a.KeyPool, a.WebSocketKeyPath, a.WebSocket
-		f.Bitcoin, pastedKey, pastedMethod = a.Bitcoin, a.Key, a.TestMethod
+		f.Bitcoin, f.R2, pastedKey, pastedMethod = a.Bitcoin, a.R2, a.Key, a.TestMethod
 	} else if formProblem != "" {
 		again(http.StatusBadRequest, formProblem)
 		return
@@ -278,6 +285,10 @@ func (b *Backend) saveService(w http.ResponseWriter, r *http.Request, sid string
 	// with the key, and this key is never sent anywhere.
 	if (cur.Auth == policy.AuthBitcoinPSBTSign) != (f.Auth == policy.AuthBitcoinPSBTSign) {
 		again(http.StatusBadRequest, "A Bitcoin signing service stays one, and another service does not become one. Connect a new service for the other kind.")
+		return
+	}
+	if (cur.Auth == policy.AuthR2TempCredentials) != (f.Auth == policy.AuthR2TempCredentials) {
+		again(http.StatusBadRequest, "An R2 temporary-credentials service stays one, and another service does not become one. Connect a new service for the other kind.")
 		return
 	}
 	if f.Auth == policy.AuthAESGCMSeal {
@@ -340,6 +351,11 @@ func (b *Backend) saveService(w http.ResponseWriter, r *http.Request, sid string
 		// Pasted settings without "bitcoin" remove it, so validation
 		// refuses a Bitcoin service left without its settings.
 		updated.Bitcoin = f.Bitcoin
+	}
+	if pasted {
+		updated.R2 = f.R2
+	} else if cur.Auth == policy.AuthR2TempCredentials {
+		updated.R2 = cur.R2
 	}
 	if cur.BitcoinMainnet() != updated.BitcoinMainnet() {
 		// Grants given on one side of mainnet never carry over to the
@@ -451,6 +467,7 @@ func changedFields(old, now policy.Service) []string {
 		{"websocket", old.WebSocket != now.WebSocket},
 		{"extra_headers", !maps.Equal(old.ExtraHeaders, now.ExtraHeaders)},
 		{"oauth2", !old.OAuth2.Equal(now.OAuth2)},
+		{"r2", !old.R2.Equal(now.R2)},
 	} {
 		if c.diff {
 			changed = append(changed, c.name)
