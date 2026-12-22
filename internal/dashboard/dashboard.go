@@ -32,7 +32,6 @@ import (
 	"github.com/gitmoot/keyring/internal/fileutil"
 	"github.com/gitmoot/keyring/internal/policy"
 	"github.com/gitmoot/keyring/internal/requests"
-	"github.com/gitmoot/keyring/internal/seal"
 	"github.com/gitmoot/keyring/internal/server"
 	"github.com/gitmoot/keyring/internal/store"
 )
@@ -1181,17 +1180,18 @@ func (b *Backend) renderNewKeyBitcoin(w http.ResponseWriter, sid string, status 
 var errValueControl = errors.New("the value has a line break or control character")
 
 // checkValue trims whitespace around a pasted value and refuses a value with
-// a line break or control character inside it (#109).
+// a line break or control character inside it (#109) or a seal key prefix.
 func checkValue(raw string) (string, error) {
 	v, err := server.NormalizeKeyValue(raw)
 	if err != nil {
-		if errors.Is(err, server.ErrKeyValueControl) {
+		switch {
+		case errors.Is(err, server.ErrKeyValueControl):
 			return "", errValueControl
+		case errors.Is(err, server.ErrKeyValueSeal):
+			return "", errSealPasted
+		default:
+			return "", errors.New("paste the key value")
 		}
-		return "", errors.New("paste the key value")
-	}
-	if strings.Contains(v, seal.Prefix) {
-		return "", errSealPasted
 	}
 	return v, nil
 }

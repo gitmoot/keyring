@@ -116,6 +116,9 @@ func (n NewService) Check() error {
 	if !n.IsBitcoin() && n.Network != "" {
 		return fmt.Errorf("service %s: network is only used with auth bitcoin-psbt-sign", n.Name)
 	}
+	if n.IsBitcoin() && (n.Base != "" || n.Header != "" || n.Param != "" || n.Scheme != "") {
+		return fmt.Errorf("service %s: bitcoin-psbt-sign does not take base, header, param or scheme", n.Name)
+	}
 	return policy.CheckProposedService(n.Name, n.Service(""))
 }
 
@@ -123,16 +126,11 @@ func (n NewService) Check() error {
 func (n NewService) Service(key string) policy.Service {
 	if n.IsBitcoin() {
 		return policy.Service{
-			Base:   n.Base,
-			Key:    key,
-			Auth:   n.Auth,
-			Header: n.Header,
-			Param:  n.Param,
-			Scheme: n.Scheme,
+			Key:  key,
+			Auth: n.Auth,
 			Bitcoin: &policy.Bitcoin{
 				Network: n.Network,
 				Paths:   slices.Clone(bitcoin.TestPresets.Taproot),
-				Sighash: slices.Clone(bitcoin.DefaultSighash),
 			},
 		}
 	}

@@ -308,12 +308,12 @@ func TestApprovingAProposedBitcoinService(t *testing.T) {
 		t.Fatalf("generated key invalid for signet: %v", err)
 	}
 
-	// Service exists with signet network, default taproot paths and default sighash.
+	// Service exists with signet network, default taproot paths and default (nil) sighash.
 	svc, ok := e.proxy.Config().Services["btc-signet"]
 	if !ok || svc.Auth != policy.AuthBitcoinPSBTSign || svc.Key != "BTC_SIGNET" || svc.Bitcoin == nil {
 		t.Fatalf("saved service = %+v, ok=%v", svc, ok)
 	}
-	if svc.Bitcoin.Network != bitcoin.Signet || !slices.Equal(svc.Bitcoin.Paths, bitcoin.TestPresets.Taproot) || !slices.Equal(svc.Bitcoin.Sighash, bitcoin.DefaultSighash) {
+	if svc.Bitcoin.Network != bitcoin.Signet || !slices.Equal(svc.Bitcoin.Paths, bitcoin.TestPresets.Taproot) || len(svc.Bitcoin.Sighash) != 0 {
 		t.Fatalf("saved bitcoin settings = %+v", svc.Bitcoin)
 	}
 	// Role phobos was granted full access.

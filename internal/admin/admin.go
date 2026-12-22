@@ -54,7 +54,8 @@ type Server struct {
 	audit       io.Writer
 	now         func() time.Time
 	mux         *http.ServeMux
-	homePath    string // where "/" sends a logged-in user; "" shows the plain home page
+	routes      map[string]bool // top-level path segments registered on mux
+	homePath    string          // where "/" sends a logged-in user; "" shows the plain home page
 
 	mu       sync.Mutex
 	password PasswordHash
@@ -74,17 +75,44 @@ func New(listen string, password PasswordHash, audit io.Writer) *Server {
 		now:      time.Now,
 		password: password,
 		sessions: map[string]*session{},
+		routes:   map[string]bool{},
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /login", s.loginPage)
-	mux.HandleFunc("POST /login", s.login)
-	mux.HandleFunc("POST /logout", s.withSession(s.logout))
-	mux.HandleFunc("GET /api/session", s.withSession(s.sessionInfo))
-	mux.HandleFunc("GET /static/app.css", serveCSS)
-	mux.HandleFunc("GET /static/app.js", serveJS)
-	mux.HandleFunc("GET /{$}", s.withSession(s.home))
+	reg := func(pattern string, h http.HandlerFunc) {
+		mux.HandleFunc(pattern, h)
+		s.noteRoute(pattern)
+	}
+	reg("GET /login", s.loginPage)
+	reg("POST /login", s.login)
+	reg("POST /logout", s.withSession(s.logout))
+	reg("GET /api/session", s.withSession(s.sessionInfo))
+	reg("GET /static/app.css", serveCSS)
+	reg("GET /static/app.js", serveJS)
+	reg("GET /{$}", s.withSession(s.home))
 	s.mux = mux
 	return s
+}
+
+func (s *Server) noteRoute(pattern string) {
+	if _, path, ok := strings.Cut(pattern, " "); ok {
+		pattern = path
+	}
+	seg := strings.TrimPrefix(pattern, "/")
+	if i := strings.IndexByte(seg, '/'); i >= 0 {
+		seg = seg[:i]
+	}
+	if seg != "" && seg != "{$}" {
+		s.routes[seg] = true
+	}
+}
+
+// RoutePrefixes returns the top-level path segments registered on the server.
+func (s *Server) RoutePrefixes() map[string]bool {
+	out := make(map[string]bool, len(s.routes))
+	for k := range s.routes {
+		out[k] = true
+	}
+	return out
 }
 
 // SetPassword replaces the password hash. If it changed, every session ends.
@@ -103,6 +131,7 @@ func (s *Server) SetPassword(p PasswordHash) (changed bool) {
 // the keys and access pages through it.
 func (s *Server) Handle(pattern string, h func(w http.ResponseWriter, r *http.Request, sid string)) {
 	s.mux.HandleFunc(pattern, s.withSession(h))
+	s.noteRoute(pattern)
 }
 
 // Confirm checks the password for a sensitive change. Every change asks for

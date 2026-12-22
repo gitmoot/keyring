@@ -193,10 +193,15 @@ type Consent struct {
 	// to after connecting (return_url); none = no link carries one.
 	ReturnOrigins []string `json:"return_origins,omitempty"`
 
-	public     *url.URL
-	apiSources []netip.Prefix
-	anySource  bool // container mode: no source check (see Config.ContainerMode)
+	public       *url.URL
+	apiSources   []netip.Prefix
+	anySource    bool // container mode: no source check (see Config.ContainerMode)
+	onAdminHTTPS bool // public_url shares admin_https.host
 }
+
+// OnAdminHTTPS reports whether consent pages are also mounted on the
+// dashboard's HTTPS host (public_url shares admin_https.host).
+func (k *Consent) OnAdminHTTPS() bool { return k != nil && k.onAdminHTTPS }
 
 // Equal reports whether a and b are the same settings (nil is off).
 func (a *Consent) Equal(b *Consent) bool {
@@ -1583,6 +1588,10 @@ var dashboardRoutePrefixes = map[string]bool{
 	"static":       true,
 }
 
+// DashboardRoutePrefixes returns a copy of the top-level path segments served
+// by the dashboard that consent.public_url may not collide with.
+func DashboardRoutePrefixes() map[string]bool { return maps.Clone(dashboardRoutePrefixes) }
+
 func (k *Consent) validate(c *Config, proxy netip.AddrPort) error {
 	pages, err := c.listenAddr("consent listen", k.Listen)
 	if err != nil {
@@ -1611,10 +1620,8 @@ func (k *Consent) validate(c *Config, proxy netip.AddrPort) error {
 			k.public.Host = "[" + k.public.Host + "]"
 		}
 	}
-	if c.AdminHTTPS != nil && k.public.Host == c.AdminHTTPS.Host {
-		if k.public.Scheme != "https" {
-			return fmt.Errorf("consent public_url %q: must use https when sharing admin_https.host", k.PublicURL)
-		}
+	k.onAdminHTTPS = c.AdminHTTPS != nil && k.public.Host == c.AdminHTTPS.Host
+	if k.onAdminHTTPS {
 		seg, ok := strings.CutPrefix(k.public.Path, "/")
 		if !ok || seg == "" || strings.Contains(seg, "/") || !serviceName.MatchString(seg) {
 			return fmt.Errorf("consent public_url %q: when sharing admin_https.host, path must be one clean segment like /connect (lowercase letters, digits and -, no trailing slash)", k.PublicURL)
@@ -1663,23 +1670,19 @@ func (s *Service) validate() error {
 			return errors.New("key_pool cannot be combined with extra_headers")
 		}
 	}
-	if s.WebSocketKeyPath != "" {
+	if s.WebSocketKeyPath != "" || s.WebSocket {
+		field := "websocket"
+		if s.WebSocketKeyPath != "" {
+			field = "websocket_key_path"
+		}
 		if s.Auth != AuthBearer && s.Auth != AuthHeader && s.Auth != AuthQuery {
-			return errors.New("websocket_key_path needs bearer, header or query authentication")
+			return errors.New(field + " needs bearer, header or query authentication")
 		}
 		if s.KeyPool {
-			return errors.New("websocket_key_path cannot be combined with key_pool")
+			return errors.New(field + " cannot be combined with key_pool")
 		}
-		if !webSocketKeyPath.MatchString(s.WebSocketKeyPath) {
+		if s.WebSocketKeyPath != "" && !webSocketKeyPath.MatchString(s.WebSocketKeyPath) {
 			return errors.New("websocket_key_path must be up to four JSON field names joined by dots, each a letter then letters, digits or _, such as data.auth.apiToken")
-		}
-	}
-	if s.WebSocket {
-		if s.Auth != AuthBearer && s.Auth != AuthHeader && s.Auth != AuthQuery {
-			return errors.New("websocket needs bearer, header or query authentication")
-		}
-		if s.KeyPool {
-			return errors.New("websocket cannot be combined with key_pool")
 		}
 	}
 	if len(s.FixedHeaders) > 2 {
@@ -2123,13 +2126,12 @@ func CheckProposedService(name string, svc Service) error {
 		if svc.Base != "" || svc.Header != "" || svc.Param != "" || svc.Scheme != "" {
 			return fmt.Errorf("service %s: bitcoin-psbt-sign does not take base, header, param or scheme", name)
 		}
-		if svc.Bitcoin == nil || svc.Bitcoin.Network == "" {
+		switch {
+		case svc.Bitcoin == nil || svc.Bitcoin.Network == "":
 			return fmt.Errorf("service %s: bitcoin-psbt-sign requires network (regtest, testnet or signet)", name)
-		}
-		if svc.Bitcoin.Network == bitcoin.Mainnet {
+		case svc.Bitcoin.Network == bitcoin.Mainnet:
 			return fmt.Errorf("service %s: mainnet Bitcoin signing services cannot be proposed; mainnet keys must be imported by the owner", name)
-		}
-		if !bitcoin.IsTestNetwork(svc.Bitcoin.Network) {
+		case !bitcoin.IsTestNetwork(svc.Bitcoin.Network):
 			return fmt.Errorf("service %s: bitcoin-psbt-sign network must be regtest, testnet or signet", name)
 		}
 	default:

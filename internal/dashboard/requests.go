@@ -280,10 +280,6 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 	}
 	next.Roles[req.Role] = role
 	if s := req.NewService; s != nil && s.IsBitcoin() {
-		if !bitcoin.IsTestNetwork(s.Network) {
-			refuse("mainnet Bitcoin signing services cannot be proposed; mainnet keys must be imported by the owner.")
-			return
-		}
 		keyName := suggestedBitcoinKey(s.Name)
 		if !store.ValidName(keyName) {
 			refuse("generated key name " + keyName + " is not valid.")
@@ -310,24 +306,15 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 			b.fail(w, sid, err)
 			return
 		}
-		before, err := b.loadMeta()
-		if err != nil {
-			b.fail(w, sid, err)
-			return
-		}
-		meta := maps.Clone(before)
-		if meta == nil {
-			meta = map[string]KeyMeta{}
-		}
-		now := b.Now().UTC()
-		meta[keyName] = KeyMeta{UpdatedAt: &now, CreatedAt: &now}
-		if err := writeMeta(b.MetaPath, meta); err != nil {
-			b.fail(w, sid, err)
-			return
-		}
 		var msg string
-		err = b.Proxy.SealFence(func() error {
-			keys, err := store.Update(b.StorePath, func(keys map[string]string) error {
+		err = b.commitGeneratedKey(
+			next,
+			keyName,
+			func(meta map[string]KeyMeta) {
+				now := b.Now().UTC()
+				meta[keyName] = KeyMeta{UpdatedAt: &now, CreatedAt: &now}
+			},
+			func(keys map[string]string) error {
 				if keyStored(keys, keyName) {
 					msg = "a key named " + keyName + " already exists."
 					return errRefused
@@ -343,25 +330,12 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 					return errRefused
 				}
 				return nil
-			})
-			if err != nil {
-				return err
-			}
-			saved, err := policy.SaveAccess(b.rules(), next)
-			if err != nil {
-				if delErr := store.Delete(b.StorePath, keyName); delErr != nil {
-					err = errors.Join(err, fmt.Errorf("removing the generated key failed too: %w", delErr))
-				}
-				return err
-			}
-			b.Proxy.Swap(saved, keys)
-			return nil
-		})
+			},
+			func(saved *policy.Config, keys map[string]string, _ map[string]KeyMeta) {
+				b.Proxy.Swap(saved, keys)
+			},
+		)
 		if err != nil {
-			if metaErr := b.metaBack(before); metaErr != nil {
-				b.fail(w, sid, errors.Join(err, metaErr))
-				return
-			}
 			if errors.Is(err, errRefused) {
 				refuse(msg)
 				return

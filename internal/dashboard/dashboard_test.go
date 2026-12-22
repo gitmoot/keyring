@@ -803,3 +803,30 @@ func TestOAuthRefreshFailureShowsOnAKeyWithNamedValues(t *testing.T) {
 		t.Fatalf("refresh failure not shown on the key with named values:\n%s", page)
 	}
 }
+
+// PR #282 F1: tie policy.DashboardRoutePrefixes to the routes actually
+// registered on the dashboard (including every OAuth provider ID), so adding a
+// new dashboard route without updating dashboardRoutePrefixes fails tests.
+func TestDashboardRoutePrefixesMatchRegisteredRoutes(t *testing.T) {
+	e := newEnv(t)
+	registered := e.admin.RoutePrefixes()
+	listed := policy.DashboardRoutePrefixes()
+	for _, p := range oauthProviders {
+		if !registered[p.ID] {
+			t.Errorf("oauth provider %q not registered on dashboard", p.ID)
+		}
+		if !listed[p.ID] {
+			t.Errorf("oauth provider %q missing from policy.DashboardRoutePrefixes", p.ID)
+		}
+	}
+	for prefix := range registered {
+		if !listed[prefix] {
+			t.Errorf("registered dashboard route prefix %q missing from policy.DashboardRoutePrefixes", prefix)
+		}
+	}
+	for prefix := range listed {
+		if !registered[prefix] {
+			t.Errorf("policy.DashboardRoutePrefixes entry %q is not registered on the dashboard", prefix)
+		}
+	}
+}

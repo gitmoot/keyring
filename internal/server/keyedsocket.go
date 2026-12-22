@@ -22,12 +22,18 @@ import (
 	"github.com/gitmoot/keyring/internal/policy"
 )
 
-// A keyed WebSocket (#255) carries a call to a service that reads its token
-// from the first message of the stream, not from a header (Northflank
-// command exec). The keyring opens the WebSocket to the service itself, puts
-// the key at the service's websocket_key_path in the caller's first message,
-// and then passes frames both ways. The key never goes back: a service frame
-// that contains it closes the connection.
+// Keyed WebSockets (#255, #276) carry WebSocket upgrades to services that
+// authenticate with a bearer, header or query key:
+//   - websocket_key_path (#255): the keyring opens the WebSocket to the
+//     service with the key in the handshake, puts the key at that dotted JSON
+//     path in the caller's first message (e.g. Northflank command exec), and
+//     then passes frames both ways.
+//   - websocket: true (#276): handshake-only mode — the keyring opens the
+//     WebSocket with the key in the handshake and passes frames both ways
+//     with no first-message rewrite.
+//
+// In both modes the key never goes back: a service frame that contains it
+// closes the connection.
 const (
 	// keyedFirstMessageLimit bounds the first message, the only one read
 	// whole.

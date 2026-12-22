@@ -126,13 +126,10 @@ func startDashboard(cfg *policy.Config, audit io.Writer, stderr io.Writer, regis
 // it before the dashboard starts serving (inside startDashboard's register
 // callback).
 func mountConsentOnDashboard(cfg *policy.Config, dashboard *admin.Server, consentSrv *consent.Server, stderr io.Writer) bool {
-	if dashboard == nil || consentSrv == nil || cfg.Consent == nil || cfg.AdminHTTPS == nil {
+	if dashboard == nil || consentSrv == nil || !cfg.Consent.OnAdminHTTPS() {
 		return false
 	}
 	pub := cfg.Consent.PublicBase()
-	if pub.Host != cfg.AdminHTTPS.Host {
-		return false
-	}
 	dashboard.MountHTTPS(pub.Path, consentSrv.PagesHandler())
 	fmt.Fprintf(stderr, "consent pages also on https://%s%s\n", cfg.AdminHTTPS.Host, pub.Path)
 	return true
