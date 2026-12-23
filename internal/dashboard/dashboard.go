@@ -1923,6 +1923,7 @@ func (b *Backend) connectKey(w http.ResponseWriter, r *http.Request, sid string)
 		extra = f.ExtraHeaders
 	}
 	svc := policy.Service{Base: f.Base, Key: keyName, Auth: f.Auth, Scheme: f.Scheme, Header: f.Header, Param: f.Param, TestPath: f.TestPath, TLSPinSHA256: f.TLSPin, FixedHeaders: f.FixedHeaders, ExtraHeaders: extra, Project: f.Project, ForwardRole: f.ForwardRole, KeyPool: f.KeyPool, WebSocketKeyPath: f.WebSocketKeyPath, WebSocket: f.WebSocket, APNs: f.APNs, SignInWithApple: f.SignInWithApple, OAuth2: f.OAuth2, Bitcoin: f.Bitcoin, R2: f.R2}
+	svc.DropUnusedKeyPlace()
 	next.Services[f.Service] = svc
 	if err := (&policy.Config{Rules: b.rules(), AccessList: next}).Validate(); err != nil {
 		again(http.StatusBadRequest, err.Error())

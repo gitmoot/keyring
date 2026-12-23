@@ -334,6 +334,7 @@ func (b *Backend) saveService(w http.ResponseWriter, r *http.Request, sid string
 	// the settings it does not show (extra credential headers) survive.
 	updated := cur
 	updated.Base, updated.Key, updated.Auth, updated.Scheme, updated.Header, updated.Param = f.Base, f.Key, f.Auth, f.Scheme, f.Header, f.Param
+	updated.DropUnusedKeyPlace()
 	updated.TestPath, updated.TLSPinSHA256, updated.Project = f.TestPath, f.TLSPin, f.Project
 	updated.ForwardRole = f.ForwardRole
 	if pasted {
