@@ -85,14 +85,15 @@ func (m *memKeys) get(name string) string {
 // provider is a fake OAuth provider: a token endpoint that trades one code
 // for a refresh token after checking PKCE, and a revoke endpoint.
 type provider struct {
-	srv       *httptest.Server
-	mu        sync.Mutex
-	challenge string // the code_challenge of the sign-in it expects
-	exchanges []url.Values
-	revoked   []url.Values
-	noRefresh bool
-	revokeErr bool
-	scope     *string
+	srv              *httptest.Server
+	mu               sync.Mutex
+	challenge        string // the code_challenge of the sign-in it expects
+	exchanges        []url.Values
+	revoked          []url.Values
+	noRefresh        bool
+	revokeErr        bool
+	scope            *string
+	refreshExpiresIn string
 }
 
 func newProvider(t *testing.T) *provider {
@@ -119,7 +120,11 @@ func newProvider(t *testing.T) *provider {
 				value, _ := json.Marshal(*p.scope)
 				scope = `,"scope":` + string(value)
 			}
-			io.WriteString(w, `{`+refresh+`"access_token":"ya29.x","token_type":"Bearer","expires_in":3599`+scope+`}`)
+			refreshExp := ""
+			if p.refreshExpiresIn != "" {
+				refreshExp = `,"refresh_token_expires_in":` + p.refreshExpiresIn
+			}
+			io.WriteString(w, `{`+refresh+`"access_token":"ya29.x","token_type":"Bearer","expires_in":3599`+scope+refreshExp+`}`)
 		case "/revoke":
 			p.revoked = append(p.revoked, r.PostForm)
 			if p.revokeErr {
@@ -569,6 +574,31 @@ func TestOAuthCallbackChecksStateAndBrowser(t *testing.T) {
 	}
 	if e.keys.get("GMAIL_REFRESH") != "" {
 		t.Fatal("refresh token stored")
+	}
+}
+
+func TestOAuthConnectRecordsRefreshExpiry(t *testing.T) {
+	e := newEnv(t)
+	e.prov.mu.Lock()
+	e.prov.refreshExpiresIn = `"604800"`
+	e.prov.mu.Unlock()
+	var gotToken string
+	var gotExp time.Time
+	e.s.SetRefreshExpiryRecorder(func(refreshToken string, expiresAt time.Time) {
+		gotToken = refreshToken
+		gotExp = expiresAt
+	})
+	to, cookie := e.startSignIn()
+	w := e.page("GET", callbackPath(url.Values{"code": {"good-code"}, "state": {to.Query().Get("state")}}), nil, nil, cookie)
+	if w.Code != http.StatusOK {
+		t.Fatalf("callback: %d %s", w.Code, w.Body)
+	}
+	if gotToken != "1//person-refresh" {
+		t.Fatalf("recorded token = %q, want 1//person-refresh", gotToken)
+	}
+	wantExp := e.clock.Add(604800 * time.Second)
+	if !gotExp.Equal(wantExp) {
+		t.Fatalf("recorded expiry = %v, want %v", gotExp, wantExp)
 	}
 }
 

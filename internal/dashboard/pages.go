@@ -677,7 +677,7 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 <td class="first"><a class="kname" href="/services/{{.Name}}">{{.Name}}</a><div class="sub mono">{{.Key}}</div></td>
 {{if $.Provider.NeedsTenant}}<td><span class="mono">{{.Tenant}}</span>{{with .AdminConsentURL}}<div class="sub">Admin consent: <code class="mono">{{.}}</code></div>{{end}}</td>{{end}}
 <td class="mono">{{range $i, $s := .Scopes}}{{if $i}}<br>{{end}}{{$s}}{{end}}</td>
-<td>{{if .StatusMuted}}<span class="mute">{{.StatusText}}</span>{{else}}{{.StatusText}}{{end}}</td>
+<td>{{if .StatusMuted}}<span class="mute">{{.StatusText}}</span>{{else}}{{.StatusText}}{{end}}{{with .ExpiresText}}<div class="sub">{{.}}</div>{{end}}</td>
 <td>{{if .CanPKCELink}}<details><summary>Sign in with a link</summary>
 <form method="post" action="/{{$.Provider.ID}}/link-start"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="service" value="{{.Name}}">
 {{template "password" $}}

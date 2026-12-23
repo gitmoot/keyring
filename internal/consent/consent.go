@@ -76,13 +76,14 @@ type Keys interface {
 // Server holds the open links and sign-ins. They live in memory only: a
 // restart ends them all, which fails safe.
 type Server struct {
-	config    func() *policy.Config
-	keys      Keys
-	audit     io.Writer
-	client    *http.Client
-	now       func() time.Time
-	google    *googlelogin.Controller // container-only, set before serving
-	workspace workspace.Boundary
+	config          func() *policy.Config
+	keys            Keys
+	audit           io.Writer
+	client          *http.Client
+	now             func() time.Time
+	google          *googlelogin.Controller // container-only, set before serving
+	workspace       workspace.Boundary
+	onRefreshExpiry func(refreshToken string, expiresAt time.Time)
 
 	auditMu sync.Mutex
 
@@ -141,6 +142,12 @@ func New(config func() *policy.Config, keys Keys, audit io.Writer) *Server {
 		links:   map[[sha256.Size]byte]*link{},
 		signIns: map[[sha256.Size]byte]*signIn{},
 	}
+}
+
+// SetRefreshExpiryRecorder installs a callback notified whenever an OAuth2
+// code exchange yields a refresh token with a valid refresh_token_expires_in.
+func (s *Server) SetRefreshExpiryRecorder(fn func(refreshToken string, expiresAt time.Time)) {
+	s.onRefreshExpiry = fn
 }
 
 func hashOf(s string) [sha256.Size]byte { return sha256.Sum256([]byte(s)) }
@@ -951,9 +958,10 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request, public *url.UR
 		}
 	}
 	var refresh, email string
+	var refreshLifetime time.Duration
 	if err = s.refuseBitfinex(keys, secret); err == nil {
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-		refresh, email, err = s.exchange(ctx, f.oauth, code, f.verifier, CallbackURL(public), secret, f.workspace != nil)
+		refresh, email, refreshLifetime, err = s.exchange(ctx, f.oauth, code, f.verifier, CallbackURL(public), secret, f.workspace != nil)
 		cancel()
 	}
 	if err != nil {
@@ -980,6 +988,9 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request, public *url.UR
 		render(w, http.StatusInternalServerError, pageData{Message: "The sign-in worked but could not be saved. Ask for a new link."})
 		return
 	}
+	if refreshLifetime > 0 && s.onRefreshExpiry != nil {
+		s.onRefreshExpiry(refresh, s.now().Add(refreshLifetime))
+	}
 	s.writeAudit("connected", map[string]any{"service": f.service, "key": svc.Key, "kind": "oauth2"})
 	render(w, http.StatusOK, done(pageData{Service: f.service}, "Connected.", f.returnURL))
 }
@@ -1001,13 +1012,14 @@ func done(data pageData, said, back string) pageData {
 }
 
 // exchange trades the authorization code for tokens (RFC 6749 4.1.3, RFC
-// 7636) and returns the refresh token and optional verified Workspace email.
+// 7636) and returns the refresh token, optional verified Workspace email, and
+// any valid refresh_token_expires_in lifetime (0 if absent or unusable).
 // A stored Bitcoin key is never sent as the client secret
 // (policy.RefuseStoredKeys). Errors never include tokens, secrets or the
 // provider's free text.
-func (s *Server) exchange(ctx context.Context, cfg policy.OAuth2, code, verifier, redirectURI, secret string, verifyIdentity bool) (string, string, error) {
+func (s *Server) exchange(ctx context.Context, cfg policy.OAuth2, code, verifier, redirectURI, secret string, verifyIdentity bool) (string, string, time.Duration, error) {
 	if err := policy.RefuseStoredKeys(secret); err != nil {
-		return "", "", err
+		return "", "", 0, err
 	}
 	form := url.Values{
 		"grant_type":    {"authorization_code"},
@@ -1021,20 +1033,21 @@ func (s *Server) exchange(ctx context.Context, cfg policy.OAuth2, code, verifier
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.TokenURL, strings.NewReader(form.Encode()))
 	if err != nil {
-		return "", "", errors.New("bad token endpoint")
+		return "", "", 0, errors.New("bad token endpoint")
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return "", "", errors.New("the provider could not be reached")
+		return "", "", 0, errors.New("the provider could not be reached")
 	}
 	defer resp.Body.Close()
 	var body struct {
-		RefreshToken string  `json:"refresh_token"`
-		AccessToken  string  `json:"access_token"`
-		Error        string  `json:"error"`
-		Scope        *string `json:"scope"`
+		RefreshToken          string          `json:"refresh_token"`
+		AccessToken           string          `json:"access_token"`
+		RefreshTokenExpiresIn json.RawMessage `json:"refresh_token_expires_in"`
+		Error                 string          `json:"error"`
+		Scope                 *string         `json:"scope"`
 	}
 	decodeErr := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&body)
 	if resp.StatusCode != http.StatusOK {
@@ -1042,10 +1055,10 @@ func (s *Server) exchange(ctx context.Context, cfg policy.OAuth2, code, verifier
 		if decodeErr == nil && errorCode.MatchString(body.Error) {
 			code = body.Error
 		}
-		return "", "", fmt.Errorf("the provider refused the sign-in code (%s)", code)
+		return "", "", 0, fmt.Errorf("the provider refused the sign-in code (%s)", code)
 	}
 	if decodeErr != nil {
-		return "", "", errors.New("the provider sent invalid JSON")
+		return "", "", 0, errors.New("the provider sent invalid JSON")
 	}
 	// RFC 6749 section 5.1 permits omission only when the granted scopes
 	// equal those requested. An explicit partial grant must not activate
@@ -1054,22 +1067,23 @@ func (s *Server) exchange(ctx context.Context, cfg policy.OAuth2, code, verifier
 	// like Microsoft Entra even when granted; the refresh token check below
 	// still enforces that offline access actually yielded a refresh token.
 	if !policy.GrantedScopesCover(cfg.Scopes, body.Scope) {
-		return "", "", errors.New("the provider did not grant all required permissions")
+		return "", "", 0, errors.New("the provider did not grant all required permissions")
 	}
 	if !policy.UsableOAuthToken(body.RefreshToken) {
-		return "", "", errors.New("the provider sent no refresh token (check the service's auth_params, e.g. access_type=offline and prompt=consent for Google)")
+		return "", "", 0, errors.New("the provider sent no refresh token (check the service's auth_params, e.g. access_type=offline and prompt=consent for Google)")
 	}
 	var email string
 	if verifyIdentity {
 		if !policy.UsableOAuthToken(body.AccessToken) {
-			return "", "", errors.New("the provider sent no access token")
+			return "", "", 0, errors.New("the provider sent no access token")
 		}
 		email, err = workspace.VerifiedEmail(ctx, s.client, body.AccessToken)
 		if err != nil {
-			return "", "", errors.New("the account identity could not be verified")
+			return "", "", 0, errors.New("the account identity could not be verified")
 		}
 	}
-	return body.RefreshToken, email, nil
+	refreshLifetime, _ := policy.ParseRefreshTokenExpiresIn(body.RefreshTokenExpiresIn)
+	return body.RefreshToken, email, refreshLifetime, nil
 }
 
 func readValue(r *http.Request) (string, error) {

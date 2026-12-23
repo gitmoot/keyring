@@ -125,6 +125,9 @@ func (in *Instance) Close() {
 	in.mu.Lock()
 	defer in.mu.Unlock()
 	in.closeListeners(nil)
+	if in.proxy != nil {
+		in.proxy.StopOAuthMonitor()
+	}
 	if in.google != nil {
 		in.google.Close()
 	}
@@ -339,6 +342,8 @@ func (in *Instance) commit(next *State, key []byte) error {
 		in.google.SetState(next.Google)
 	}
 	in.serve(cfg, opened)
+	// Only its daily check matters here: an instance has no notice channel.
+	in.proxy.StartOAuthMonitor()
 	return nil
 }
 
@@ -926,6 +931,9 @@ func (in *Instance) wipe(w http.ResponseWriter, _ *http.Request) {
 		}
 	}
 	in.closeListeners(nil)
+	if in.proxy != nil {
+		in.proxy.StopOAuthMonitor()
+	}
 	if in.google != nil {
 		in.google.Close()
 	}

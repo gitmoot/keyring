@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/mail"
@@ -8,7 +9,9 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gitmoot/keyring/internal/store"
 )
@@ -185,6 +188,33 @@ func UsableOAuthToken(token string) bool {
 		}
 	}
 	return true
+}
+
+// maxRefreshTokenExpirySeconds is the upper bound accepted for
+// refresh_token_expires_in (10 years).
+const maxRefreshTokenExpirySeconds = 10 * 365 * 24 * 3600
+
+// ParseRefreshTokenExpiresIn parses an OAuth2 refresh_token_expires_in JSON
+// value (integer seconds, as a JSON number or numeric string). Missing,
+// non-positive, non-numeric, or > 10-year values return (0, false) and never
+// fail a token exchange or refresh.
+func ParseRefreshTokenExpiresIn(raw json.RawMessage) (time.Duration, bool) {
+	s := strings.TrimSpace(string(raw))
+	if s == "" || s == "null" {
+		return 0, false
+	}
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		var str string
+		if err := json.Unmarshal(raw, &str); err != nil {
+			return 0, false
+		}
+		s = strings.TrimSpace(str)
+	}
+	secs, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || secs <= 0 || secs > maxRefreshTokenExpirySeconds {
+		return 0, false
+	}
+	return time.Duration(secs) * time.Second, true
 }
 
 // GoogleAccountNameLimit bounds labels stored in protected renewal history.

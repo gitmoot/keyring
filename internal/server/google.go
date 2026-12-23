@@ -214,6 +214,11 @@ func (h *Handler) googleToken(ctx context.Context, name string, a policy.GoogleA
 		e.refreshing = nil
 		close(done)
 		c.mu.Unlock()
+		if err != nil {
+			h.recordGcloudFailure(name, a, err)
+		} else {
+			h.recordGcloudOK(name, a)
+		}
 		return token, seq, err
 	}
 }

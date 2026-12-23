@@ -72,6 +72,7 @@ type Handler struct {
 	usage usageBook
 
 	oauth         oauthCache
+	oauthNotices  oauthNoticesBook
 	google        googleCache
 	googleHistory googleHistory
 	bitcoinSpend  bitcoinSpend
@@ -337,6 +338,7 @@ func (h *Handler) SwapWithMeta(config *policy.Config, keys map[string]string, or
 	h.pool.mu.Unlock()
 	h.retainOAuth(config, keys)
 	h.retainGoogle(config)
+	h.pruneOAuthNotices(config, keys)
 }
 
 type auditRecord struct {
@@ -959,7 +961,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.refund(roleName, service, access.DailyRequests, day)
 			switch {
 			case errors.Is(err, errOAuthRejected):
-				fail(http.StatusServiceUnavailable, err.Error())
+				msg := err.Error()
+				if isOAuthProviderRejected(err) {
+					if h.oauthNoticeSent(refresh) {
+						msg += " — the owner must sign in again and has been told"
+					} else {
+						msg += " — the owner must sign in again"
+					}
+				}
+				fail(http.StatusServiceUnavailable, msg)
 			case isDrainCut(r.Context()):
 				fail(http.StatusBadGateway, "keyring stopping")
 			case r.Context().Err() != nil:
