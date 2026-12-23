@@ -425,6 +425,12 @@ func serve(configPath, storePath string, stderr io.Writer) error {
 		// file is fixed; it is never replaced.
 		fmt.Fprintf(stderr, "bitfinex nonces unavailable: %v\n", err)
 	}
+	if err := handler.OpenOAuthNotices(storePath); err != nil {
+		// Notice state is not a security gate: start empty rather than not start.
+		fmt.Fprintf(stderr, "oauth notices state not loaded: %v\n", err)
+	}
+	handler.StartOAuthMonitor()
+	defer handler.CloseOAuthNotices()
 	// Stops the hourly reveal pruner when the server stops.
 	defer handler.CloseSeal()
 	usageFile := usagePath(storePath)
@@ -456,6 +462,7 @@ func serve(configPath, storePath string, stderr io.Writer) error {
 	var links dashboardpkg.LinkMaker
 	if cfg.Consent != nil {
 		consentSrv = consent.New(handler.Config, keysWriter, audit)
+		consentSrv.SetRefreshExpiryRecorder(handler.RecordOAuthRefreshExpiry)
 		links = consentSrv
 	}
 	var dashBackend *dashboardpkg.Backend

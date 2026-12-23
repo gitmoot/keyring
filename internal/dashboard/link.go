@@ -330,10 +330,11 @@ func (b *Backend) finishLinkSignIn(w http.ResponseWriter, r *http.Request, sid s
 	defer resp.Body.Close()
 
 	var body struct {
-		RefreshToken     string  `json:"refresh_token"`
-		Error            string  `json:"error"`
-		ErrorDescription string  `json:"error_description"`
-		Scope            *string `json:"scope"`
+		RefreshToken          string          `json:"refresh_token"`
+		RefreshTokenExpiresIn json.RawMessage `json:"refresh_token_expires_in"`
+		Error                 string          `json:"error"`
+		ErrorDescription      string          `json:"error_description"`
+		Scope                 *string         `json:"scope"`
 	}
 	decodeErr := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&body)
 	if resp.StatusCode != http.StatusOK || body.Error != "" {
@@ -351,7 +352,8 @@ func (b *Backend) finishLinkSignIn(w http.ResponseWriter, r *http.Request, sid s
 
 	// Expiry was checked once in consumeLinkFlow: the code is spent now, so a
 	// refresh token already obtained is kept even if the deadline just passed.
-	storeReason, _ := b.storeOAuthRefreshToken(flow.service, flow.key, flow.oauth, body.RefreshToken, body.Scope, nil)
+	refreshLifetime, _ := policy.ParseRefreshTokenExpiresIn(body.RefreshTokenExpiresIn)
+	storeReason, _ := b.storeOAuthRefreshToken(flow.service, flow.key, flow.oauth, body.RefreshToken, body.Scope, refreshLifetime, nil)
 	if storeReason != "" {
 		status := http.StatusBadGateway
 		if storeReason == "service_changed" {

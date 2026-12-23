@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gitmoot/keyring/internal/consent"
 	"github.com/gitmoot/keyring/internal/policy"
@@ -622,5 +623,46 @@ func TestMatchingTemplateIDScopedToServiceBase(t *testing.T) {
 	page := e.request("GET", "/google", nil).Body.String()
 	if !strings.Contains(page, "Current: custom scopes (pick one)") {
 		t.Fatalf("cross-base service should fall to custom scopes placeholder:\n%s", page)
+	}
+}
+
+func TestGooglePageShowsRefreshTokenExpiry(t *testing.T) {
+	e := newEnv(t)
+	enableConsent(t, e)
+	if w := e.request("POST", "/google/client", url.Values{
+		"client_id":     {testGoogleClientID},
+		"client_secret": {testGoogleClientSecret},
+		"password":      {password},
+	}); w.Code != http.StatusSeeOther {
+		t.Fatalf("set client: %d %s", w.Code, w.Body.String())
+	}
+	if w := e.request("POST", "/google/create", url.Values{
+		"label":    {"Adriana"},
+		"service":  {"gmail-adriana"},
+		"template": {"gmail-readonly"},
+		"password": {password},
+	}); w.Code != http.StatusOK {
+		t.Fatalf("create service: %d %s", w.Code, w.Body.String())
+	}
+
+	const refreshToken = "1//adriana-refresh-token"
+	if _, err := store.Update(e.backend.StorePath, func(keys map[string]string) error {
+		keys["GMAIL_ADRIANA_REFRESH_TOKEN"] = refreshToken
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	keys, err := store.Load(e.backend.StorePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.proxy.Swap(e.proxy.Config(), keys)
+
+	exp := time.Date(2026, 12, 26, 6, 0, 0, 0, time.UTC)
+	e.proxy.RecordOAuthRefreshExpiry(refreshToken, exp)
+
+	page := e.request("GET", "/google", nil).Body.String()
+	if !strings.Contains(page, "Ends on 26 Dec 2026 06:00 UTC") {
+		t.Fatalf("expected 'Ends on 26 Dec 2026 06:00 UTC' on /google page:\n%s", page)
 	}
 }

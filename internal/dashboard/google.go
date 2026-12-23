@@ -326,6 +326,7 @@ type oauthServiceRow struct {
 	CanDevice       bool
 	StatusText      string
 	StatusMuted     bool
+	ExpiresText     string
 }
 
 type oauthConnectForm struct {
@@ -502,6 +503,11 @@ func (b *Backend) renderOAuthConnect(w http.ResponseWriter, r *http.Request, sid
 					} else {
 						row.StatusText = "Waiting for sign-in"
 						row.StatusMuted = true
+					}
+				}
+				if hasVal {
+					if exp, ok := b.Proxy.OAuthRefreshExpiry(svc.Key); ok {
+						row.ExpiresText = "Ends on " + exp.UTC().Format("2 Jan 2006 15:04 UTC")
 					}
 				}
 				if p.NeedsTenant {

@@ -382,6 +382,7 @@ func (b *Backend) storeOAuthRefreshToken(
 	oauth policy.OAuth2,
 	refreshToken string,
 	grantedScope *string,
+	refreshLifetime time.Duration,
 	beforeCommit func() error,
 ) (reason string, aborted bool) {
 	if !policy.GrantedScopesCover(oauth.Scopes, grantedScope) {
@@ -418,7 +419,11 @@ func (b *Backend) storeOAuthRefreshToken(
 		},
 	})
 	if err == nil {
-		_ = NoteKeyChange(b.MetaPath, key, false, b.Now())
+		now := b.Now()
+		_ = NoteKeyChange(b.MetaPath, key, false, now)
+		if refreshLifetime > 0 {
+			b.Proxy.RecordOAuthRefreshExpiry(refreshToken, now.Add(refreshLifetime))
+		}
 	}
 	b.Mu.Unlock()
 
@@ -514,9 +519,10 @@ func (b *Backend) pollDeviceFlow(ctx context.Context, flow *deviceFlow, deviceCo
 			return
 		}
 		var body struct {
-			RefreshToken string  `json:"refresh_token"`
-			Error        string  `json:"error"`
-			Scope        *string `json:"scope"`
+			RefreshToken          string          `json:"refresh_token"`
+			RefreshTokenExpiresIn json.RawMessage `json:"refresh_token_expires_in"`
+			Error                 string          `json:"error"`
+			Scope                 *string         `json:"scope"`
 		}
 		decodeErr := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&body)
 		resp.Body.Close()
@@ -541,7 +547,8 @@ func (b *Backend) pollDeviceFlow(ctx context.Context, flow *deviceFlow, deviceCo
 			fail("invalid_json")
 			return
 		}
-		reason, aborted := b.storeOAuthRefreshToken(flow.service, flow.key, flow.oauth, body.RefreshToken, body.Scope, func() error {
+		refreshLifetime, _ := policy.ParseRefreshTokenExpiresIn(body.RefreshTokenExpiresIn)
+		reason, aborted := b.storeOAuthRefreshToken(flow.service, flow.key, flow.oauth, body.RefreshToken, body.Scope, refreshLifetime, func() error {
 			if !b.isCurrentDeviceFlow(flow) {
 				return errFlowSuperseded
 			}
