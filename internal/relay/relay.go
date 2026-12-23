@@ -48,9 +48,11 @@ var (
 
 // Relay forwards calls to one keyring.
 type Relay struct {
-	upstream *url.URL
-	tokens   atomic.Pointer[map[string]string]
-	client   *http.Client
+	upstream      *url.URL
+	tokens        atomic.Pointer[map[string]string]
+	client        *http.Client
+	uidRoles      map[uint32]string
+	peerUIDLookup PeerUIDLookup
 }
 
 // CheckUpstream accepts https, or plain http only to a tailnet or loopback
@@ -306,11 +308,26 @@ func (rl *Relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		rl.health(w, r)
 		return
 	}
+	var peer peerUIDResult
+	if len(rl.uidRoles) > 0 {
+		var present bool
+		peer, present = r.Context().Value(peerUIDKey{}).(peerUIDResult)
+		if !present || !peer.ok {
+			http.Error(w, "relay: cannot tell which local account is calling", http.StatusForbidden)
+			return
+		}
+	}
 	escaped := r.URL.EscapedPath()
 	role, rest, ok := strings.Cut(strings.TrimPrefix(escaped, "/"), "/")
 	if !ok || !roleName.MatchString(role) || rest == "" {
 		http.Error(w, "relay: path must be /<role>/<service>/<path>", http.StatusBadRequest)
 		return
+	}
+	if len(rl.uidRoles) > 0 {
+		if allowed, mapped := rl.uidRoles[peer.uid]; mapped && role != allowed {
+			http.Error(w, "relay: this account may use only role "+allowed, http.StatusForbidden)
+			return
+		}
 	}
 	token, ok := (*rl.tokens.Load())[role]
 	if !ok {

@@ -78,8 +78,10 @@ const usage = `Usage:
                                              store the initial API key for an empty service the role
                                              was approved for (write-only; value from stdin only)
   keyring relay --listen 127.0.0.1:7700 --upstream URL --tokens DIR
+        [--uid-role ACCOUNT=ROLE ...]
         [--notify-listen IP:PORT --notify-allow IP [--notify-allow IP ...] --notify-token-file FILE [--gram-command PATH]]
                                              on the agent machine: forward /<role>/<service>/... to the keyring;
+                                             with --uid-role, lock each listed local account to its own role (Linux);
                                              with --notify-listen, also take the keyring's signature notices
                                              (POST /notify) and send each with herdr gram send
   keyring upgrade [--version vX.Y.Z]        on the Mac, as root (sudo keyring-upgrade): install the latest
@@ -135,6 +137,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	newTokens := fs.String("new", "", "request: a new agent; make or reuse <dir>/<role>.token and send its sha256")
 	fs.Var(&devices, "device", "enable-dashboard: IP of a device allowed on --https-host (repeat)")
 	tokensDir := fs.String("tokens", "", "relay: directory of <role>.token files (mode 700)")
+	var uidRoleSpecs stringList
+	fs.Var(&uidRoleSpecs, "uid-role", "relay: lock a local account (name or UID) to one role, ACCOUNT=ROLE (repeat; Linux only)")
 	notifyListen := fs.String("notify-listen", "", "relay: IP:port taking the keyring's signature notices (POST /notify)")
 	var notifyAllow stringList
 	fs.Var(&notifyAllow, "notify-allow", "relay: source IP allowed on --notify-listen (repeat)")
@@ -309,7 +313,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 		notify := relayNotify{listen: *notifyListen, allow: notifyAllow, tokenFile: *notifyTokenFile, gramCommand: *gramCommand}
 		fs.Visit(func(f *flag.Flag) { notify.gramSet = notify.gramSet || f.Name == "gram-command" })
-		err = runRelay(*listen, *upstream, *tokensDir, notify, stderr)
+		err = runRelay(*listen, *upstream, *tokensDir, uidRoleSpecs, notify, stderr)
 	case "upgrade":
 		if fs.NArg() != 0 {
 			fmt.Fprintln(stderr, "keyring upgrade: takes only --version")
@@ -532,7 +536,7 @@ func serve(configPath, storePath string, stderr io.Writer) error {
 	return nil
 }
 
-func runRelay(listen, upstreamURL, tokensDir string, notify relayNotify, stderr io.Writer) error {
+func runRelay(listen, upstreamURL, tokensDir string, uidRoleSpecs []string, notify relayNotify, stderr io.Writer) error {
 	// Register SIGHUP before loading so a reload right after start cannot kill the relay.
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
@@ -540,10 +544,10 @@ func runRelay(listen, upstreamURL, tokensDir string, notify relayNotify, stderr 
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return serveRelay(ctx, listen, upstreamURL, tokensDir, notify, hup, stderr)
+	return serveRelay(ctx, listen, upstreamURL, tokensDir, uidRoleSpecs, notify, hup, stderr)
 }
 
-func serveRelay(ctx context.Context, listen, upstreamURL, tokensDir string, notify relayNotify, hup <-chan os.Signal, stderr io.Writer) error {
+func serveRelay(ctx context.Context, listen, upstreamURL, tokensDir string, uidRoleSpecs []string, notify relayNotify, hup <-chan os.Signal, stderr io.Writer) error {
 	addr, err := netip.ParseAddrPort(listen)
 	if err != nil || !addr.Addr().IsLoopback() {
 		return fmt.Errorf("--listen %q: the relay must listen on a loopback address", listen)
@@ -551,6 +555,19 @@ func serveRelay(ctx context.Context, listen, upstreamURL, tokensDir string, noti
 	upstream, err := relay.CheckUpstream(upstreamURL)
 	if err != nil {
 		return err
+	}
+	var uidRoles map[uint32]string
+	if len(uidRoleSpecs) > 0 {
+		if err := relay.SelfTestPeerUID(listen); err != nil {
+			return err
+		}
+		uidRoles, err = relay.ParseUIDRoles(uidRoleSpecs)
+		if err != nil {
+			return err
+		}
+		if err := relay.CheckSubUIDs(uidRoles); err != nil {
+			return err
+		}
 	}
 	tokens, err := relay.LoadTokens(tokensDir)
 	if err != nil {
@@ -577,6 +594,10 @@ func serveRelay(ctx context.Context, listen, upstreamURL, tokensDir string, noti
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       5 * time.Minute,
 		IdleTimeout:       2 * time.Minute,
+	}
+	if len(uidRoles) > 0 {
+		rl.SetUIDRoles(uidRoles)
+		srv.ConnContext = rl.ConnContext
 	}
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
