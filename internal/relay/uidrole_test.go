@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -23,6 +24,11 @@ func TestParseUIDRoles(t *testing.T) {
 		"root":       0,
 		"seat-alpha": 1001,
 		"seat-beta":  1002,
+		"1001":       1001,
+		"1002":       1002,
+		"2000":       2000,
+		"0":          0,
+		"4294967295": math.MaxUint32,
 	}
 	lookup := func(name string) (uint32, error) {
 		if uid, ok := fakeUsers[name]; ok {
@@ -56,6 +62,7 @@ func TestParseUIDRoles(t *testing.T) {
 		{"bad role name", []string{"seat-alpha=../etc"}, "invalid role name"},
 		{"bad role leading dash", []string{"seat-alpha=-alpha"}, "invalid role name"},
 		{"unknown account", []string{"no-such-user=alpha"}, "unknown account"},
+		{"unknown number", []string{"54321=alpha"}, "unknown account"},
 		{"negative uid", []string{"-1=alpha"}, "unknown account"},
 		{"uid 0 numeric", []string{"0=alpha"}, "uid 0"},
 		{"uid 0 root name", []string{"root=alpha"}, "uid 0"},
@@ -87,58 +94,37 @@ func TestParseUIDRoles(t *testing.T) {
 }
 
 func TestCheckSubUIDs(t *testing.T) {
-	names := map[uint32]string{
-		1001: "seat-alpha",
-		1002: "seat-beta",
-		1003: "seat-gamma",
-	}
-	lookupName := func(uid uint32) (string, error) {
-		if name, ok := names[uid]; ok {
-			return name, nil
+	uids := map[string]uint32{"seat-alpha": 1001, "alpha-alias": 1001, "1001": 1001, "seat-beta": 1002, "other": 1005}
+	lookup := func(acct string) (uint32, error) {
+		if uid, ok := uids[acct]; ok {
+			return uid, nil
 		}
-		return "", user.UnknownUserIdError(uid)
+		return 0, user.UnknownUserError(acct)
 	}
-
-	// An account whose name is unknown is refused: its range may be listed
-	// under that name.
-	if err := checkSubUIDs([]byte("net-user:100000:65536\n"), map[uint32]string{4242: "alpha"}, lookupName); err == nil {
-		t.Fatal("a uid without a local account passed the subuid check")
-	}
-	if name, err := lookupLocalUsername(4294967290); err == nil {
-		t.Fatalf("lookupLocalUsername(4294967290) = %q, want an error", name)
-	}
-
-	// Unrelated users and count == 0 entries are allowed.
-	okData := []byte("\nother:100000:65536\nseat-alpha:200000:0\n1002:300000:0\n")
-	if err := checkSubUIDs(okData, map[uint32]string{1001: "alpha", 1002: "beta"}, lookupName); err != nil {
-		t.Fatalf("unexpected error for non-overlapping/zero-count subuid: %v", err)
-	}
-
-	// Empty file is allowed.
-	if err := checkSubUIDs(nil, map[uint32]string{1001: "alpha"}, lookupName); err != nil {
-		t.Fatalf("unexpected error for empty subuid: %v", err)
-	}
-
-	// Match by username (even when locked by numeric UID).
-	err := checkSubUIDs([]byte("seat-alpha:100000:65536\n"), map[uint32]string{1001: "alpha"}, lookupName)
-	if err == nil {
-		t.Fatal("expected refusal for subuid entry matching username, got nil")
-	}
-	for _, want := range []string{"seat-alpha", "1001", "usermod --del-subuids 100000-165535 seat-alpha"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Fatalf("error %q does not contain %q", err.Error(), want)
-		}
-	}
-
-	// Match by numeric UID in /etc/subuid.
-	err = checkSubUIDs([]byte("1003:165536:65536\n"), map[uint32]string{1003: "gamma"}, lookupName)
-	if err == nil {
-		t.Fatal("expected refusal for subuid entry matching numeric uid, got nil")
-	}
-	for _, want := range []string{"1003", "usermod --del-subuids 165536-231071 seat-gamma"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Fatalf("error %q does not contain %q", err.Error(), want)
-		}
+	locked := map[uint32]string{1001: "alpha"}
+	for _, tc := range []struct {
+		name, data string
+		want       []string // empty: allowed
+	}{
+		{"empty file", "", nil},
+		{"other accounts and empty ranges", "\nother:100000:65536\nseat-alpha:200000:0\nseat-beta:300000:65536\n", nil},
+		{"by name", "seat-alpha:100000:65536\n", []string{"seat-alpha", "1001", "usermod --del-subuids 100000-165535 seat-alpha"}},
+		{"by another name of the same uid", "alpha-alias:100000:65536\n", []string{"alpha-alias", "1001"}},
+		{"by number", "1001:165536:65536\n", []string{"usermod --del-subuids 165536-231071 1001"}},
+		{"after other lines", "other:100000:65536\nseat-alpha:300000:1\n", []string{"300000-300000"}},
+		{"owner that cannot be resolved", "net-user:100000:65536\n", []string{"net-user", "not a local account"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkSubUIDs([]byte(tc.data), locked, lookup)
+			if (err != nil) != (len(tc.want) > 0) {
+				t.Fatalf("checkSubUIDs = %v, want refused %v", err, len(tc.want) > 0)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("error %q does not contain %q", err, want)
+				}
+			}
+		})
 	}
 
 	// Malformed lines are refused even if no locked account appears.
@@ -158,7 +144,7 @@ func TestCheckSubUIDs(t *testing.T) {
 	}
 	for _, tc := range badLines {
 		t.Run("malformed/"+tc.name, func(t *testing.T) {
-			if err := checkSubUIDs([]byte(tc.data), map[uint32]string{1001: "alpha"}, lookupName); err == nil {
+			if err := checkSubUIDs([]byte(tc.data), map[uint32]string{1001: "alpha"}, lookup); err == nil {
 				t.Fatalf("expected error for malformed subuid %q, got nil", tc.data)
 			}
 		})
@@ -167,10 +153,10 @@ func TestCheckSubUIDs(t *testing.T) {
 	// File handling: missing = ok, unreadable (directory) = refuse, present with range = refuse.
 	dir := t.TempDir()
 	missing := filepath.Join(dir, "no-such-subuid")
-	if err := checkSubUIDFile(missing, map[uint32]string{1001: "alpha"}, lookupName); err != nil {
+	if err := checkSubUIDFile(missing, map[uint32]string{1001: "alpha"}, lookup); err != nil {
 		t.Fatalf("missing subuid file should be allowed, got: %v", err)
 	}
-	if err := checkSubUIDFile(dir, map[uint32]string{1001: "alpha"}, lookupName); err == nil {
+	if err := checkSubUIDFile(dir, map[uint32]string{1001: "alpha"}, lookup); err == nil {
 		t.Fatal("unreadable subuid path (directory) should be refused, got nil")
 	}
 
@@ -183,7 +169,7 @@ func TestCheckSubUIDs(t *testing.T) {
 	oldPath := etcSubUIDPath
 	etcSubUIDPath = subPath
 	t.Cleanup(func() { etcSubUIDPath = oldPath })
-	for owner, refused := range map[string]bool{"nobody": true, "someone-else": false} {
+	for owner, refused := range map[string]bool{"nobody": true, "root": false, "no-such-account": true} {
 		if err := os.WriteFile(subPath, []byte(owner+":100000:65536\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}

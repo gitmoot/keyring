@@ -9,7 +9,6 @@ import (
 	"net"
 	"os"
 	"os/user"
-	"slices"
 	"strconv"
 	"strings"
 )
@@ -65,13 +64,13 @@ func parseUIDRoles(specs []string, lookupUser func(string) (uint32, error)) (map
 	return out, nil
 }
 
+// resolveAccount returns the UID of an account given by name or number. The
+// account must exist: a mistyped number would lock nobody.
 func resolveAccount(acct string, lookupUser func(string) (uint32, error)) (uint32, error) {
 	if isASCIIUint(acct) {
-		n, err := strconv.ParseUint(acct, 10, 32)
-		if err != nil {
+		if _, err := strconv.ParseUint(acct, 10, 32); err != nil {
 			return 0, fmt.Errorf("invalid uid %q", acct)
 		}
-		return uint32(n), nil
 	}
 	uid, err := lookupUser(acct)
 	if err != nil {
@@ -92,8 +91,13 @@ func isASCIIUint(s string) bool {
 	return true
 }
 
-func lookupLocalUser(name string) (uint32, error) {
-	u, err := user.Lookup(name)
+// lookupLocalUser returns the UID of a local account given by name or number.
+func lookupLocalUser(acct string) (uint32, error) {
+	lookup := user.Lookup
+	if isASCIIUint(acct) {
+		lookup = user.LookupId
+	}
+	u, err := lookup(acct)
 	if err != nil {
 		return 0, err
 	}
@@ -102,14 +106,6 @@ func lookupLocalUser(name string) (uint32, error) {
 		return 0, fmt.Errorf("non-numeric uid %q", u.Uid)
 	}
 	return uint32(n), nil
-}
-
-func lookupLocalUsername(uid uint32) (string, error) {
-	u, err := user.LookupId(strconv.FormatUint(uint64(uid), 10))
-	if err != nil {
-		return "", err
-	}
-	return u.Username, nil
 }
 
 type subUIDEntry struct {
@@ -153,38 +149,34 @@ func parseSubUID(data []byte) ([]subUIDEntry, error) {
 	return out, nil
 }
 
-func checkSubUIDs(data []byte, roles map[uint32]string, lookupName func(uint32) (string, error)) error {
+// checkSubUIDs refuses to lock an account that owns a subordinate UID range,
+// because its processes could then connect as a UID that is not locked. Every
+// range owner is resolved to a UID, as the kernel tools do, so a second name
+// for the same UID counts too; an owner that cannot be resolved is refused,
+// because it might be another name of a locked account.
+func checkSubUIDs(data []byte, roles map[uint32]string, lookupUser func(string) (uint32, error)) error {
 	entries, err := parseSubUID(data)
 	if err != nil {
 		return fmt.Errorf("--uid-role: malformed /etc/subuid: %w", err)
 	}
-	uids := make([]uint32, 0, len(roles))
-	for uid := range roles {
-		uids = append(uids, uid)
-	}
-	slices.Sort(uids)
-	for _, uid := range uids {
-		uidStr := strconv.FormatUint(uint64(uid), 10)
-		// Without the name, a range listed under it would be missed.
-		username, err := lookupName(uid)
-		if err != nil {
-			return fmt.Errorf("--uid-role: no local account with uid %d, so its /etc/subuid ranges cannot be checked: %w", uid, err)
+	for _, e := range entries {
+		if e.count == 0 {
+			continue
 		}
-		for _, e := range entries {
-			if e.count == 0 {
-				continue
-			}
-			if e.owner == uidStr || e.owner == username {
-				last := uint64(e.first) + uint64(e.count) - 1
-				return fmt.Errorf("--uid-role: account %s (uid %d) has a subordinate UID range %d-%d in /etc/subuid; remove it first (usermod --del-subuids %d-%d %s)",
-					username, uid, e.first, last, e.first, last, username)
-			}
+		last := uint64(e.first) + uint64(e.count) - 1
+		uid, err := lookupUser(e.owner)
+		if err != nil {
+			return fmt.Errorf("--uid-role: /etc/subuid gives the range %d-%d to %q, which is not a local account; remove that line first: %w", e.first, last, e.owner, err)
+		}
+		if _, locked := roles[uid]; locked {
+			return fmt.Errorf("--uid-role: account %s (uid %d) has a subordinate UID range %d-%d in /etc/subuid; remove it first (usermod --del-subuids %d-%d %s)",
+				e.owner, uid, e.first, last, e.first, last, e.owner)
 		}
 	}
 	return nil
 }
 
-func checkSubUIDFile(path string, roles map[uint32]string, lookupName func(uint32) (string, error)) error {
+func checkSubUIDFile(path string, roles map[uint32]string, lookupUser func(string) (uint32, error)) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -192,14 +184,14 @@ func checkSubUIDFile(path string, roles map[uint32]string, lookupName func(uint3
 		}
 		return fmt.Errorf("--uid-role: cannot read %s: %w", path, err)
 	}
-	return checkSubUIDs(data, roles, lookupName)
+	return checkSubUIDs(data, roles, lookupUser)
 }
 
 // CheckSubUIDs refuses to lock any account in roles that has a subordinate UID
 // range (count > 0) in /etc/subuid. A missing /etc/subuid means no ranges; an
 // unreadable or malformed file is refused.
 func CheckSubUIDs(roles map[uint32]string) error {
-	return checkSubUIDFile(etcSubUIDPath, roles, lookupLocalUsername)
+	return checkSubUIDFile(etcSubUIDPath, roles, lookupLocalUser)
 }
 
 // SetUIDRoles locks each mapped UID to its own role using LookupPeerUID.
