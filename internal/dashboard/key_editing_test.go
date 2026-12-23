@@ -452,3 +452,26 @@ func TestServiceEditorTurnsAPoolOnAndOff(t *testing.T) {
 		t.Fatalf("pool off: key %s pool %v", svc.Key, svc.KeyPool)
 	}
 }
+
+func TestKeyTypedIntoAnUnusedHeaderFieldIsNotStored(t *testing.T) {
+	e := newEnv(t)
+	addModal(e)
+	const typed = "TYPEDSECRET0123456789ABCDEFGHIJK"
+	check := func(step string) {
+		t.Helper()
+		svc, ok := e.proxy.Config().Services["modal-ocr"]
+		if !ok || svc.Auth != "bearer" || svc.Header != "" || svc.Param != "" {
+			t.Fatalf("%s: %+v", step, svc)
+		}
+	}
+	form := url.Values{"service": {"modal-ocr"}, "base": {"https://ws.modal.run"}, "auth": {"bearer"},
+		"header": {typed}, "param": {typed}, "key_part": {"id"}, "password": {password}}
+	if loc := e.request("POST", "/keys/MODAL/connect", form).Header().Get("Location"); loc != "/keys/MODAL?done=connected" {
+		t.Fatalf("connect: %s", loc)
+	}
+	check("connect")
+	if w := e.edit("modal-ocr", url.Values{"key": {"MODAL.id"}, "base": {"https://ws.modal.run"}, "auth": {"bearer"}, "header": {typed}, "param": {typed}}); w.Header().Get("Location") != "/services/modal-ocr?done=saved" {
+		t.Fatalf("edit: %d %s", w.Code, w.Body)
+	}
+	check("edit")
+}

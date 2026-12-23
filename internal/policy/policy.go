@@ -430,6 +430,17 @@ func (c *Config) sourcesFor(field string, list []string) ([]netip.Prefix, error)
 	return parseSources(field, list)
 }
 
+// DropUnusedKeyPlace clears a header or param name that auth does not use. A
+// key typed into the wrong field would otherwise be stored and listed in clear.
+func (s *Service) DropUnusedKeyPlace() {
+	if s.Auth != AuthHeader {
+		s.Header = ""
+	}
+	if s.Auth != AuthQuery {
+		s.Param = ""
+	}
+}
+
 type Service struct {
 	// Base is the API origin (and optional base path) requests are sent to.
 	Base   string `json:"base,omitempty"`

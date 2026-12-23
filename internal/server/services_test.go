@@ -638,3 +638,15 @@ func TestServicesListingScopedIPv6Origin(t *testing.T) {
 		t.Fatalf("url.Parse(%q) failed: %v", origin, err)
 	}
 }
+
+func TestServiceSettingsHideUnusedKeyPlace(t *testing.T) {
+	const typed = "TYPEDSECRET0123456789ABCDEFGHIJK"
+	for auth, want := range map[string][2]string{
+		policy.AuthBearer: {"", ""}, policy.AuthHeader: {typed, ""}, policy.AuthQuery: {"", typed},
+	} {
+		st := serviceSettings(policy.Service{Base: "https://api.example.com", Key: "K", Auth: auth, Header: typed, Param: typed}, 1)
+		if got := [2]string{st.Header, st.Param}; got != want {
+			t.Errorf("auth %s lists header and param %q, want %q", auth, got, want)
+		}
+	}
+}

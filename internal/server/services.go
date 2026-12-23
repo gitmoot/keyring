@@ -259,6 +259,7 @@ func urlOrigin(raw string) string {
 }
 
 func serviceSettings(svc policy.Service, keyValues int) *ServiceSettings {
+	svc.DropUnusedKeyPlace() // an older or hand-edited access file may hold one
 	st := &ServiceSettings{
 		Origin:      urlOrigin(svc.Base),
 		Auth:        svc.Auth,
