@@ -123,7 +123,7 @@ func (n *oauthNoticesBook) ensureLocked() {
 }
 
 func (n *oauthNoticesBook) writeLocked() error {
-	if n.path == "" || n.closed {
+	if n.path == "" {
 		return nil
 	}
 	file := oauthNoticesFile{Version: 1}
@@ -203,6 +203,10 @@ func (h *Handler) CloseOAuthNotices() {
 		cancel()
 	}
 	n.wg.Wait()
+	// Only now stop saving: a notice delivered during the wait was marked.
+	n.mu.Lock()
+	n.path = ""
+	n.mu.Unlock()
 }
 
 // StartOAuthMonitor starts the background OAuth sign-in monitor: an hourly

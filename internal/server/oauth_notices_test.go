@@ -751,6 +751,31 @@ func TestOAuthWorksAgainThenFailsSendsNewNotice(t *testing.T) {
 	}
 }
 
+func TestOAuthNoticeDeliveredDuringCloseIsSaved(t *testing.T) {
+	up, _ := upstream(t)
+	te := newTokenEndpoint(t, 3600)
+	te.reply = func(w http.ResponseWriter) {
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprint(w, `{"error":"invalid_grant"}`)
+	}
+	stateBase := filepath.Join(t.TempDir(), "keys.json")
+	h, _, _ := newOAuthNoticeHandler(t, up.URL, te.srv.URL, "http://127.0.0.1:1", stateBase, nil)
+	started := make(chan struct{})
+	h.oauthNotices.send = func(ctx context.Context, _ TestView, _ string) error {
+		close(started)
+		<-ctx.Done() // Closing has begun; the notice still arrives.
+		return nil
+	}
+	call(h, "GET", "/gmail-adriana/v1/x", testToken, nil)
+	<-started
+	h.CloseOAuthNotices()
+
+	h2, _, _ := newOAuthNoticeHandler(t, up.URL, te.srv.URL, "http://127.0.0.1:1", stateBase, nil)
+	if !h2.oauthNoticeSent(testRefresh) {
+		t.Fatal("a notice delivered while closing was not saved as sent")
+	}
+}
+
 func TestOAuthExtendedSignInWarnsAgain(t *testing.T) {
 	nc := newNoticeCapture(t)
 	h, _, clock := newOAuthNoticeHandler(t, "http://127.0.0.1:1", "http://127.0.0.1:1", nc.srv.URL, "", nil)

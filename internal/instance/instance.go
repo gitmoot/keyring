@@ -934,6 +934,13 @@ func (in *Instance) wipe(w http.ResponseWriter, _ *http.Request) {
 		}
 	}
 	in.closeListeners(nil)
+	if in.proxy != nil {
+		in.proxy.CloseOAuthNotices()
+	}
+	if in.opt.StatePath != "" {
+		// Token fingerprints and end times only: no need to overwrite.
+		_ = os.Remove(server.OAuthNoticesPath(in.opt.StatePath))
+	}
 	if in.google != nil {
 		in.google.Close()
 	}
