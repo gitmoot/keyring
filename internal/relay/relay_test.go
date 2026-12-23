@@ -542,19 +542,6 @@ func TestDialRetryPostWithBodyFailsAtOnce(t *testing.T) {
 	relaySrv := httptest.NewServer(rl)
 	defer relaySrv.Close()
 
-	started := make(chan error, 1)
-	go func() {
-		time.Sleep(150 * time.Millisecond)
-		ln, err := net.Listen("tcp", addr)
-		if err != nil {
-			started <- err
-			return
-		}
-		upstream.Listener = ln
-		upstream.Start()
-		started <- nil
-	}()
-
 	start := time.Now()
 	resp, err := relaySrv.Client().Post(relaySrv.URL+"/phobos/svc/charge", "application/json", strings.NewReader(`{"action":"charge","amount":42}`))
 	elapsed := time.Since(start)
@@ -564,9 +551,14 @@ func TestDialRetryPostWithBodyFailsAtOnce(t *testing.T) {
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 
-	if err := <-started; err != nil {
+	// Start the keyring only after the answer, so a slow host cannot let the
+	// first dial succeed. A call that is still being retried would now arrive.
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
 		t.Fatalf("start delayed keyring: %v", err)
 	}
+	upstream.Listener = ln
+	upstream.Start()
 	defer upstream.Close()
 	time.Sleep(100 * time.Millisecond)
 
@@ -597,19 +589,6 @@ func TestDialRetryChunkedPostDoesNotWait(t *testing.T) {
 	relaySrv := httptest.NewServer(rl)
 	defer relaySrv.Close()
 
-	started := make(chan error, 1)
-	go func() {
-		time.Sleep(150 * time.Millisecond)
-		ln, err := net.Listen("tcp", addr)
-		if err != nil {
-			started <- err
-			return
-		}
-		upstream.Listener = ln
-		upstream.Start()
-		started <- nil
-	}()
-
 	// io.NopCloser hides *strings.Reader so http.Client sends Transfer-Encoding: chunked
 	// and the relay sees r.ContentLength == -1.
 	req, err := http.NewRequest(http.MethodPost, relaySrv.URL+"/phobos/svc/charge", io.NopCloser(strings.NewReader(`{"action":"charge"}`)))
@@ -625,9 +604,14 @@ func TestDialRetryChunkedPostDoesNotWait(t *testing.T) {
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 
-	if err := <-started; err != nil {
+	// Start the keyring only after the answer, so a slow host cannot let the
+	// first dial succeed. A call that is still being retried would now arrive.
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
 		t.Fatalf("start delayed keyring: %v", err)
 	}
+	upstream.Listener = ln
+	upstream.Start()
 	defer upstream.Close()
 	time.Sleep(100 * time.Millisecond)
 
