@@ -201,7 +201,6 @@ func (h *Handler) googleToken(ctx context.Context, name string, a policy.GoogleA
 		c.mu.Lock()
 		now = h.now()
 		var seq uint64
-		var refused bool
 		if err != nil {
 			e.token, e.err, e.retryAt = "", err, now.Add(oauthRetry)
 			e.expires = time.Time{}
@@ -211,14 +210,13 @@ func (h *Handler) googleToken(ctx context.Context, name string, a policy.GoogleA
 			e.refreshAt = now.Add(lifetime - min(oauthEarly, lifetime/2))
 			c.seq++
 			seq = c.seq
-			refused = e.refused
 		}
 		e.refreshing = nil
 		close(done)
 		c.mu.Unlock()
 		if err != nil {
 			h.recordGcloudFailure(name, a, err)
-		} else if !refused {
+		} else {
 			h.recordGcloudOK(name, a)
 		}
 		return token, seq, err
@@ -261,7 +259,6 @@ func (h *Handler) googleAnswered(ctx context.Context, a policy.GoogleAccount, to
 	}
 	e.answered, e.refused = seq, refused
 	h.google.mu.Unlock()
-	h.recordGcloudRefused(a, refused)
 	if h.googleRefusal != nil {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), googleAnswerSave)
 		defer cancel()

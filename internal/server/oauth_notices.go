@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/gitmoot/keyring/internal/policy"
-	"github.com/gitmoot/keyring/internal/workspace"
 )
 
 const (
@@ -28,6 +27,11 @@ const (
 	oauthFirstCheckJit   = 5 * time.Minute // 5m..10m after start
 	oauthExpiryTick      = time.Hour
 	oauthNoticeRetryWait = 5 * time.Minute
+	oauthCheckMaxAge     = 24 * time.Hour
+	// A background check in flight when the keyring stops is not cut (the
+	// provider may already have rotated the token), so it must fit in the
+	// 24 s drain budget of cmd/keyring/drain.go.
+	oauthCheckTimeout = 20 * time.Second
 )
 
 var errOAuthNoticesFull = errors.New("oauth notices state file would be too large")
@@ -191,9 +195,10 @@ func (h *Handler) OpenOAuthNotices(base string) error {
 	return nil
 }
 
-// CloseOAuthNotices stops the background monitor and waits for any in-flight
-// notice sends to finish cleanly.
-func (h *Handler) CloseOAuthNotices() {
+// StopOAuthMonitor starts no more background checks and sends no more
+// notices. A check in flight ends within oauthCheckTimeout. Call it as soon as
+// the keyring begins to stop; what is learned until CloseOAuthNotices is saved.
+func (h *Handler) StopOAuthMonitor() {
 	n := &h.oauthNotices
 	n.mu.Lock()
 	n.closed = true
@@ -202,6 +207,13 @@ func (h *Handler) CloseOAuthNotices() {
 	if cancel != nil {
 		cancel()
 	}
+}
+
+// CloseOAuthNotices stops the background monitor and waits for a check or
+// send in flight, so that its result is saved.
+func (h *Handler) CloseOAuthNotices() {
+	h.StopOAuthMonitor()
+	n := &h.oauthNotices
 	n.wg.Wait()
 	// Only now stop saving: a notice delivered during the wait was marked.
 	n.mu.Lock()
@@ -262,8 +274,9 @@ func randomDuration(max time.Duration) time.Duration {
 }
 
 // checkOAuthConnections checks each connected oauth2 service one at a time
-// using the same accessToken path as real calls. If a cached access token is
-// older than 24h, it is dropped first so the provider is actually asked.
+// using the same path as real calls. A cached access token older than
+// oauthCheckMaxAge is not enough: the provider is asked, while calls keep
+// using that token.
 // It never calls the service's API itself.
 func (h *Handler) checkOAuthConnections(ctx context.Context) {
 	snap := h.snap.Load()
@@ -289,20 +302,12 @@ func (h *Handler) checkOAuthConnections(ctx context.Context) {
 		if refresh == "" {
 			continue
 		}
-		h.dropStaleAccessToken(svc, refresh, secret, 24*time.Hour)
-		_, _, _ = h.accessToken(ctx, name, svc, refresh, secret)
-	}
-}
-
-// dropStaleAccessToken forgets the cached access token if it was minted at
-// least maxAge ago, so the next accessToken call asks the provider.
-func (h *Handler) dropStaleAccessToken(svc policy.Service, refresh, secret string, maxAge time.Duration) {
-	k := oauthKey(*svc.OAuth2, refresh, secret)
-	now := h.now()
-	h.oauth.mu.Lock()
-	defer h.oauth.mu.Unlock()
-	if e := h.oauth.entries[k]; e != nil && e.token != "" && !e.mintedAt.IsZero() && now.Sub(e.mintedAt) >= maxAge {
-		e.token = ""
+		// The same refusals as for a call: a paused or expired project's
+		// keys stay unused, and a refused value is never sent.
+		if cur.config.ProjectStopped(svc, h.now()) != "" || cur.sendsRefusedKey(svc, refresh, nil) != nil {
+			continue
+		}
+		_, _, _ = h.freshAccessToken(ctx, name, svc, refresh, secret, oauthCheckMaxAge, oauthCheckTimeout)
 	}
 }
 
@@ -325,10 +330,15 @@ func (h *Handler) RecordOAuthRefreshExpiry(refreshToken string, expiresAt time.T
 		n.tokens[fp] = e
 	}
 	if !e.ExpiresAt.Equal(exp) {
+		// More than the seconds a remaining lifetime loses to rounding.
+		renewed := !e.ExpiresAt.IsZero() && exp.Sub(e.ExpiresAt) > time.Minute
 		e.ExpiresAt = exp
-		if exp.Sub(h.now()) >= oauthWarn48 {
-			// Extended by the provider: warn again before the new end.
-			e.Warn48Sent, e.Warn12Sent = false, false
+		if renewed {
+			// Extended by the provider: warn again before the new end. A
+			// sign-in that renews itself for less than the warning time
+			// would warn at every refresh, so it only reports a failure.
+			short := exp.Sub(h.now()) < oauthWarn48
+			e.Warn48Sent, e.Warn12Sent = short, short
 		}
 		_ = n.writeLocked()
 	}
@@ -337,6 +347,34 @@ func (h *Handler) RecordOAuthRefreshExpiry(refreshToken string, expiresAt time.T
 
 	if kind != "" {
 		h.dispatchOAuthNotice(fp, kind, exp, false)
+	}
+}
+
+// oauthNotice returns what is known about refreshToken's sign-in.
+func (h *Handler) oauthNotice(refreshToken string) oauthNoticeEntry {
+	n := &h.oauthNotices
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if e := n.tokens[oauthTokenFingerprint(refreshToken)]; e != nil {
+		return *e
+	}
+	return oauthNoticeEntry{}
+}
+
+// carryOAuthNotice gives a rotated token the end time and sent warnings of
+// the token it replaced: it is still the same sign-in.
+func (h *Handler) carryOAuthNotice(old oauthNoticeEntry, refreshToken string) {
+	if old.ExpiresAt.IsZero() {
+		return
+	}
+	old.Failed, old.FailedSent = false, false
+	n := &h.oauthNotices
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.ensureLocked()
+	fp := oauthTokenFingerprint(refreshToken)
+	if n.tokens[fp] == nil {
+		n.tokens[fp] = &old
 	}
 }
 
@@ -490,16 +528,6 @@ func (h *Handler) pruneOAuthNotices(config *policy.Config, keys map[string]strin
 			}
 		}
 	}
-	if svc, ok := config.Services["gmail"]; h.workspace != nil && ok && svc.Auth == policy.AuthOAuth2 {
-		for name, refresh := range keys {
-			if refresh == "" {
-				continue
-			}
-			if id, account := strings.CutPrefix(name, workspace.AccountKeyPrefix); account && workspace.ValidID(id) {
-				keepTokens[oauthTokenFingerprint(refresh)] = true
-			}
-		}
-	}
 	keepGcloud := map[string]bool{}
 	for name, acc := range config.GoogleAccounts {
 		keepGcloud[gcloudAccountFingerprint(name, acc)] = true
@@ -538,23 +566,6 @@ func (h *Handler) recordGcloudFailure(name string, a policy.GoogleAccount, err e
 
 func (h *Handler) recordGcloudOK(name string, a policy.GoogleAccount) {
 	h.clearGcloudFailed(gcloudAccountFingerprint(name, a))
-}
-
-func (h *Handler) recordGcloudRefused(a policy.GoogleAccount, refused bool) {
-	snap := h.snap.Load()
-	if snap == nil || snap.config == nil {
-		return
-	}
-	for name, acc := range snap.config.GoogleAccounts {
-		if acc == a {
-			fp := gcloudAccountFingerprint(name, acc)
-			if refused {
-				h.markGcloudFailed(fp)
-			} else {
-				h.clearGcloudFailed(fp)
-			}
-		}
-	}
 }
 
 func (h *Handler) markGcloudFailed(fp string) {
@@ -603,7 +614,9 @@ func dashboardBaseURL(cfg *policy.Config) string {
 	return ""
 }
 
-func oauthNoticeTarget(cfg *policy.Config, keys map[string]string, fp string) (services []string, dashPath string) {
+// oauthNoticeTarget names the services that use the token, and their page. A
+// paused or expired project's services are left out: the owner stopped them.
+func oauthNoticeTarget(cfg *policy.Config, keys map[string]string, fp string, now time.Time) (services []string, dashPath string) {
 	var keyNames []string
 	var hosts []string
 	for name, svc := range cfg.Services {
@@ -611,7 +624,7 @@ func oauthNoticeTarget(cfg *policy.Config, keys map[string]string, fp string) (s
 			continue
 		}
 		refresh := keys[svc.Key]
-		if refresh == "" || oauthTokenFingerprint(refresh) != fp {
+		if refresh == "" || oauthTokenFingerprint(refresh) != fp || cfg.ProjectStopped(svc, now) != "" {
 			continue
 		}
 		services = append(services, name)
@@ -621,17 +634,6 @@ func oauthNoticeTarget(cfg *policy.Config, keys map[string]string, fp string) (s
 		}
 	}
 	if len(services) == 0 {
-		// Check Workspace account keys if present.
-		if svc, ok := cfg.Services["gmail"]; ok && svc.Auth == policy.AuthOAuth2 {
-			for name, refresh := range keys {
-				if refresh == "" {
-					continue
-				}
-				if id, account := strings.CutPrefix(name, workspace.AccountKeyPrefix); account && workspace.ValidID(id) && oauthTokenFingerprint(refresh) == fp {
-					return []string{"gmail"}, "/google"
-				}
-			}
-		}
 		return nil, ""
 	}
 	slices.Sort(services)
@@ -706,7 +708,7 @@ func formatSignInNotice(services []string, dashBase, dashPath, kind string, expi
 
 func (h *Handler) dispatchOAuthNotice(fp, kind string, expiresAt time.Time, bypassRetry bool) {
 	target := func(cfg *policy.Config, keys map[string]string) ([]string, string) {
-		return oauthNoticeTarget(cfg, keys, fp)
+		return oauthNoticeTarget(cfg, keys, fp, h.now())
 	}
 	h.dispatchNotice("oauth:"+fp, target, kind, expiresAt, bypassRetry, func(n *oauthNoticesBook) {
 		e := n.tokens[fp]

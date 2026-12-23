@@ -789,3 +789,161 @@ func TestOAuthExtendedSignInWarnsAgain(t *testing.T) {
 		}
 	}
 }
+
+func TestOAuthPausedProjectIsNotCheckedOrReported(t *testing.T) {
+	nc := newNoticeCapture(t)
+	te := newTokenEndpoint(t, 3600)
+	h, _, clock := newOAuthNoticeHandler(t, "http://127.0.0.1:1", te.srv.URL, nc.srv.URL, "", nil)
+	keys := map[string]string{"API_KEY": testRefresh, "CLIENT_SECRET": testSecret, "NOTIFY_TOKEN": testNotifyToken}
+	setPaused := func(paused bool) {
+		cfg := *h.Config()
+		cfg.Services = map[string]policy.Service{}
+		for name, svc := range h.Config().Services {
+			svc.Project = "acme"
+			cfg.Services[name] = svc
+		}
+		cfg.Projects = map[string]policy.Project{"acme": {Paused: paused}}
+		h.Swap(&cfg, keys)
+	}
+	h.RecordOAuthRefreshExpiry(testRefresh, clock.Add(72*time.Hour))
+	setPaused(true)
+	*clock = clock.Add(30 * time.Hour)
+	h.checkOAuthConnections(context.Background())
+	h.CheckOAuthExpiries()
+	waitNotices(h)
+	if te.calls.Load() != 0 || len(nc.got()) != 0 {
+		t.Fatalf("paused: %d token requests, notices %q", te.calls.Load(), nc.got())
+	}
+	setPaused(false)
+	h.checkOAuthConnections(context.Background())
+	h.CheckOAuthExpiries()
+	waitNotices(h)
+	if te.calls.Load() != 1 || len(nc.got()) != 1 {
+		t.Fatalf("resumed: %d token requests, notices %q", te.calls.Load(), nc.got())
+	}
+}
+
+func TestOAuthCheckKeepsWorkingTokenOnTemporaryError(t *testing.T) {
+	up, _ := upstream(t)
+	te := newTokenEndpoint(t, 7*24*3600)
+	h, _, clock := newOAuthNoticeHandler(t, up.URL, te.srv.URL, "", "", nil)
+	get := func() int { return call(h, "GET", "/gmail-adriana/v1/x", testToken, nil).Code }
+	if code := get(); code != 200 {
+		t.Fatalf("first call: %d", code)
+	}
+	*clock = clock.Add(25 * time.Hour)
+	te.reply = func(w http.ResponseWriter) { w.WriteHeader(http.StatusServiceUnavailable) }
+	h.checkOAuthConnections(context.Background())
+	if te.calls.Load() != 2 {
+		t.Fatalf("token requests = %d, want 2", te.calls.Load())
+	}
+	if code := get(); code != 200 || te.calls.Load() != 2 {
+		t.Fatalf("call after a failed check: %d, %d token requests", code, te.calls.Load())
+	}
+	// A rejection is final: the cached token is not used any longer.
+	te.reply = func(w http.ResponseWriter) {
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprint(w, `{"error":"invalid_grant"}`)
+	}
+	h.checkOAuthConnections(context.Background())
+	if code := get(); code != http.StatusServiceUnavailable {
+		t.Fatalf("call after a rejection: %d, want 503", code)
+	}
+}
+
+// rotatingOAuthHandler's provider replaces the refresh token at every refresh;
+// lifetime is the new one's refresh_token_expires_in.
+func rotatingOAuthHandler(t *testing.T, notifyURL string, lifetime func(now time.Time) time.Duration) (*Handler, *tokenEndpoint, *time.Time) {
+	t.Helper()
+	te := newTokenEndpoint(t, 3600)
+	h, _, clock := newOAuthNoticeHandler(t, "http://127.0.0.1:1", te.srv.URL, notifyURL, "", nil)
+	te.reply = func(w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"access_token":"at-%[1]d","refresh_token":"rotated-token-%[1]d","token_type":"Bearer","expires_in":3600,"refresh_token_expires_in":%[2]d}`,
+			te.calls.Load(), int64(lifetime(*clock)/time.Second))
+	}
+	h.SetOAuthRefreshSaver(func(_, keyName string, _ policy.OAuth2, _, newToken string) (bool, error) {
+		h.Swap(h.Config(), map[string]string{keyName: newToken, "CLIENT_SECRET": testSecret, "NOTIFY_TOKEN": testNotifyToken})
+		return true, nil
+	})
+	return h, te, clock
+}
+
+func TestOAuthRotationKeepsSentWarnings(t *testing.T) {
+	// Renews itself for 30 h at each use: only the first sight warns, when
+	// nothing shows yet that it renews.
+	nc := newNoticeCapture(t)
+	h, _, clock := rotatingOAuthHandler(t, nc.srv.URL, func(time.Time) time.Duration { return 30 * time.Hour })
+	for range 5 {
+		h.checkOAuthConnections(context.Background())
+		h.CheckOAuthExpiries()
+		waitNotices(h)
+		*clock = clock.Add(24 * time.Hour)
+	}
+	if got := nc.got(); len(got) != 1 {
+		t.Fatalf("self-renewing sign-in: %d notices, want 1: %q", len(got), got)
+	}
+
+	// A fixed end warns once at 48 h and once at 12 h, across rotations.
+	nc = newNoticeCapture(t)
+	var end time.Time
+	h, _, clock = rotatingOAuthHandler(t, nc.srv.URL, func(now time.Time) time.Duration { return end.Sub(now) })
+	end = clock.Add(72 * time.Hour)
+	for range 17 {
+		h.checkOAuthConnections(context.Background())
+		h.CheckOAuthExpiries()
+		waitNotices(h)
+		*clock = clock.Add(4 * time.Hour)
+	}
+	if got := nc.got(); len(got) != 2 {
+		t.Fatalf("fixed end: %d notices, want 2: %q", len(got), got)
+	}
+}
+
+func TestOAuthStopLetsRunningCheckSaveAndStartsNoOther(t *testing.T) {
+	h, te, clock := rotatingOAuthHandler(t, "", func(time.Time) time.Duration { return 90 * 24 * time.Hour })
+	te.gate = make(chan struct{})
+	h.oauthNotices.mu.Lock()
+	h.oauthNotices.ensureLocked()
+	ctx := h.oauthNotices.ctx
+	h.oauthNotices.mu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.checkOAuthConnections(ctx)
+	}()
+	for te.calls.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	h.StopOAuthMonitor()
+	close(te.gate)
+	<-done
+	if got := h.snap.Load().keys["API_KEY"]; got != "rotated-token-1" {
+		t.Fatalf("the token rotated while stopping was not saved: key = %q", got)
+	}
+	*clock = clock.Add(48 * time.Hour)
+	h.checkOAuthConnections(ctx)
+	if te.calls.Load() != 1 {
+		t.Fatalf("a check started after the stop: %d token requests", te.calls.Load())
+	}
+}
+
+func TestGcloud401AloneSendsNoSignInNotice(t *testing.T) {
+	nc := newNoticeCapture(t)
+	h, _, _ := newOAuthNoticeHandler(t, "http://127.0.0.1:1", "http://127.0.0.1:1", nc.srv.URL, "", nil)
+	acc := policy.GoogleAccount{Executable: "/usr/bin/gcloud", ConfigDir: "/tmp/gcloud-test", Account: "alice@example.com"}
+	cfg := *h.Config()
+	cfg.GoogleAccounts = map[string]policy.GoogleAccount{"work": acc}
+	h.Swap(&cfg, h.snap.Load().keys)
+	entry := &googleEntry{}
+	entry.token = "ya29.gcloud"
+	h.google.entries = map[policy.GoogleAccount]*googleEntry{acc: entry}
+	h.googleAnswered(context.Background(), acc, "ya29.gcloud", 1, http.StatusUnauthorized)
+	if !entry.refused {
+		t.Fatal("the 401 was not recorded")
+	}
+	waitNotices(h)
+	if got := nc.got(); len(got) != 0 {
+		t.Fatalf("a 401 alone sent %q", got)
+	}
+}

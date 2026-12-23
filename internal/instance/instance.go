@@ -126,7 +126,7 @@ func (in *Instance) Close() {
 	defer in.mu.Unlock()
 	in.closeListeners(nil)
 	if in.proxy != nil {
-		in.proxy.CloseOAuthNotices()
+		in.proxy.StopOAuthMonitor()
 	}
 	if in.google != nil {
 		in.google.Close()
@@ -302,12 +302,8 @@ func (in *Instance) commit(next *State, key []byte) error {
 			if err := in.proxy.OpenBitcoinSpend(server.BitcoinSpendPath(in.opt.StatePath)); err != nil {
 				fmt.Fprintf(in.opt.Log, "bitcoin daily totals unavailable: %v\n", err)
 			}
-			if err := in.proxy.OpenOAuthNotices(in.opt.StatePath); err != nil {
-				fmt.Fprintf(in.opt.Log, "oauth notices state not loaded: %v\n", err)
-			}
 		}
 		in.consent = consent.New(in.proxy.Config, instanceKeys{in}, in.opt.Audit)
-		in.consent.SetRefreshExpiryRecorder(in.proxy.RecordOAuthRefreshExpiry)
 		if in.google != nil {
 			in.proxy.SetGoogleCommand(in.google.Token)
 			in.proxy.SetGoogleRefusal(in.google.RecordRefusal)
@@ -346,6 +342,7 @@ func (in *Instance) commit(next *State, key []byte) error {
 		in.google.SetState(next.Google)
 	}
 	in.serve(cfg, opened)
+	// Only its daily check matters here: an instance has no notice channel.
 	in.proxy.StartOAuthMonitor()
 	return nil
 }
@@ -935,11 +932,7 @@ func (in *Instance) wipe(w http.ResponseWriter, _ *http.Request) {
 	}
 	in.closeListeners(nil)
 	if in.proxy != nil {
-		in.proxy.CloseOAuthNotices()
-	}
-	if in.opt.StatePath != "" {
-		// Token fingerprints and end times only: no need to overwrite.
-		_ = os.Remove(server.OAuthNoticesPath(in.opt.StatePath))
+		in.proxy.StopOAuthMonitor()
 	}
 	if in.google != nil {
 		in.google.Close()

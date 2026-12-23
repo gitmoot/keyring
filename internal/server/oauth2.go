@@ -107,6 +107,13 @@ func oauthSecrets(svc policy.Service, keys map[string]string) (refresh, secret s
 // A failed refresh fails closed: callers get its error until oauthRetry has
 // passed, and nothing else is tried.
 func (h *Handler) accessToken(ctx context.Context, service string, svc policy.Service, refresh, secret string) (string, string, error) {
+	return h.freshAccessToken(ctx, service, svc, refresh, secret, 0, oauthTimeout)
+}
+
+// freshAccessToken is accessToken with a limit on the age of a cached token
+// (0: none) and on the provider's answer time. Other callers keep using a
+// cached token while it is replaced, and after a temporary error.
+func (h *Handler) freshAccessToken(ctx context.Context, service string, svc policy.Service, refresh, secret string, maxAge, timeout time.Duration) (string, string, error) {
 	cfg := *svc.OAuth2
 	k := oauthKey(cfg, refresh, secret)
 	c := &h.oauth
@@ -121,7 +128,7 @@ func (h *Handler) accessToken(ctx context.Context, service string, svc policy.Se
 			c.entries[k] = e
 		}
 		now := h.now()
-		if e.token != "" && now.Before(e.refreshAt) {
+		if e.token != "" && now.Before(e.refreshAt) && (maxAge == 0 || now.Sub(e.mintedAt) < maxAge) {
 			token := e.token
 			activeRefresh := refresh
 			if e.rotatedRefresh != "" {
@@ -149,17 +156,22 @@ func (h *Handler) accessToken(ctx context.Context, service string, svc policy.Se
 		c.mu.Unlock()
 
 		// The refresh outlives a caller that gives up: others may be waiting.
-		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), oauthTimeout)
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 		token, newRefresh, lifetime, refreshLifetime, err := h.fetchAccessToken(fetchCtx, cfg, refresh, secret)
 		cancel()
 
 		activeRefresh := refresh
 		if err == nil && newRefresh != "" && service != "" && h.saveRefreshToken != nil {
 			var note string
+			// Saving drops what is known about the replaced token.
+			known := h.oauthNotice(refresh)
 			if saved, saveErr := h.saveRefreshToken(service, svc.Key, cfg, refresh, newRefresh); saveErr != nil {
 				note = "oauth2 rotated refresh token save failed"
 			} else if saved {
 				activeRefresh = newRefresh
+				if refreshLifetime > 0 {
+					h.carryOAuthNotice(known, newRefresh)
+				}
 				note = "oauth2 refresh token rotated"
 			}
 			if note != "" {
@@ -174,7 +186,9 @@ func (h *Handler) accessToken(ctx context.Context, service string, svc policy.Se
 
 		c.mu.Lock()
 		now = h.now()
-		if err != nil {
+		if err != nil && !isOAuthProviderRejected(err) && e.token != "" && now.Before(e.refreshAt) {
+			// Only asked early: the cached token is still good.
+		} else if err != nil {
 			e.token, e.rotatedRefresh, e.mintedAt, e.err, e.retryAt = "", "", time.Time{}, err, now.Add(oauthRetry)
 		} else {
 			refreshAt := now.Add(lifetime - min(oauthEarly, lifetime/2))

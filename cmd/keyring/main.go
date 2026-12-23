@@ -535,6 +535,8 @@ func serve(configPath, storePath string, stderr io.Writer) error {
 	// serveTracked closes the listener on signal and waits for in-flight
 	// calls (including hijacked WebSockets and tunnels) to finish or be cut
 	// before returning, so deferred audit/usage writes run after every call.
+	// With the drain, not after it: both must fit in its budget.
+	context.AfterFunc(ctx, handler.StopOAuthMonitor)
 	serveErr := serveTracked(ctx, stop, listener, handler, defaultDrainLimits, stderr)
 	<-loopDone
 	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {

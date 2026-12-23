@@ -22,7 +22,6 @@ import (
 
 	"github.com/gitmoot/keyring/internal/bitcoin/bitcointest"
 	sealkey "github.com/gitmoot/keyring/internal/seal"
-	"github.com/gitmoot/keyring/internal/server"
 )
 
 const adminToken = "supervisor-admin-token"
@@ -211,14 +210,7 @@ func TestCreateUseRotateDelete(t *testing.T) {
 	}
 
 	// Delete: the state file is gone, the proxy stops, nothing is unlocked.
-	notices := server.OAuthNoticesPath(statePath)
-	if err := os.WriteFile(notices, []byte(`{"version":1}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	x.must("DELETE", "/instance", nil)
-	if _, err := os.Stat(notices); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("sign-in notices file after delete: %v", err)
-	}
 	select {
 	case <-x.in.Wiped():
 	default:
