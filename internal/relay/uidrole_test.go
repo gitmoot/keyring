@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -89,8 +90,23 @@ func TestCheckSubUIDs(t *testing.T) {
 	names := map[uint32]string{
 		1001: "seat-alpha",
 		1002: "seat-beta",
+		1003: "seat-gamma",
 	}
-	lookupName := func(uid uint32) string { return names[uid] }
+	lookupName := func(uid uint32) (string, error) {
+		if name, ok := names[uid]; ok {
+			return name, nil
+		}
+		return "", user.UnknownUserIdError(uid)
+	}
+
+	// An account whose name is unknown is refused: its range may be listed
+	// under that name.
+	if err := checkSubUIDs([]byte("net-user:100000:65536\n"), map[uint32]string{4242: "alpha"}, lookupName); err == nil {
+		t.Fatal("a uid without a local account passed the subuid check")
+	}
+	if name, err := lookupLocalUsername(4294967290); err == nil {
+		t.Fatalf("lookupLocalUsername(4294967290) = %q, want an error", name)
+	}
 
 	// Unrelated users and count == 0 entries are allowed.
 	okData := []byte("\nother:100000:65536\nseat-alpha:200000:0\n1002:300000:0\n")
@@ -119,7 +135,7 @@ func TestCheckSubUIDs(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected refusal for subuid entry matching numeric uid, got nil")
 	}
-	for _, want := range []string{"1003", "usermod --del-subuids 165536-231071 1003"} {
+	for _, want := range []string{"1003", "usermod --del-subuids 165536-231071 seat-gamma"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("error %q does not contain %q", err.Error(), want)
 		}
@@ -158,20 +174,22 @@ func TestCheckSubUIDs(t *testing.T) {
 		t.Fatal("unreadable subuid path (directory) should be refused, got nil")
 	}
 
-	// Exercise exported CheckSubUIDs via etcSubUIDPath override.
-	subPath := filepath.Join(dir, "subuid")
-	if err := os.WriteFile(subPath, []byte("65533:100000:65536\n"), 0o644); err != nil {
+	// The exported check, with the real account lookup.
+	nobody, err := lookupLocalUser("nobody")
+	if err != nil {
 		t.Fatal(err)
 	}
+	subPath := filepath.Join(dir, "subuid")
 	oldPath := etcSubUIDPath
 	etcSubUIDPath = subPath
 	t.Cleanup(func() { etcSubUIDPath = oldPath })
-
-	if err := CheckSubUIDs(map[uint32]string{65533: "alpha"}); err == nil {
-		t.Fatal("CheckSubUIDs accepted uid 65533 with subuid range")
-	}
-	if err := CheckSubUIDs(map[uint32]string{65532: "alpha"}); err != nil {
-		t.Fatalf("CheckSubUIDs refused uid 65532 without subuid range: %v", err)
+	for owner, refused := range map[string]bool{"nobody": true, "someone-else": false} {
+		if err := os.WriteFile(subPath, []byte(owner+":100000:65536\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := CheckSubUIDs(map[uint32]string{nobody: "alpha"}); (err != nil) != refused {
+			t.Fatalf("range of %s: CheckSubUIDs = %v, want refused %v", owner, err, refused)
+		}
 	}
 }
 

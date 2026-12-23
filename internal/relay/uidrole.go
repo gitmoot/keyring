@@ -104,12 +104,12 @@ func lookupLocalUser(name string) (uint32, error) {
 	return uint32(n), nil
 }
 
-func lookupLocalUsername(uid uint32) string {
+func lookupLocalUsername(uid uint32) (string, error) {
 	u, err := user.LookupId(strconv.FormatUint(uint64(uid), 10))
 	if err != nil {
-		return ""
+		return "", err
 	}
-	return u.Username
+	return u.Username, nil
 }
 
 type subUIDEntry struct {
@@ -153,7 +153,7 @@ func parseSubUID(data []byte) ([]subUIDEntry, error) {
 	return out, nil
 }
 
-func checkSubUIDs(data []byte, roles map[uint32]string, lookupName func(uint32) string) error {
+func checkSubUIDs(data []byte, roles map[uint32]string, lookupName func(uint32) (string, error)) error {
 	entries, err := parseSubUID(data)
 	if err != nil {
 		return fmt.Errorf("--uid-role: malformed /etc/subuid: %w", err)
@@ -165,29 +165,26 @@ func checkSubUIDs(data []byte, roles map[uint32]string, lookupName func(uint32) 
 	slices.Sort(uids)
 	for _, uid := range uids {
 		uidStr := strconv.FormatUint(uint64(uid), 10)
-		username := ""
-		if lookupName != nil {
-			username = lookupName(uid)
+		// Without the name, a range listed under it would be missed.
+		username, err := lookupName(uid)
+		if err != nil {
+			return fmt.Errorf("--uid-role: no local account with uid %d, so its /etc/subuid ranges cannot be checked: %w", uid, err)
 		}
 		for _, e := range entries {
 			if e.count == 0 {
 				continue
 			}
-			if e.owner == uidStr || (username != "" && e.owner == username) {
+			if e.owner == uidStr || e.owner == username {
 				last := uint64(e.first) + uint64(e.count) - 1
-				acct := e.owner
-				if username != "" {
-					acct = username
-				}
 				return fmt.Errorf("--uid-role: account %s (uid %d) has a subordinate UID range %d-%d in /etc/subuid; remove it first (usermod --del-subuids %d-%d %s)",
-					acct, uid, e.first, last, e.first, last, acct)
+					username, uid, e.first, last, e.first, last, username)
 			}
 		}
 	}
 	return nil
 }
 
-func checkSubUIDFile(path string, roles map[uint32]string, lookupName func(uint32) string) error {
+func checkSubUIDFile(path string, roles map[uint32]string, lookupName func(uint32) (string, error)) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {

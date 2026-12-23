@@ -36,7 +36,7 @@ Limits:
 - Other relays on the same host (on another port) need the same `--uid-role` setting or a firewall rule blocking the locked account.
 - Accounts not listed in `--uid-role` are not limited.
 - The relay must run in the initial user namespace (under systemd, do not set `PrivateUsers=yes`).
-- Locked accounts must not have `sudo`, `docker`, subordinate UID ranges, or read access to the token directory. The startup check reads `/etc/subuid`; ranges supplied only by NSS (not `/etc/subuid`) are not seen.
+- Locked accounts must not have `sudo`, `docker`, subordinate UID ranges, or read access to the token directory. The startup check reads `/etc/subuid`; ranges supplied only by NSS (not `/etc/subuid`) are not seen. A UID without an entry in `/etc/passwd` is refused.
 
 Rollout note: update the systemd unit so `RestrictAddressFamilies` includes `AF_NETLINK` before enabling `--uid-role`, and create the locked Unix accounts first (unknown accounts are refused at startup).
 
