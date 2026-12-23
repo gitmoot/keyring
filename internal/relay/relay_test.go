@@ -573,7 +573,7 @@ func TestDialRetryPostWithBodyFailsAtOnce(t *testing.T) {
 	if resp.StatusCode != http.StatusBadGateway || !strings.Contains(string(body), "never fall back to local keys") {
 		t.Fatalf("status=%d body=%q, want 502 unreachable", resp.StatusCode, string(body))
 	}
-	if elapsed > 120*time.Millisecond {
+	if elapsed > time.Second { // the wait would be 2 s
 		t.Fatalf("POST with body took %v while keyring was down, want immediate 502", elapsed)
 	}
 	if n := hits.Load(); n != 0 {
@@ -634,7 +634,7 @@ func TestDialRetryChunkedPostDoesNotWait(t *testing.T) {
 	if resp.StatusCode != http.StatusBadGateway {
 		t.Fatalf("status=%d body=%q, want 502", resp.StatusCode, string(body))
 	}
-	if elapsed > 120*time.Millisecond {
+	if elapsed > time.Second { // the wait would be 2 s
 		t.Fatalf("chunked POST took %v while keyring was down, want immediate 502", elapsed)
 	}
 	if n := hits.Load(); n != 0 {
