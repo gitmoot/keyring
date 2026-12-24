@@ -102,16 +102,24 @@ func refusedValues(keys map[string]string, bitfinex map[string]bool) map[string]
 // bitfinex-hmac service its APIKEY:SECRET (its only key), without sending
 // any.
 func (s *snapshot) sendsRefusedKey(svc policy.Service, key string, pool []string) error {
-	if len(s.refusedValues) == 0 || svc.Auth == policy.AuthAESGCMSeal {
+	if (len(s.refusedValues) == 0 && len(s.ccValues) == 0) || svc.Auth == policy.AuthAESGCMSeal {
 		return nil
 	}
 	refused := func(value string) error {
-		err := s.refusedValues[value]
-		if errors.Is(err, policy.ErrBitcoinKeyRefused) && svc.Auth == policy.AuthBitcoinPSBTSign ||
-			errors.Is(err, policy.ErrBitfinexKeyRefused) && svc.Auth == policy.AuthBitfinex {
-			return nil
+		if err := s.refusedValues[value]; err != nil {
+			if errors.Is(err, policy.ErrBitcoinKeyRefused) && svc.Auth == policy.AuthBitcoinPSBTSign ||
+				errors.Is(err, policy.ErrBitfinexKeyRefused) && svc.Auth == policy.AuthBitfinex {
+				return nil
+			}
+			return err
 		}
-		return err
+		if owners := s.ccValues[value]; len(owners) > 0 {
+			if svc.Auth != policy.AuthOAuth2ClientCredentials || svc.ClientCredentials == nil ||
+				len(owners) != 1 || !owners[0].Equal(svc.ClientCredentials) {
+				return policy.ErrClientCredentialsKeyRefused
+			}
+		}
+		return nil
 	}
 	if err := refused(key); err != nil {
 		return err

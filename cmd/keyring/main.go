@@ -69,6 +69,9 @@ const usage = `Usage:
         --r2-account ID --r2-bucket NAME --r2-prefix PREFIX/ --r2-permission object-read-only|object-read-write
         [--r2-ttl 900] [--r2-jurisdiction eu|fedramp] [--note TEXT] [--new TOKENS_DIR]
                                              propose an R2 temporary-credentials service; the owner enters its key
+  keyring request --upstream URL --role NAME --new-service NAME --base URL --auth oauth2-client-credentials
+        --token-url URL --client-id ID [--token-scope SCOPE] [--token-body form|json] [--note TEXT] [--new TOKENS_DIR]
+                                             propose an OAuth client-credentials service; the owner enters its secret
   keyring services --role NAME [--relay http://127.0.0.1:7700] [--search TEXT] [--details] [--json]
                                              list or search the services (name, provider, kind, whether
                                              the role may use them and how; --details adds settings and
@@ -120,10 +123,14 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	var proposal requests.NewService
 	fs.StringVar(&proposal.Name, "new-service", "", "request: propose a new service with this name")
 	fs.StringVar(&proposal.Base, "base", "", "request --new-service: the API's URL, e.g. https://api.example.com/v1")
-	fs.StringVar(&proposal.Auth, "auth", "", "request --new-service: bearer, header, query, bitcoin-psbt-sign or r2-temp-credentials")
+	fs.StringVar(&proposal.Auth, "auth", "", "request --new-service: bearer, header, query, bitcoin-psbt-sign, r2-temp-credentials or oauth2-client-credentials")
 	fs.StringVar(&proposal.Header, "header", "", "request --new-service --auth header: the header carrying the key")
 	fs.StringVar(&proposal.Param, "param", "", "request --new-service --auth query: the query parameter carrying the key")
 	fs.StringVar(&proposal.Scheme, "scheme", "", "request --new-service --auth bearer: a scheme other than Bearer, e.g. Token")
+	tokenURL := fs.String("token-url", "", "request --new-service --auth oauth2-client-credentials: OAuth2 token endpoint URL")
+	clientID := fs.String("client-id", "", "request --new-service --auth oauth2-client-credentials: OAuth2 client ID")
+	tokenScope := fs.String("token-scope", "", "request --new-service --auth oauth2-client-credentials: optional OAuth2 scope")
+	tokenBody := fs.String("token-body", "", "request --new-service --auth oauth2-client-credentials: token request body encoding (form or json, default form)")
 	r2Account := fs.String("r2-account", "", "request --new-service --auth r2-temp-credentials: Cloudflare account ID (32 lowercase hex)")
 	r2Bucket := fs.String("r2-bucket", "", "request --new-service --auth r2-temp-credentials: R2 bucket name")
 	r2Prefix := fs.String("r2-prefix", "", "request --new-service --auth r2-temp-credentials: non-empty key prefix ending in /")
@@ -270,9 +277,14 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 		proposal.Network = *network
 		r2FlagSet := false
+		ccFlagSet := false
 		fs.Visit(func(f *flag.Flag) {
 			if strings.HasPrefix(f.Name, "r2-") {
 				r2FlagSet = true
+			}
+			switch f.Name {
+			case "token-url", "client-id", "token-scope", "token-body":
+				ccFlagSet = true
 			}
 		})
 		if r2FlagSet {
@@ -285,10 +297,18 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				Jurisdiction: *r2Jurisdiction,
 			}
 		}
+		if ccFlagSet {
+			proposal.ClientCredentials = &policy.ClientCredentials{
+				TokenURL: *tokenURL,
+				ClientID: *clientID,
+				Scope:    *tokenScope,
+				Body:     *tokenBody,
+			}
+		}
 		var newService *requests.NewService
 		if proposal != (requests.NewService{}) {
 			if proposal.Name == "" {
-				fmt.Fprintln(stderr, "keyring request: --base, --auth, --header, --param, --scheme, --network and --r2-* describe a --new-service NAME")
+				fmt.Fprintln(stderr, "keyring request: --base, --auth, --header, --param, --scheme, --network, --r2-* and --token-*/--client-id describe a --new-service NAME")
 				return 2
 			}
 			newService = &proposal

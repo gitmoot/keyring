@@ -598,10 +598,15 @@ func (s *Server) deleteOAuthKey(w http.ResponseWriter, r *http.Request, name str
 // APIKEY:SECRET of a bitfinex-hmac service (policy.AccessList.BitfinexValues
 // of keys): it is never sent to an OAuth provider (#235).
 func (s *Server) refuseBitfinex(keys map[string]string, values ...string) error {
-	bitfinex := s.config().BitfinexValues(keys)
+	cfg := s.config()
+	bitfinex := cfg.BitfinexValues(keys)
+	cc := cfg.ClientCredentialsValues(keys)
 	for _, v := range values {
 		if bitfinex[v] {
 			return policy.ErrBitfinexKeyRefused
+		}
+		if len(cc[v]) > 0 {
+			return policy.ErrClientCredentialsKeyRefused
 		}
 	}
 	return nil

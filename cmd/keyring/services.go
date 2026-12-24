@@ -250,6 +250,20 @@ func formatSettings(st *server.ServiceSettings) []string {
 			parts = append(parts, "oauth2.client_id="+st.OAuth2.ClientID)
 		}
 	}
+	if st.ClientCredentials != nil {
+		if st.ClientCredentials.TokenURL != "" {
+			parts = append(parts, "client_credentials.token_url="+st.ClientCredentials.TokenURL)
+		}
+		if st.ClientCredentials.ClientID != "" {
+			parts = append(parts, "client_credentials.client_id="+st.ClientCredentials.ClientID)
+		}
+		if st.ClientCredentials.Scope != "" {
+			parts = append(parts, "client_credentials.scope="+st.ClientCredentials.Scope)
+		}
+		if st.ClientCredentials.Body != "" {
+			parts = append(parts, "client_credentials.body="+st.ClientCredentials.Body)
+		}
+	}
 	if st.R2 != nil {
 		parts = append(parts,
 			"r2.bucket="+st.R2.Bucket,

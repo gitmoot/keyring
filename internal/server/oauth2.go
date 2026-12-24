@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -8,8 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -77,8 +81,18 @@ type oauthEntry struct {
 
 // oauthKey identifies a refresh token and the client it belongs to.
 func oauthKey(cfg policy.OAuth2, refresh, secret string) [sha256.Size]byte {
+	return cacheKey(cfg.TokenURL, cfg.ClientID, refresh, secret)
+}
+
+// clientCredentialsKey identifies an oauth2-client-credentials service's
+// settings and client secret. Domain-separated from oauthKey.
+func clientCredentialsKey(cfg policy.ClientCredentials, secret string) [sha256.Size]byte {
+	return cacheKey("client_credentials", cfg.TokenURL, cfg.ClientID, cfg.Scope, cfg.EffectiveBody(), secret)
+}
+
+func cacheKey(parts ...string) [sha256.Size]byte {
 	h := sha256.New()
-	for _, s := range []string{cfg.TokenURL, cfg.ClientID, refresh, secret} {
+	for _, s := range parts {
 		var n [8]byte
 		binary.BigEndian.PutUint64(n[:], uint64(len(s)))
 		h.Write(n[:])
@@ -87,6 +101,57 @@ func oauthKey(cfg policy.OAuth2, refresh, secret string) [sha256.Size]byte {
 	var k [sha256.Size]byte
 	h.Sum(k[:0])
 	return k
+}
+
+// acquire returns a cached token (with its rotated refresh token if any), a
+// failure still in retry backoff, or claims the single-flight slot for k
+// (returning entry and a done channel to close via finish). Concurrent callers
+// wait for the active fetch or ctx.Done().
+func (c *oauthCache) acquire(ctx context.Context, nowFn func() time.Time, k [sha256.Size]byte, maxAge time.Duration) (token, rotated string, e *oauthEntry, done chan struct{}, err error) {
+	for {
+		c.mu.Lock()
+		if c.entries == nil {
+			c.entries = map[[sha256.Size]byte]*oauthEntry{}
+		}
+		e = c.entries[k]
+		if e == nil {
+			e = &oauthEntry{}
+			c.entries[k] = e
+		}
+		now := nowFn()
+		if e.token != "" && now.Before(e.refreshAt) && (maxAge == 0 || now.Sub(e.mintedAt) < maxAge) {
+			token, rotated = e.token, e.rotatedRefresh
+			c.mu.Unlock()
+			return token, rotated, nil, nil, nil
+		}
+		if wait := e.refreshing; wait != nil {
+			c.mu.Unlock()
+			select {
+			case <-wait:
+				continue
+			case <-ctx.Done():
+				return "", "", nil, nil, ctx.Err()
+			}
+		}
+		if e.err != nil && now.Before(e.retryAt) {
+			err = e.err
+			c.mu.Unlock()
+			return "", "", nil, nil, err
+		}
+		done = make(chan struct{})
+		e.refreshing = done
+		c.mu.Unlock()
+		return "", "", e, done, nil
+	}
+}
+
+// drop forgets token if it is still the cached one for k.
+func (c *oauthCache) drop(k [sha256.Size]byte, token string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e := c.entries[k]; e != nil && e.token == token {
+		e.token = ""
+	}
 }
 
 // oauthSecrets returns the refresh token and client secret of an oauth2
@@ -117,115 +182,121 @@ func (h *Handler) freshAccessToken(ctx context.Context, service string, svc poli
 	cfg := *svc.OAuth2
 	k := oauthKey(cfg, refresh, secret)
 	c := &h.oauth
-	for {
-		c.mu.Lock()
-		if c.entries == nil {
-			c.entries = map[[sha256.Size]byte]*oauthEntry{}
-		}
-		e := c.entries[k]
-		if e == nil {
-			e = &oauthEntry{}
-			c.entries[k] = e
-		}
-		now := h.now()
-		if e.token != "" && now.Before(e.refreshAt) && (maxAge == 0 || now.Sub(e.mintedAt) < maxAge) {
-			token := e.token
-			activeRefresh := refresh
-			if e.rotatedRefresh != "" {
-				activeRefresh = e.rotatedRefresh
-			}
-			c.mu.Unlock()
-			return token, activeRefresh, nil
-		}
-		if wait := e.refreshing; wait != nil {
-			c.mu.Unlock()
-			select {
-			case <-wait:
-				continue
-			case <-ctx.Done():
-				return "", "", ctx.Err()
-			}
-		}
-		if e.err != nil && now.Before(e.retryAt) {
-			err := e.err
-			c.mu.Unlock()
-			return "", "", err
-		}
-		done := make(chan struct{})
-		e.refreshing = done
-		c.mu.Unlock()
-
-		// The refresh outlives a caller that gives up: others may be waiting.
-		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
-		token, newRefresh, lifetime, refreshLifetime, err := h.fetchAccessToken(fetchCtx, cfg, refresh, secret)
-		cancel()
-
-		activeRefresh := refresh
-		if err == nil && newRefresh != "" && service != "" && h.saveRefreshToken != nil {
-			var note string
-			// Saving drops what is known about the replaced token.
-			known := h.oauthNotice(refresh)
-			if saved, saveErr := h.saveRefreshToken(service, svc.Key, cfg, refresh, newRefresh); saveErr != nil {
-				note = "oauth2 rotated refresh token save failed"
-			} else if saved {
-				activeRefresh = newRefresh
-				if refreshLifetime > 0 {
-					h.carryOAuthNotice(known, newRefresh)
-				}
-				note = "oauth2 refresh token rotated"
-			}
-			if note != "" {
-				h.writeAudit(auditRecord{
-					Time:    h.now().UTC().Format(time.RFC3339),
-					Service: service,
-					Key:     svc.Key,
-					Note:    note,
-				})
-			}
-		}
-
-		c.mu.Lock()
-		now = h.now()
-		if err != nil && !isOAuthProviderRejected(err) && e.token != "" && now.Before(e.refreshAt) {
-			// Only asked early: the cached token is still good.
-		} else if err != nil {
-			e.token, e.rotatedRefresh, e.mintedAt, e.err, e.retryAt = "", "", time.Time{}, err, now.Add(oauthRetry)
-		} else {
-			refreshAt := now.Add(lifetime - min(oauthEarly, lifetime/2))
-			e.token, e.rotatedRefresh, e.mintedAt, e.err, e.refreshAt = token, activeRefresh, now, nil, refreshAt
-			if activeRefresh != refresh {
-				nk := oauthKey(cfg, activeRefresh, secret)
-				if c.entries[nk] == nil {
-					c.entries[nk] = &oauthEntry{token: token, mintedAt: now, refreshAt: refreshAt}
-				}
-			}
-		}
-		e.refreshing = nil
-		close(done)
-		c.mu.Unlock()
+	token, rotated, e, done, err := c.acquire(ctx, h.now, k, maxAge)
+	if done == nil {
 		if err != nil {
-			if isOAuthProviderRejected(err) {
-				h.recordOAuthRejected(refresh)
-			}
 			return "", "", err
 		}
-		h.recordOAuthWorks(activeRefresh)
-		if refreshLifetime > 0 {
-			h.RecordOAuthRefreshExpiry(activeRefresh, now.Add(refreshLifetime))
+		activeRefresh := refresh
+		if rotated != "" {
+			activeRefresh = rotated
 		}
 		return token, activeRefresh, nil
 	}
+
+	// The refresh outlives a caller that gives up: others may be waiting.
+	fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	token, newRefresh, lifetime, refreshLifetime, err := h.fetchAccessToken(fetchCtx, cfg, refresh, secret)
+	cancel()
+
+	activeRefresh := refresh
+	if err == nil && newRefresh != "" && service != "" && h.saveRefreshToken != nil {
+		var note string
+		// Saving drops what is known about the replaced token.
+		known := h.oauthNotice(refresh)
+		if saved, saveErr := h.saveRefreshToken(service, svc.Key, cfg, refresh, newRefresh); saveErr != nil {
+			note = "oauth2 rotated refresh token save failed"
+		} else if saved {
+			activeRefresh = newRefresh
+			if refreshLifetime > 0 {
+				h.carryOAuthNotice(known, newRefresh)
+			}
+			note = "oauth2 refresh token rotated"
+		}
+		if note != "" {
+			h.writeAudit(auditRecord{
+				Time:    h.now().UTC().Format(time.RFC3339),
+				Service: service,
+				Key:     svc.Key,
+				Note:    note,
+			})
+		}
+	}
+
+	c.mu.Lock()
+	now := h.now()
+	if err != nil && !isOAuthProviderRejected(err) && e.token != "" && now.Before(e.refreshAt) {
+		// Only asked early: the cached token is still good.
+	} else if err != nil {
+		e.token, e.rotatedRefresh, e.mintedAt, e.err, e.retryAt = "", "", time.Time{}, err, now.Add(oauthRetry)
+	} else {
+		refreshAt := now.Add(lifetime - min(oauthEarly, lifetime/2))
+		e.token, e.rotatedRefresh, e.mintedAt, e.err, e.refreshAt = token, activeRefresh, now, nil, refreshAt
+		if activeRefresh != refresh {
+			nk := oauthKey(cfg, activeRefresh, secret)
+			if c.entries[nk] == nil {
+				c.entries[nk] = &oauthEntry{token: token, mintedAt: now, refreshAt: refreshAt}
+			}
+		}
+	}
+	e.refreshing = nil
+	close(done)
+	c.mu.Unlock()
+	if err != nil {
+		if isOAuthProviderRejected(err) {
+			h.recordOAuthRejected(refresh)
+		}
+		return "", "", err
+	}
+	h.recordOAuthWorks(activeRefresh)
+	if refreshLifetime > 0 {
+		h.RecordOAuthRefreshExpiry(activeRefresh, now.Add(refreshLifetime))
+	}
+	return token, activeRefresh, nil
+}
+
+// clientCredentialsToken returns a cached or freshly minted bearer token for
+// an oauth2-client-credentials service, sharing oauthCache's single-flight,
+// renewal, and failure-backoff logic. Tokens stay in memory only.
+func (h *Handler) clientCredentialsToken(ctx context.Context, cfg policy.ClientCredentials, secret string) (string, error) {
+	k := clientCredentialsKey(cfg, secret)
+	c := &h.oauth
+	token, _, e, done, err := c.acquire(ctx, h.now, k, 0)
+	if done == nil {
+		return token, err
+	}
+
+	fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), oauthTimeout)
+	token, lifetime, err := h.fetchClientCredentialsToken(fetchCtx, cfg, secret)
+	cancel()
+
+	c.mu.Lock()
+	now := h.now()
+	if err != nil {
+		e.token, e.rotatedRefresh, e.mintedAt, e.err, e.retryAt = "", "", time.Time{}, err, now.Add(oauthRetry)
+	} else {
+		refreshAt := now.Add(lifetime - min(oauthEarly, lifetime/2))
+		e.token, e.rotatedRefresh, e.mintedAt, e.err, e.refreshAt = token, "", now, nil, refreshAt
+	}
+	e.refreshing = nil
+	close(done)
+	c.mu.Unlock()
+	if err != nil {
+		return "", err
+	}
+	return token, nil
 }
 
 // dropAccessToken forgets token if it is still the cached one for the
 // service, so the next call mints a new one (the upstream refused it).
 func (h *Handler) dropAccessToken(svc policy.Service, refresh, secret, token string) {
-	k := oauthKey(*svc.OAuth2, refresh, secret)
-	h.oauth.mu.Lock()
-	defer h.oauth.mu.Unlock()
-	if e := h.oauth.entries[k]; e != nil && e.token == token {
-		e.token = ""
-	}
+	h.oauth.drop(oauthKey(*svc.OAuth2, refresh, secret), token)
+}
+
+// dropClientCredentialsToken forgets token if it is still the cached one for
+// the client-credentials service, so the next call mints a new one.
+func (h *Handler) dropClientCredentialsToken(cfg policy.ClientCredentials, secret, token string) {
+	h.oauth.drop(clientCredentialsKey(cfg, secret), token)
 }
 
 // retainOAuth forgets the tokens of refresh tokens and clients no longer in
@@ -236,6 +307,9 @@ func (h *Handler) retainOAuth(config *policy.Config, keys map[string]string) {
 		if svc.Auth == policy.AuthOAuth2 {
 			refresh, secret := oauthSecrets(svc, keys)
 			keep[oauthKey(*svc.OAuth2, refresh, secret)] = true
+		}
+		if svc.Auth == policy.AuthOAuth2ClientCredentials && svc.ClientCredentials != nil {
+			keep[clientCredentialsKey(*svc.ClientCredentials, keys[svc.Key])] = true
 		}
 	}
 	// Additional slots use the same Workspace client with their own sealed key.
@@ -259,17 +333,26 @@ func (h *Handler) retainOAuth(config *policy.Config, keys map[string]string) {
 	}
 }
 
-// OAuthFailure returns the last refresh failure and whether the provider
+// OAuthFailure returns the last failure to get an access token (a refresh, or
+// a client-credentials exchange) and whether the provider
 // rejected the credential or client. Values in use now are checked, so a
 // replaced token starts clean. Neither result contains credential material.
 func (h *Handler) OAuthFailure(keyName string) (message string, reconnect bool) {
 	snap := h.snap.Load()
 	for _, svc := range snap.config.Services {
-		if svc.Auth != policy.AuthOAuth2 || svc.Key != keyName {
+		if svc.Key != keyName {
 			continue
 		}
-		refresh, secret := oauthSecrets(svc, snap.keys)
-		k := oauthKey(*svc.OAuth2, refresh, secret)
+		var k [sha256.Size]byte
+		switch {
+		case svc.Auth == policy.AuthOAuth2:
+			refresh, secret := oauthSecrets(svc, snap.keys)
+			k = oauthKey(*svc.OAuth2, refresh, secret)
+		case svc.Auth == policy.AuthOAuth2ClientCredentials && svc.ClientCredentials != nil:
+			k = clientCredentialsKey(*svc.ClientCredentials, snap.keys[svc.Key])
+		default:
+			continue
+		}
 		h.oauth.mu.Lock()
 		e := h.oauth.entries[k]
 		var msg string
@@ -411,4 +494,218 @@ func (h *Handler) fetchAccessToken(ctx context.Context, cfg policy.OAuth2, refre
 		rotated = body.RefreshToken
 	}
 	return body.AccessToken, rotated, lifetime, refreshLifetime, nil
+}
+
+// fetchClientCredentialsToken exchanges ClientID and secret at cfg.TokenURL
+// (RFC 6749 section 4.4, grant_type=client_credentials) for a short-lived
+// bearer token. Any refresh_token in the answer is ignored. Error messages
+// never include the secret, the token, or the provider's free text.
+func (h *Handler) fetchClientCredentialsToken(ctx context.Context, cfg policy.ClientCredentials, secret string) (string, time.Duration, error) {
+	fail := func(rejected bool, msg string) (string, time.Duration, error) {
+		return "", 0, &oauthError{rejected: rejected, msg: msg}
+	}
+	if secret == "" {
+		return fail(true, "oauth2-client-credentials token fetch failed: no client secret stored")
+	}
+	if err := policy.RefuseStoredKeys(secret); err != nil {
+		return fail(true, "oauth2-client-credentials token fetch failed: "+err.Error())
+	}
+	var reqBody io.Reader
+	var contentType string
+	if cfg.EffectiveBody() == "json" {
+		payload := struct {
+			GrantType    string `json:"grant_type"`
+			ClientID     string `json:"client_id"`
+			ClientSecret string `json:"client_secret"`
+			Scope        string `json:"scope,omitempty"`
+		}{
+			GrantType:    "client_credentials",
+			ClientID:     cfg.ClientID,
+			ClientSecret: secret,
+			Scope:        cfg.Scope,
+		}
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return fail(false, "oauth2-client-credentials token fetch failed: could not build request")
+		}
+		reqBody = bytes.NewReader(raw)
+		contentType = "application/json"
+	} else {
+		form := url.Values{
+			"grant_type":    {"client_credentials"},
+			"client_id":     {cfg.ClientID},
+			"client_secret": {secret},
+		}
+		if cfg.Scope != "" {
+			form.Set("scope", cfg.Scope)
+		}
+		reqBody = strings.NewReader(form.Encode())
+		contentType = "application/x-www-form-urlencoded"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.TokenURL, reqBody)
+	if err != nil {
+		return fail(false, "oauth2-client-credentials token fetch failed: bad token endpoint")
+	}
+	req.Header.Set("Content-Type", contentType)
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "keyring")
+	resp, err := h.client.Do(req)
+	if err != nil {
+		return fail(false, "oauth2-client-credentials token fetch failed: token endpoint unreachable")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return "", 0, &oauthError{
+			rejected:         true,
+			providerRejected: true,
+			msg:              "client ID or secret refused by the provider",
+		}
+	}
+	// The RFC says 200; some providers answer a POST with 201.
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+		return fail(false, fmt.Sprintf("oauth2-client-credentials token fetch failed: token endpoint answered %d", resp.StatusCode))
+	}
+	var body struct {
+		AccessToken string          `json:"access_token"`
+		TokenType   string          `json:"token_type"`
+		ExpiresIn   json.RawMessage `json:"expires_in"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&body); err != nil {
+		return fail(false, "oauth2-client-credentials token fetch failed: token endpoint sent invalid JSON")
+	}
+	if body.TokenType != "" && !strings.EqualFold(body.TokenType, "bearer") {
+		return fail(false, "oauth2-client-credentials token fetch failed: token endpoint sent a token that is not a bearer token")
+	}
+	if !policy.UsableOAuthToken(body.AccessToken) {
+		return fail(false, "oauth2-client-credentials token fetch failed: token endpoint sent no usable access token")
+	}
+	lifetime := oauthNoExpiry
+	if len(body.ExpiresIn) > 0 && string(body.ExpiresIn) != "null" {
+		seconds, err := strconv.ParseInt(strings.Trim(string(body.ExpiresIn), `"`), 10, 64)
+		if err != nil || seconds <= 0 || seconds > 366*24*3600 {
+			return fail(false, "oauth2-client-credentials token fetch failed: token endpoint sent an invalid expires_in")
+		}
+		lifetime = time.Duration(seconds) * time.Second
+	}
+	return body.AccessToken, lifetime, nil
+}
+
+var errTokenEndpoint = errors.New("the token endpoint cannot be called through the proxy")
+
+// isTokenEndpoint reports whether outbound would reach tokenURL, failing
+// closed (returning true) whenever either URL cannot be compared safely.
+// Host is compared case-insensitively with trailing dot stripped, IP addresses
+// normalized, and default ports (80/443) resolved. Path is compared after
+// repeated percent-decoding, backslash-to-slash, matrix-parameter stripping,
+// trailing dot/space trimming on non-dot segments, dot-segment resolution,
+// duplicate/trailing slash collapsing, and lowercasing.
+func isTokenEndpoint(outbound *url.URL, tokenURL string) bool {
+	if outbound == nil || tokenURL == "" {
+		return true
+	}
+	tu, err := url.Parse(tokenURL)
+	if err != nil {
+		return true
+	}
+	oScheme, oHost, oPort, ok1 := canonicalOrigin(outbound)
+	tScheme, tHost, tPort, ok2 := canonicalOrigin(tu)
+	if !ok1 || !ok2 {
+		return true
+	}
+	if oScheme != tScheme || oHost != tHost || oPort != tPort {
+		return false
+	}
+	oPath, ok1 := canonicalEndpointPath(outbound)
+	tPath, ok2 := canonicalEndpointPath(tu)
+	if !ok1 || !ok2 {
+		return true
+	}
+	return oPath == tPath
+}
+
+func canonicalOrigin(u *url.URL) (scheme, host, port string, ok bool) {
+	if u == nil || u.Host == "" {
+		return "", "", "", false
+	}
+	scheme = strings.ToLower(u.Scheme)
+	if scheme != "https" && scheme != "http" {
+		return "", "", "", false
+	}
+	rawHost := u.Host
+	if strings.HasPrefix(rawHost, "[") {
+		if h, p, err := net.SplitHostPort(rawHost); err == nil {
+			host, port = h, p
+		} else if strings.HasSuffix(rawHost, "]") {
+			host = rawHost[1 : len(rawHost)-1]
+		} else {
+			return "", "", "", false
+		}
+	} else if strings.Contains(rawHost, ":") {
+		h, p, err := net.SplitHostPort(rawHost)
+		if err != nil {
+			return "", "", "", false
+		}
+		host, port = h, p
+	} else {
+		host = rawHost
+	}
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if host == "" {
+		return "", "", "", false
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if addr.Zone() != "" {
+			return "", "", "", false
+		}
+		host = addr.Unmap().String()
+	}
+	if port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return "", "", "", false
+		}
+		port = strconv.Itoa(n)
+	} else if scheme == "https" {
+		port = "443"
+	} else {
+		port = "80"
+	}
+	return scheme, host, port, true
+}
+
+func canonicalEndpointPath(u *url.URL) (string, bool) {
+	p := u.RawPath
+	if p == "" {
+		p = u.EscapedPath()
+	}
+	for i := 0; ; i++ {
+		decoded, err := url.PathUnescape(p)
+		if err != nil {
+			if i == 0 {
+				return "", false
+			}
+			break // a literal percent sign ("100%25"): nothing left to decode
+		}
+		if decoded == p {
+			break
+		}
+		if i == 8 {
+			return "", false
+		}
+		p = decoded
+	}
+	for i := range len(p) {
+		if p[i] < 0x20 || p[i] == 0x7f {
+			return "", false
+		}
+	}
+	segments := strings.Split(strings.ReplaceAll(strings.ToLower(p), `\`, "/"), "/")
+	for i, s := range segments {
+		s, _, _ = strings.Cut(s, ";")
+		if s != "." && s != ".." {
+			s = strings.TrimRight(s, ". ")
+		}
+		segments[i] = s
+	}
+	return path.Clean("/" + strings.Join(segments, "/")), true
 }

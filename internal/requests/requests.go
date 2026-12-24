@@ -87,14 +87,15 @@ type Request struct {
 // among a shared key's services, so an agent's path would not reliably test
 // this one; the owner sets it on the service page.
 type NewService struct {
-	Name    string     `json:"name"`
-	Base    string     `json:"base,omitempty"`
-	Auth    string     `json:"auth"`
-	Header  string     `json:"header,omitempty"`
-	Param   string     `json:"param,omitempty"`
-	Scheme  string     `json:"scheme,omitempty"`
-	Network string     `json:"network,omitempty"`
-	R2      *r2.Config `json:"r2,omitempty"`
+	Name              string                    `json:"name"`
+	Base              string                    `json:"base,omitempty"`
+	Auth              string                    `json:"auth"`
+	Header            string                    `json:"header,omitempty"`
+	Param             string                    `json:"param,omitempty"`
+	Scheme            string                    `json:"scheme,omitempty"`
+	Network           string                    `json:"network,omitempty"`
+	R2                *r2.Config                `json:"r2,omitempty"`
+	ClientCredentials *policy.ClientCredentials `json:"client_credentials,omitempty"`
 }
 
 // IsBitcoin reports whether this proposes a test-network Bitcoin signing service.
@@ -102,6 +103,26 @@ func (n NewService) IsBitcoin() bool { return n.Auth == policy.AuthBitcoinPSBTSi
 
 // IsR2 reports whether this proposes a Cloudflare R2 temporary-credentials service.
 func (n NewService) IsR2() bool { return n.Auth == policy.AuthR2TempCredentials }
+
+// IsClientCredentials reports whether this proposes an oauth2-client-credentials service.
+func (n NewService) IsClientCredentials() bool { return n.Auth == policy.AuthOAuth2ClientCredentials }
+
+// TokenURLDifferentHost reports whether this client-credentials proposal sends
+// the client secret to a different host than the API base URL.
+func (n NewService) TokenURLDifferentHost() bool {
+	if !n.IsClientCredentials() || n.ClientCredentials == nil {
+		return false
+	}
+	return n.ClientCredentials.DifferentHost(n.Base)
+}
+
+// ClientCredentialsBodyLabel returns the token request encoding in plain English.
+func (n NewService) ClientCredentialsBodyLabel() string {
+	if n.ClientCredentials != nil && n.ClientCredentials.EffectiveBody() == "json" {
+		return "JSON"
+	}
+	return "form"
+}
 
 // NetworkLabel is the capitalised test-network name for the approval card.
 func (n NewService) NetworkLabel() string {
@@ -162,11 +183,17 @@ func (n NewService) Check() error {
 	if !n.IsR2() && n.R2 != nil {
 		return fmt.Errorf("service %s: r2 settings are only used with auth r2-temp-credentials", n.Name)
 	}
+	if !n.IsClientCredentials() && n.ClientCredentials != nil {
+		return fmt.Errorf("service %s: client_credentials settings are only used with auth oauth2-client-credentials", n.Name)
+	}
 	if n.IsBitcoin() && (n.Base != "" || n.Header != "" || n.Param != "" || n.Scheme != "") {
 		return fmt.Errorf("service %s: bitcoin-psbt-sign does not take base, header, param or scheme", n.Name)
 	}
 	if n.IsR2() && (n.Base != "" || n.Header != "" || n.Param != "" || n.Scheme != "" || n.Network != "") {
 		return fmt.Errorf("service %s: r2-temp-credentials does not take base, header, param, scheme or network", n.Name)
+	}
+	if n.IsClientCredentials() && (n.Header != "" || n.Param != "" || n.Scheme != "" || n.Network != "" || n.R2 != nil) {
+		return fmt.Errorf("service %s: oauth2-client-credentials does not take header, param, scheme, network or r2", n.Name)
 	}
 	return policy.CheckProposedService(n.Name, n.Service(""))
 }
@@ -193,6 +220,19 @@ func (n NewService) Service(key string) policy.Service {
 			Key:  key,
 			Auth: n.Auth,
 			R2:   r2Copy,
+		}
+	}
+	if n.IsClientCredentials() {
+		var ccCopy *policy.ClientCredentials
+		if n.ClientCredentials != nil {
+			c := *n.ClientCredentials
+			ccCopy = &c
+		}
+		return policy.Service{
+			Base:              n.Base,
+			Key:               key,
+			Auth:              n.Auth,
+			ClientCredentials: ccCopy,
 		}
 	}
 	return policy.Service{Base: n.Base, Key: key, Auth: n.Auth, Header: n.Header, Param: n.Param, Scheme: n.Scheme}
@@ -398,5 +438,6 @@ func sameNewService(a, b *NewService) bool {
 		a.Param == b.Param &&
 		a.Scheme == b.Scheme &&
 		a.Network == b.Network &&
-		(a.R2 == b.R2 || (a.R2 != nil && b.R2 != nil && *a.R2 == *b.R2))
+		(a.R2 == b.R2 || (a.R2 != nil && b.R2 != nil && *a.R2 == *b.R2)) &&
+		a.ClientCredentials.Equal(b.ClientCredentials)
 }

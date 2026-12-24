@@ -27,30 +27,32 @@ import (
 // {service} is replaced by the service named in ?service=, {value} by the
 // store name in ?value=.
 var keyEditErrors = map[string]string{
-	"name":                 "The new name must be letters, digits and _, not starting with a digit.",
-	"name-taken":           "A key with that name exists already. Pick another name.",
-	"value-name":           "Name the value with lowercase letters, digits or _ (at most 32), or leave the name empty.",
-	"value-taken":          "This key has a value with that name already. Pick another name.",
-	"value-unknown":        "This key has no value with that name.",
-	"value-plain":          "This key has one value without a name. Add a second value to give both numbers.",
-	"value-only":           "This is the key's only value. To remove it, use Delete below.",
-	"value-used":           "{service} sends this value. Change or remove that service first, then remove the value.",
-	"bitcoin-key":          "{service} would use {value}, which is a Bitcoin key: it can only be used by a Bitcoin signing service. Nothing was saved.",
-	"bitcoin-incompatible": "{service} cannot sign with this new key (check network and key kind: extended key vs WIF, and mainnet/test-network separation). Nothing was saved.",
-	"seed-phrase":          "That looks like a Bitcoin seed phrase: add it under Add key with its Bitcoin network selected instead. Nothing was saved.",
-	"seed-word":            "not a valid seed phrase (word {word} unknown)",
-	"seed-derive":          "could not derive master key from seed phrase",
-	"label":                fmt.Sprintf("A label is at most %d characters, on one line.", maxLabel),
-	"too-many":             fmt.Sprintf("A key has at most %d values. Remove one first.", maxParts),
-	"seal-key":             "{service} would use {value}, which is a seal key: only its seal service uses it. Nothing was saved.",
-	"not-seal-key":         "{service} is a seal service: its key holds only seal keys the keyring generated, and {value} would not be one. Use Rotate on the service's page for a new seal key. Nothing was saved.",
-	"bitfinex-key":         "{service} would use {value}, which holds the APIKEY:SECRET of a Bitfinex service: only bitfinex-hmac services use it. Nothing was saved.",
-	"bitfinex-notice":      "The signature notice token {value} would hold the APIKEY:SECRET of a Bitfinex service, and a notice would send it. Nothing was saved.",
-	"seal-pasted":          "A seal key is never typed or pasted: the keyring generates seal keys (create a seal service, or use Rotate on its page). Nothing was saved.",
-	"seal-rename":          "Seal keys and their values keep their names: every ciphertext names its value (key_id). Nothing was saved.",
-	"seal-edit":            "This key holds seal keys: the keyring generates them, so its values are never added or replaced here. Use Rotate on its seal service's page for a new seal key. Nothing was saved.",
-	"seal-remove-confirm":  "Removing a seal value makes every ciphertext under it unreadable: rewrap them first, then tick the box to confirm. Nothing was removed.",
-	"seal-delete-confirm":  "This key holds seal keys: deleting it makes every ciphertext under them unreadable. Tick the box to confirm. Nothing was deleted.",
+	"name":                      "The new name must be letters, digits and _, not starting with a digit.",
+	"name-taken":                "A key with that name exists already. Pick another name.",
+	"value-name":                "Name the value with lowercase letters, digits or _ (at most 32), or leave the name empty.",
+	"value-taken":               "This key has a value with that name already. Pick another name.",
+	"value-unknown":             "This key has no value with that name.",
+	"value-plain":               "This key has one value without a name. Add a second value to give both numbers.",
+	"value-only":                "This is the key's only value. To remove it, use Delete below.",
+	"value-used":                "{service} sends this value. Change or remove that service first, then remove the value.",
+	"bitcoin-key":               "{service} would use {value}, which is a Bitcoin key: it can only be used by a Bitcoin signing service. Nothing was saved.",
+	"bitcoin-incompatible":      "{service} cannot sign with this new key (check network and key kind: extended key vs WIF, and mainnet/test-network separation). Nothing was saved.",
+	"seed-phrase":               "That looks like a Bitcoin seed phrase: add it under Add key with its Bitcoin network selected instead. Nothing was saved.",
+	"seed-word":                 "not a valid seed phrase (word {word} unknown)",
+	"seed-derive":               "could not derive master key from seed phrase",
+	"label":                     fmt.Sprintf("A label is at most %d characters, on one line.", maxLabel),
+	"too-many":                  fmt.Sprintf("A key has at most %d values. Remove one first.", maxParts),
+	"seal-key":                  "{service} would use {value}, which is a seal key: only its seal service uses it. Nothing was saved.",
+	"not-seal-key":              "{service} is a seal service: its key holds only seal keys the keyring generated, and {value} would not be one. Use Rotate on the service's page for a new seal key. Nothing was saved.",
+	"bitfinex-key":              "{service} would use {value}, which holds the APIKEY:SECRET of a Bitfinex service: only bitfinex-hmac services use it. Nothing was saved.",
+	"bitfinex-notice":           "The signature notice token {value} would hold the APIKEY:SECRET of a Bitfinex service, and a notice would send it. Nothing was saved.",
+	"client-credentials":        "{service} would use {value}, which holds the client secret of an OAuth client-credentials service: only services of that kind with the same settings use it. Nothing was saved.",
+	"client-credentials-notice": "The signature notice token {value} would hold the client secret of an OAuth client-credentials service, and a notice would send it. Nothing was saved.",
+	"seal-pasted":               "A seal key is never typed or pasted: the keyring generates seal keys (create a seal service, or use Rotate on its page). Nothing was saved.",
+	"seal-rename":               "Seal keys and their values keep their names: every ciphertext names its value (key_id). Nothing was saved.",
+	"seal-edit":                 "This key holds seal keys: the keyring generates them, so its values are never added or replaced here. Use Rotate on its seal service's page for a new seal key. Nothing was saved.",
+	"seal-remove-confirm":       "Removing a seal value makes every ciphertext under it unreadable: rewrap them first, then tick the box to confirm. Nothing was removed.",
+	"seal-delete-confirm":       "This key holds seal keys: deleting it makes every ciphertext under them unreadable. Tick the box to confirm. Nothing was deleted.",
 }
 
 // bitcoinErrorCodes maps each sentinel error from internal/bitcoin to its
@@ -159,6 +161,11 @@ func refusedStoredKey(w http.ResponseWriter, r *http.Request, name string, err e
 		code = "bitfinex-key"
 		if refused.Notice {
 			code = "bitfinex-notice"
+		}
+	case policy.KeyUseClientCredentials:
+		code = "client-credentials"
+		if refused.Notice {
+			code = "client-credentials-notice"
 		}
 	}
 	http.Redirect(w, r, "/keys/"+name+"?"+url.Values{"error": {code}, "service": {refused.Service}, "value": {refused.Key}}.Encode(), http.StatusSeeOther)

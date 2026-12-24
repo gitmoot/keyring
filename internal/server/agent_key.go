@@ -97,11 +97,11 @@ func agentCanStoreKey(cfg *policy.Config, keys map[string]string, roleName strin
 	}
 	res.Key = svc.Key
 
-	// Only plain bearer, header, query, or r2-temp-credentials services with a
-	// single primary key (no extra_headers; policy.Service.validate already
-	// guarantees a valid non-empty Key, empty GoogleAccount, and nil OAuth2
-	// for these auth kinds).
-	if svc.Auth != policy.AuthBearer && svc.Auth != policy.AuthHeader && svc.Auth != policy.AuthQuery && svc.Auth != policy.AuthR2TempCredentials {
+	// Only plain bearer, header, query, oauth2-client-credentials, or
+	// r2-temp-credentials services with a single primary key (no extra_headers;
+	// policy.Service.validate already guarantees a valid non-empty Key, empty
+	// GoogleAccount, and nil OAuth2 for these auth kinds).
+	if svc.Auth != policy.AuthBearer && svc.Auth != policy.AuthHeader && svc.Auth != policy.AuthQuery && svc.Auth != policy.AuthR2TempCredentials && svc.Auth != policy.AuthOAuth2ClientCredentials {
 		return res, &AgentKeyRefusal{Status: http.StatusForbidden, Note: "this service does not accept an agent-supplied key; the owner must add it"}
 	}
 	if len(svc.ExtraHeaders) > 0 {

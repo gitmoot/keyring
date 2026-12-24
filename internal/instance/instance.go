@@ -668,6 +668,11 @@ func (in *Instance) status(w http.ResponseWriter, _ *http.Request) {
 			if rejected {
 				reconnect[name] = true
 			}
+		} else if svc.Auth == policy.AuthOAuth2ClientCredentials {
+			// Its secret is replaced, not signed in again: no reconnect.
+			if why, _ := in.proxy.OAuthFailure(svc.Key); why != "" {
+				failing[name] = why
+			}
 		} else if svc.Auth == policy.AuthGcloud || svc.Auth == policy.AuthGcloudLogin {
 			google := in.proxy.GoogleStatus(svc.GoogleAccount)
 			if in.google != nil {
