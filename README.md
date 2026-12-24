@@ -135,6 +135,7 @@ Next: [turn on the dashboard](docs/dashboard.md), [install on a Mac](deploy/mac/
 | [Dashboard](docs/dashboard.md) | Web UI, safety rules, Activity page, access requests |
 | [Projects](docs/projects.md) | Group, pause and expire a client's services |
 | [OAuth](docs/oauth.md) | Refresh tokens, Gmail and other providers |
+| [OAuth client credentials](docs/client-credentials.md) | Short-lived bearer tokens minted from a client ID and secret |
 | [Google via gcloud](docs/google-gcloud.md) | Personal and business Google accounts, renewal and recovery |
 | [Consent links](docs/consent-links.md) | One-time links for a person to connect their account |
 | [Apple](docs/apple.md) | Apple Ads, App Store Connect, Sign in with Apple, APNs |

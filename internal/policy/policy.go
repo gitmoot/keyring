@@ -61,6 +61,10 @@ const (
 	// AuthOAuth2 sends Authorization: Bearer <access token>, minted from the
 	// refresh token stored under Key; the refresh token never goes upstream.
 	AuthOAuth2 = "oauth2"
+	// AuthOAuth2ClientCredentials sends Authorization: Bearer <access token>,
+	// minted via grant_type=client_credentials from ClientCredentials and the
+	// client secret stored under Key; the secret never goes upstream (#306).
+	AuthOAuth2ClientCredentials = "oauth2-client-credentials"
 	// AuthGcloud mints a Google token using a root-configured account.
 	AuthGcloud = "gcloud"
 	// AuthGcloudLogin is the container's consent-only Drive connection.
@@ -474,6 +478,10 @@ type Service struct {
 	// OAuth2 tells an oauth2 service how to turn its stored refresh token
 	// into access tokens.
 	OAuth2 *OAuth2 `json:"oauth2,omitempty"`
+	// ClientCredentials tells an oauth2-client-credentials service how to
+	// exchange its client_id and stored client secret for short-lived bearer
+	// tokens (#306).
+	ClientCredentials *ClientCredentials `json:"client_credentials,omitempty"`
 	// EgressProxy configures an egress-proxy service.
 	EgressProxy *EgressProxy `json:"egress_proxy,omitempty"`
 	// Minisign restricts what a minisign-sign service signs.
@@ -668,6 +676,11 @@ var ErrSealKeyRefused = errors.New("seal key refused")
 // (#235): Bitfinex services sign with it, and nothing ever sends it.
 var ErrBitfinexKeyRefused = errors.New("bitfinex key refused")
 
+// ErrClientCredentialsKeyRefused refuses to send the stored value of an
+// oauth2-client-credentials service's client secret from a service of another
+// kind or with different client_credentials settings (#306).
+var ErrClientCredentialsKeyRefused = errors.New("oauth2-client-credentials secret refused")
+
 // BitfinexValues are the stored values of the keys of the bitfinex-hmac
 // services of a, which only bitfinex-hmac services may use (StoredKeyUses,
 // ErrBitfinexKeyRefused); nil when there are none. Unlike a Bitcoin or seal
@@ -680,6 +693,29 @@ func (a AccessList) BitfinexValues(keys map[string]string) map[string]bool {
 				values = map[string]bool{}
 			}
 			values[v] = true
+		}
+	}
+	return values
+}
+
+// ClientCredentialsValues maps each non-empty stored secret value of an
+// oauth2-client-credentials service of a to the ClientCredentials settings
+// that use it (nil when there are none). Only oauth2-client-credentials
+// services with equal settings may use such a value (#306).
+func (a AccessList) ClientCredentialsValues(keys map[string]string) map[string][]*ClientCredentials {
+	var values map[string][]*ClientCredentials
+	for _, name := range slices.Sorted(maps.Keys(a.Services)) {
+		svc := a.Services[name]
+		if svc.Auth != AuthOAuth2ClientCredentials || svc.ClientCredentials == nil {
+			continue
+		}
+		if v := keys[svc.Key]; v != "" {
+			if values == nil {
+				values = map[string][]*ClientCredentials{}
+			}
+			if !slices.ContainsFunc(values[v], func(c *ClientCredentials) bool { return c.Equal(svc.ClientCredentials) }) {
+				values[v] = append(values[v], svc.ClientCredentials)
+			}
 		}
 	}
 	return values
@@ -718,6 +754,10 @@ const (
 	// KeyUseBitfinex: a service other than a bitfinex-hmac one would use
 	// the value of a bitfinex-hmac service's key (#235).
 	KeyUseBitfinex = "bitfinex"
+	// KeyUseClientCredentials: a service of another kind, or with different
+	// client_credentials settings, would use the value of an
+	// oauth2-client-credentials service's secret (#306).
+	KeyUseClientCredentials = "client-credentials"
 )
 
 // StoredKeyError refuses settings in which a service other than a Bitcoin
@@ -738,6 +778,9 @@ type StoredKeyError struct {
 
 func (e *StoredKeyError) Error() string {
 	if e.Notice {
+		if e.Kind == KeyUseClientCredentials {
+			return fmt.Sprintf("notify: the notice token %s holds the client secret of an oauth2-client-credentials service; a notice would send it", e.Key)
+		}
 		return fmt.Sprintf("notify: the notice token %s holds the APIKEY:SECRET of a bitfinex-hmac service; a notice would send it, and only bitfinex-hmac services may use it", e.Key)
 	}
 	who := "service " + e.Service
@@ -751,6 +794,8 @@ func (e *StoredKeyError) Error() string {
 		return fmt.Sprintf("%s: %s is not a seal key the keyring generated under a number (KEY.1, KEY.2, ...); a seal service's key holds only those (rotate on its page for a new one)", who, e.Key)
 	case KeyUseBitfinex:
 		return fmt.Sprintf("%s: %s holds the APIKEY:SECRET of a bitfinex-hmac service; it can only be used by bitfinex-hmac services", who, e.Key)
+	case KeyUseClientCredentials:
+		return fmt.Sprintf("%s: %s holds the client secret of an oauth2-client-credentials service; it can only be used by oauth2-client-credentials services with the same client_credentials settings", who, e.Key)
 	}
 	return fmt.Sprintf("%s: %s is a Bitcoin key; it can only be used by a Bitcoin signing service", who, e.Key)
 }
@@ -807,8 +852,9 @@ func AddedStoredKeyUse(uses []StoredKeyError, keys map[string]string, kept []Sto
 // token notifyToken ("" without notify) when it holds such a Bitfinex
 // value (noticeTokenUse).
 func (a AccessList) StoredKeyUses(keys map[string]string, notifyToken string) []StoredKeyError {
-	var found, sealed, bitfinex []string
+	var found, sealed, bitfinex, ccKeys []string
 	bitfinexValues := a.BitfinexValues(keys)
+	ccValues := a.ClientCredentialsValues(keys)
 	for name, value := range keys {
 		if bitcoin.IsKey(value) {
 			found = append(found, name)
@@ -819,10 +865,14 @@ func (a AccessList) StoredKeyUses(keys map[string]string, notifyToken string) []
 		if bitfinexValues[value] {
 			bitfinex = append(bitfinex, name)
 		}
+		if len(ccValues[value]) > 0 {
+			ccKeys = append(ccKeys, name)
+		}
 	}
 	slices.Sort(found)
 	slices.Sort(sealed)
 	slices.Sort(bitfinex)
+	slices.Sort(ccKeys)
 	var uses []StoredKeyError
 	for _, name := range slices.Sorted(maps.Keys(a.Services)) {
 		svc := a.Services[name]
@@ -848,9 +898,24 @@ func (a AccessList) StoredKeyUses(keys map[string]string, notifyToken string) []
 		if svc.Auth != AuthBitfinex {
 			add(bitfinex, KeyUseBitfinex)
 		}
+		for _, key := range ccKeys {
+			base, _ := store.SplitPart(key)
+			if !slices.Contains(names, key) && !(svc.KeyPool && base == svc.Key) {
+				continue
+			}
+			owners := ccValues[keys[key]]
+			compatible := svc.Auth == AuthOAuth2ClientCredentials && svc.ClientCredentials != nil &&
+				len(owners) == 1 && owners[0].Equal(svc.ClientCredentials)
+			if !compatible {
+				uses = append(uses, StoredKeyError{Service: name, Key: key, Kind: KeyUseClientCredentials})
+			}
+		}
 	}
 	if u := noticeTokenUse(bitfinexValues, keys, notifyToken); u != nil {
 		uses = append(uses, *u)
+	}
+	if notifyToken != "" && len(ccValues[keys[notifyToken]]) > 0 {
+		uses = append(uses, StoredKeyError{Notice: true, Key: notifyToken, Kind: KeyUseClientCredentials})
 	}
 	return uses
 }
@@ -881,7 +946,38 @@ func (a AccessList) RefuseNoticeToken(keys map[string]string, notifyToken string
 	if u := noticeTokenUse(also, keys, notifyToken); u != nil {
 		return u
 	}
+	if notifyToken != "" && len(a.ClientCredentialsValues(keys)[keys[notifyToken]]) > 0 {
+		return &StoredKeyError{Notice: true, Key: notifyToken, Kind: KeyUseClientCredentials}
+	}
 	return nil
+}
+
+// ClientCredentials configures an oauth2-client-credentials service (#306):
+// the keyring exchanges ClientID and the stored client secret at TokenURL
+// (grant_type=client_credentials) for a short-lived bearer token.
+type ClientCredentials struct {
+	TokenURL string `json:"token_url"`
+	ClientID string `json:"client_id"`
+	Scope    string `json:"scope,omitempty"`
+	// Body selects the token request encoding: "form" (default) or "json".
+	Body string `json:"body,omitempty"`
+}
+
+// EffectiveBody returns "form" when Body is empty, or Body otherwise.
+func (c *ClientCredentials) EffectiveBody() string {
+	if c == nil || c.Body == "" {
+		return "form"
+	}
+	return c.Body
+}
+
+// Equal reports whether c and p are equivalent client-credentials settings.
+func (c *ClientCredentials) Equal(p *ClientCredentials) bool {
+	if c == nil || p == nil {
+		return c == p
+	}
+	return c.TokenURL == p.TokenURL && c.ClientID == p.ClientID && c.Scope == p.Scope &&
+		c.EffectiveBody() == p.EffectiveBody()
 }
 
 // OAuth2 is the public half of an OAuth client: the refresh token and client
@@ -976,6 +1072,20 @@ func (o *OAuth2) validateSignIn() error {
 // printableToken: 1 to max printable ASCII characters, no spaces.
 func printableToken(s string, max int) bool {
 	return s != "" && len(s) <= max && strings.IndexFunc(s, func(r rune) bool { return r < 33 || r > 126 }) < 0
+}
+
+// printableScope: 1 to max printable ASCII characters (spaces allowed, no
+// leading/trailing whitespace or control characters).
+func printableScope(s string, max int) bool {
+	if s == "" || len(s) > max || strings.TrimSpace(s) != s {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < 0x20 || s[i] > 0x7e {
+			return false
+		}
+	}
+	return true
 }
 
 // KeyNames are all store keys the service needs, never their values.
@@ -1757,6 +1867,9 @@ func (s *Service) validate() error {
 	if s.R2 != nil && s.Auth != AuthR2TempCredentials {
 		return errors.New("r2 settings require auth r2-temp-credentials")
 	}
+	if s.ClientCredentials != nil && s.Auth != AuthOAuth2ClientCredentials {
+		return errors.New("client_credentials settings require auth oauth2-client-credentials")
+	}
 	if s.Auth == AuthGcloudLogin {
 		if s.GoogleAccount != "me" || s.Base != "" || s.Key != "" || s.Header != "" || s.Param != "" ||
 			s.TestMethod != "" || s.TestPath != "" || s.TLSPinSHA256 != "" || s.OAuth2 != nil ||
@@ -1914,6 +2027,35 @@ func (s *Service) validate() error {
 		if err := s.OAuth2.validateSignIn(); err != nil {
 			return err
 		}
+	case AuthOAuth2ClientCredentials:
+		if s.Header != "" || s.Param != "" {
+			return errors.New("auth oauth2-client-credentials takes no header or param")
+		}
+		if s.ClientCredentials == nil {
+			return errors.New("auth oauth2-client-credentials needs client_credentials settings (token_url, client_id)")
+		}
+		cc := s.ClientCredentials
+		tu, err := upstreamURL("client_credentials token_url", cc.TokenURL)
+		if err != nil {
+			return err
+		}
+		if tu.Hostname() == "" {
+			return fmt.Errorf("client_credentials token_url %q has no host", cc.TokenURL)
+		}
+		if tu.ForceQuery || strings.Contains(cc.TokenURL, "#") {
+			return fmt.Errorf("client_credentials token_url %q must not carry a query or a fragment", cc.TokenURL)
+		}
+		if !printableToken(cc.ClientID, 512) {
+			return errors.New("client_credentials client_id must be nonempty printable ASCII without spaces, at most 512 bytes")
+		}
+		if cc.Scope != "" && !printableScope(cc.Scope, 1024) {
+			return errors.New("client_credentials scope must be printable ASCII without surrounding whitespace, at most 1024 bytes")
+		}
+		switch cc.Body {
+		case "", "form", "json":
+		default:
+			return fmt.Errorf("client_credentials body %q: want form or json", cc.Body)
+		}
 	case AuthAPNs:
 		// The provider token is only sent to Apple's push API, production or
 		// sandbox, and the service takes no other credential settings.
@@ -1940,7 +2082,7 @@ func (s *Service) validate() error {
 			return errors.New("auth bitfinex-hmac tests with POST: leave test_method out or set POST")
 		}
 	default:
-		return fmt.Errorf("auth %q: want bearer, header, query, oauth2, gcloud, apns or bitfinex-hmac", s.Auth)
+		return fmt.Errorf("auth %q: want bearer, header, query, oauth2, oauth2-client-credentials, gcloud, apns or bitfinex-hmac", s.Auth)
 	}
 	if s.OAuth2 != nil && s.Auth != AuthOAuth2 {
 		return errors.New("oauth2 settings require auth oauth2")
@@ -2167,8 +2309,15 @@ func CheckProposedService(name string, svc Service) error {
 		if svc.R2 == nil {
 			return fmt.Errorf("service %s: r2-temp-credentials requires r2 settings", name)
 		}
+	case AuthOAuth2ClientCredentials:
+		if svc.Header != "" || svc.Param != "" || svc.Scheme != "" {
+			return fmt.Errorf("service %s: oauth2-client-credentials does not take header, param or scheme", name)
+		}
+		if svc.ClientCredentials == nil {
+			return fmt.Errorf("service %s: oauth2-client-credentials requires client_credentials settings", name)
+		}
 	default:
-		return fmt.Errorf("service %s: auth must be bearer, header, query, bitcoin-psbt-sign or r2-temp-credentials", name)
+		return fmt.Errorf("service %s: auth must be bearer, header, query, bitcoin-psbt-sign, r2-temp-credentials or oauth2-client-credentials", name)
 	}
 	svc.Key = "PROPOSED_KEY"
 	if err := svc.validate(); err != nil {
@@ -2270,6 +2419,22 @@ func checkKeySharing(services map[string]Service, notifyToken, googleSecret, mic
 			}
 			if secret != "" && svc.OAuth2 != nil && svc.OAuth2.ClientSecretKey == secret && svc.OAuth2.TokenURL != oauth.OAuth2.TokenURL && !(IsMicrosoftTokenURL(svc.OAuth2.TokenURL) && IsMicrosoftTokenURL(oauth.OAuth2.TokenURL)) {
 				return errors.New("an oauth2 client secret can be shared only by services with the same token_url")
+			}
+		}
+	}
+	for ccName, cc := range services {
+		if cc.Auth != AuthOAuth2ClientCredentials {
+			continue
+		}
+		for name, svc := range services {
+			if name == ccName {
+				continue
+			}
+			// A client-credentials secret goes only to its token endpoint:
+			// another service may share it only with the same auth kind and
+			// equal client_credentials settings (#306).
+			if slices.Contains(svc.KeyNames(), cc.Key) && (svc.Auth != AuthOAuth2ClientCredentials || !svc.ClientCredentials.Equal(cc.ClientCredentials)) {
+				return errors.New("an oauth2-client-credentials secret can be shared only by oauth2-client-credentials services with the same client_credentials settings")
 			}
 		}
 	}

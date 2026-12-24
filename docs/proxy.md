@@ -109,6 +109,8 @@ with only the approved methods and paths (for object backups, `GET`, `PUT`,
 `DELETE` and `/objects`), then verify the effective scope before enabling use.
 For S3 clients that need short-lived credentials scoped to one bucket and prefix
 without proxying object traffic, see [Cloudflare R2 temporary credentials](r2.md).
+For providers that exchange a client ID and client secret for short-lived bearer
+tokens, see [OAuth client credentials](client-credentials.md).
 
 A one-time consent link collects the primary credential and every extra header
 in password fields, never displays stored values, and saves the complete bundle

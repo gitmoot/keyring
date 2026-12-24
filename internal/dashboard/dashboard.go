@@ -1509,6 +1509,8 @@ type connectForm struct {
 	Bitcoin *policy.Bitcoin
 	// R2: the settings of an r2-temp-credentials service (#287).
 	R2 *r2.Config
+	// ClientCredentials: the settings of an oauth2-client-credentials service (#306).
+	ClientCredentials *policy.ClientCredentials
 }
 
 // agentSettings is what an agent may hand the owner to paste: the same
@@ -1562,6 +1564,8 @@ type agentSettings struct {
 	Bitcoin *policy.Bitcoin `json:"bitcoin,omitempty"`
 	// R2 makes an "r2-temp-credentials" service (#287).
 	R2 *r2.Config `json:"r2,omitempty"`
+	// ClientCredentials makes an "oauth2-client-credentials" service (#306).
+	ClientCredentials *policy.ClientCredentials `json:"client_credentials,omitempty"`
 	// TestMethod is taken so a service copied from access.json pastes as
 	// it is; the dashboard does not change it (see testMethodKept).
 	TestMethod string `json:"test_method,omitempty"`
@@ -1814,7 +1818,7 @@ func (b *Backend) connectKey(w http.ResponseWriter, r *http.Request, sid string)
 		if a.ExtraHeaders != nil {
 			f.ExtraHeaders = *a.ExtraHeaders
 		}
-		f.APNs, f.SignInWithApple, f.KeyPart, f.OAuth2, f.Bitcoin, f.R2 = a.APNs, a.SignInWithApple, a.KeyPart, a.OAuth2, a.Bitcoin, a.R2
+		f.APNs, f.SignInWithApple, f.KeyPart, f.OAuth2, f.Bitcoin, f.R2, f.ClientCredentials = a.APNs, a.SignInWithApple, a.KeyPart, a.OAuth2, a.Bitcoin, a.R2, a.ClientCredentials
 		f.PartHeaders = nil
 	} else if formProblem != "" {
 		again(http.StatusBadRequest, formProblem)
@@ -1922,7 +1926,7 @@ func (b *Backend) connectKey(w http.ResponseWriter, r *http.Request, sid string)
 	if len(f.ExtraHeaders) > 0 {
 		extra = f.ExtraHeaders
 	}
-	svc := policy.Service{Base: f.Base, Key: keyName, Auth: f.Auth, Scheme: f.Scheme, Header: f.Header, Param: f.Param, TestPath: f.TestPath, TLSPinSHA256: f.TLSPin, FixedHeaders: f.FixedHeaders, ExtraHeaders: extra, Project: f.Project, ForwardRole: f.ForwardRole, KeyPool: f.KeyPool, WebSocketKeyPath: f.WebSocketKeyPath, WebSocket: f.WebSocket, APNs: f.APNs, SignInWithApple: f.SignInWithApple, OAuth2: f.OAuth2, Bitcoin: f.Bitcoin, R2: f.R2}
+	svc := policy.Service{Base: f.Base, Key: keyName, Auth: f.Auth, Scheme: f.Scheme, Header: f.Header, Param: f.Param, TestPath: f.TestPath, TLSPinSHA256: f.TLSPin, FixedHeaders: f.FixedHeaders, ExtraHeaders: extra, Project: f.Project, ForwardRole: f.ForwardRole, KeyPool: f.KeyPool, WebSocketKeyPath: f.WebSocketKeyPath, WebSocket: f.WebSocket, APNs: f.APNs, SignInWithApple: f.SignInWithApple, OAuth2: f.OAuth2, ClientCredentials: f.ClientCredentials, Bitcoin: f.Bitcoin, R2: f.R2}
 	svc.DropUnusedKeyPlace()
 	next.Services[f.Service] = svc
 	if err := (&policy.Config{Rules: b.rules(), AccessList: next}).Validate(); err != nil {

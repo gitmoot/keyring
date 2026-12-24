@@ -268,6 +268,10 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 			if s.R2.Jurisdiction != "" {
 				fields["new_service_r2_jurisdiction"] = s.R2.Jurisdiction
 			}
+		} else if s.IsClientCredentials() && s.ClientCredentials != nil {
+			fields["new_service_base"] = s.Base
+			fields["new_service_token_url"] = s.ClientCredentials.TokenURL
+			fields["new_service_client_id"] = s.ClientCredentials.ClientID
 		} else {
 			fields["new_service_base"] = s.Base
 		}
@@ -409,7 +413,7 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 			"fingerprint": fingerprint,
 			"service":     s.Name,
 		})
-	} else if s := req.NewService; s != nil && s.IsR2() && strings.TrimSpace(r.PostFormValue("new_key_value")) != "" {
+	} else if s := req.NewService; s != nil && (s.IsR2() || s.IsClientCredentials()) && strings.TrimSpace(r.PostFormValue("new_key_value")) != "" {
 		if r.PostFormValue("key") != newKeyChoice {
 			refuse("leave the new key value empty when picking an existing key from the list.")
 			return
@@ -417,12 +421,18 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 		rawVal := r.PostFormValue("new_key_value")
 		val, valErr := checkValue(rawVal)
 		if valErr != nil {
-			refuse(r2KeyFormatMessage)
+			if s.IsR2() {
+				refuse(r2KeyFormatMessage)
+			} else {
+				refuse(valErr.Error())
+			}
 			return
 		}
-		if msg := r2KeyFormatProblem(val); msg != "" {
-			refuse(msg)
-			return
+		if s.IsR2() {
+			if msg := r2KeyFormatProblem(val); msg != "" {
+				refuse(msg)
+				return
+			}
 		}
 		keyName := strings.TrimSpace(r.PostFormValue("new_key"))
 		if !store.ValidName(keyName) || strings.Contains(keyName, ".") {

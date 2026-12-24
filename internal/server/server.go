@@ -141,6 +141,9 @@ type snapshot struct {
 	// refuses (refusedValues), with the error a call is refused with for
 	// one: a service never sends one (sendsRefusedKey).
 	refusedValues map[string]error
+	// ccValues maps each stored secret value of an oauth2-client-credentials
+	// service to the ClientCredentials settings that own it (#306).
+	ccValues map[string][]*policy.ClientCredentials
 	// bitcoinKeyClash names, per Bitcoin signing service whose key also
 	// signs on the other side of mainnet, that other service
 	// (policy.AccessList.BitcoinKeyOnOtherNetwork): it signs nothing.
@@ -227,6 +230,7 @@ type TestView struct {
 	config *policy.Config
 	keys   map[string]string
 	live   map[string]bool
+	liveCC map[string][]*policy.ClientCredentials
 }
 
 // Config returns the settings bound to v.
@@ -245,6 +249,7 @@ func (h *Handler) TestView(keys map[string]string) TestView {
 		config: snap.config,
 		keys:   keys,
 		live:   snap.config.BitfinexValues(snap.keys),
+		liveCC: snap.config.ClientCredentialsValues(snap.keys),
 	}
 }
 
@@ -307,7 +312,14 @@ func (h *Handler) SwapWithMeta(config *policy.Config, keys map[string]string, or
 			labels = old.labels
 		}
 	}
-	snap := &snapshot{config: config, keys: keys, order: order, labels: labels, refusedValues: refusedValues(keys, config.BitfinexValues(keys))}
+	snap := &snapshot{
+		config:        config,
+		keys:          keys,
+		order:         order,
+		labels:        labels,
+		refusedValues: refusedValues(keys, config.BitfinexValues(keys)),
+		ccValues:      config.ClientCredentialsValues(keys),
+	}
 	if svc, ok := config.Services["apple-ads"]; ok && svc.Auth == policy.AuthAppleAdsSign {
 		snap.appleAdsKey = parseAppleSigningKey(keys[svc.Key])
 	}
@@ -422,6 +434,8 @@ func (h *Handler) fileRequest(w http.ResponseWriter, r *http.Request, snap *snap
 			asked = append(asked, "new-service:"+s.Name+"=bitcoin:"+s.Network)
 		} else if s.IsR2() && s.R2 != nil {
 			asked = append(asked, "new-service:"+s.Name+"=r2:"+s.R2.Bucket+"/"+s.R2.Prefix)
+		} else if s.IsClientCredentials() && s.ClientCredentials != nil {
+			asked = append(asked, "new-service:"+s.Name+"=oauth2-client-credentials:"+s.Base)
 		} else {
 			asked = append(asked, "new-service:"+s.Name+"="+s.Base)
 		}
@@ -747,6 +761,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		bfxChecked = checked
 	}
+	if svc.Auth == policy.AuthOAuth2ClientCredentials {
+		if svc.ClientCredentials == nil || isTokenEndpoint(outboundURL(svc, rest), svc.ClientCredentials.TokenURL) {
+			w.Header().Set("Connection", "close")
+			fail(http.StatusForbidden, errTokenEndpoint.Error())
+			return
+		}
+	}
 	if !access.AllowsMethod(r.Method) {
 		fail(http.StatusForbidden, "method not allowed for this role")
 		return
@@ -997,6 +1018,35 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		upstreamKey = token
 	}
+	if svc.Auth == policy.AuthOAuth2ClientCredentials {
+		token, err := h.clientCredentialsToken(r.Context(), *svc.ClientCredentials, key)
+		if err != nil {
+			h.refund(roleName, service, access.DailyRequests, day)
+			switch {
+			case errors.Is(err, errOAuthRejected):
+				fail(http.StatusServiceUnavailable, err.Error())
+			case isDrainCut(r.Context()):
+				fail(http.StatusBadGateway, "keyring stopping")
+			case r.Context().Err() != nil:
+				fail(http.StatusBadGateway, "client went away")
+			default:
+				fail(http.StatusBadGateway, err.Error())
+			}
+			return
+		}
+		current := h.snap.Load()
+		currentService, exists := current.config.Services[service]
+		if !exists || currentService.Auth != policy.AuthOAuth2ClientCredentials || currentService.Key != svc.Key ||
+			!currentService.ClientCredentials.Equal(svc.ClientCredentials) || current.keys[svc.Key] != key {
+			h.refund(roleName, service, access.DailyRequests, day)
+			fail(http.StatusServiceUnavailable, "OAuth connection changed during renewal")
+			return
+		}
+		// The client secret never goes upstream; redact it too in case a
+		// service mirrors something unexpected.
+		alsoRedact = []string{key}
+		upstreamKey = token
+	}
 	if svc.Auth == policy.AuthAPNs {
 		// The .p8 never leaves: Apple gets a provider token minted from it.
 		token, err := snap.apns[service].token(h.now)
@@ -1173,6 +1223,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		h.dropAccessToken(svc, refresh, secret, upstreamKey)
 	}
+	if svc.Auth == policy.AuthOAuth2ClientCredentials && resp.StatusCode == http.StatusUnauthorized {
+		h.dropClientCredentialsToken(*svc.ClientCredentials, key, upstreamKey)
+	}
 	if svc.Auth == policy.AuthGcloud {
 		// A 401 invalidates only the token used and marks the account
 		// refused; never replay an ambiguous write.
@@ -1306,6 +1359,9 @@ func buildOutbound(ctx context.Context, svc policy.Service, key, method, rest, r
 		return nil, errors.New("Google login is a consent-only service")
 	}
 	target := outboundURL(svc, rest)
+	if svc.Auth == policy.AuthOAuth2ClientCredentials && (svc.ClientCredentials == nil || isTokenEndpoint(target, svc.ClientCredentials.TokenURL)) {
+		return nil, errTokenEndpoint
+	}
 	target.RawQuery = rawQuery
 	if svc.Auth == policy.AuthGcloud {
 		q, err := url.ParseQuery(rawQuery)
@@ -1335,7 +1391,7 @@ func buildOutbound(ctx context.Context, svc policy.Service, key, method, rest, r
 		header.Set("Authorization", "bearer "+key)
 	case policy.AuthBearer:
 		header.Set("Authorization", svc.AuthorizationScheme()+" "+key)
-	case policy.AuthOAuth2, policy.AuthGcloud:
+	case policy.AuthOAuth2, policy.AuthOAuth2ClientCredentials, policy.AuthGcloud:
 		header.Set("Authorization", "Bearer "+key)
 	case policy.AuthHeader:
 		header.Set(svc.Header, key)
@@ -1396,7 +1452,25 @@ func (h *Handler) TestKey(ctx context.Context, view TestView, service string) (i
 		}
 		bitfinex[v] = true
 	}
-	snap := &snapshot{config: cfg, keys: keys, refusedValues: refusedValues(keys, bitfinex)}
+	ccVals := cfg.ClientCredentialsValues(keys)
+	for v, owners := range view.liveCC {
+		if ccVals == nil {
+			ccVals = map[string][]*policy.ClientCredentials{}
+		}
+		for _, o := range owners {
+			dup := false
+			for _, have := range ccVals[v] {
+				if have.Equal(o) {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				ccVals[v] = append(ccVals[v], o)
+			}
+		}
+	}
+	snap := &snapshot{config: cfg, keys: keys, refusedValues: refusedValues(keys, bitfinex), ccValues: ccVals}
 	resp, err := h.testRequest(ctx, snap, svc, keys[svc.Key])
 	if err != nil {
 		return 0, err
@@ -1422,6 +1496,17 @@ func (h *Handler) testRequest(ctx context.Context, snap *snapshot, svc policy.Se
 	if svc.Auth == policy.AuthOAuth2 {
 		_, secret := oauthSecrets(svc, snap.keys)
 		token, _, err := h.accessToken(ctx, "", svc, key, secret)
+		if err != nil {
+			return nil, err
+		}
+		key = token
+	}
+	if svc.Auth == policy.AuthOAuth2ClientCredentials {
+		testPath, _, _ := strings.Cut(svc.TestPath, "?")
+		if svc.ClientCredentials == nil || isTokenEndpoint(outboundURL(svc, testPath), svc.ClientCredentials.TokenURL) {
+			return nil, errTokenEndpoint
+		}
+		token, err := h.clientCredentialsToken(ctx, *svc.ClientCredentials, key)
 		if err != nil {
 			return nil, err
 		}

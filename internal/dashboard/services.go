@@ -3,6 +3,7 @@ package dashboard
 import (
 	"maps"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 
@@ -40,6 +41,10 @@ func editableService(svc policy.Service) bool {
 		if svc.R2 == nil {
 			return false
 		}
+	case policy.AuthOAuth2ClientCredentials:
+		if svc.ClientCredentials == nil {
+			return false
+		}
 	default:
 		return false
 	}
@@ -72,11 +77,14 @@ type serviceForm struct {
 	// R2: an r2-temp-credentials service's account, bucket, prefix, permission,
 	// lifetime and jurisdiction (#287).
 	R2 *r2.Config
+	// ClientCredentials: an oauth2-client-credentials service's token_url,
+	// client_id, optional scope and body encoding (#306).
+	ClientCredentials *policy.ClientCredentials
 }
 
 func formOf(name string, svc policy.Service) serviceForm {
 	f := serviceForm{Name: name, Key: svc.Key, Base: svc.Base, Auth: svc.Auth, Scheme: svc.Scheme, Header: svc.Header, Param: svc.Param,
-		TestPath: svc.TestPath, TLSPin: svc.TLSPinSHA256, Project: svc.Project, FixedHeaders: svc.FixedHeaders, ForwardRole: svc.ForwardRole, KeyPool: svc.KeyPool, Bitcoin: svc.Bitcoin, R2: svc.R2,
+		TestPath: svc.TestPath, TLSPin: svc.TLSPinSHA256, Project: svc.Project, FixedHeaders: svc.FixedHeaders, ForwardRole: svc.ForwardRole, KeyPool: svc.KeyPool, Bitcoin: svc.Bitcoin, R2: svc.R2, ClientCredentials: svc.ClientCredentials,
 		WebSocketKeyPath: svc.WebSocketKeyPath, WebSocket: svc.WebSocket}
 	f.KeyBase, _ = store.SplitPart(svc.Key)
 	if o := svc.OAuth2; o != nil {
@@ -168,7 +176,9 @@ func (b *Backend) renderService(w http.ResponseWriter, sid string, status int, f
 		sentAs = svc.AuthorizationScheme()
 	}
 	data := map[string]any{
-		"OAuth2": svc.OAuth2, "R2": svc.R2, "SecretStored": secretStored, "SentAs": sentAs,
+		"OAuth2": svc.OAuth2, "R2": svc.R2, "ClientCredentials": svc.ClientCredentials,
+		"TokenURLDifferentHost": tokenURLDifferentHost(svc.Base, svc.ClientCredentials),
+		"SecretStored":          secretStored, "SentAs": sentAs,
 		"Name": f.Name, "F": f, "Editable": editableService(svc), "Kind": svc.Auth,
 		"Keys": keys, "Agents": agents, "Notice": notice, "EditError": msg, "NoticeError": noticeError, "TestMethod": method, "ProjectStopped": cfg.ProjectStopped(svc, b.Now()),
 	}
@@ -250,7 +260,7 @@ func (b *Backend) saveService(w http.ResponseWriter, r *http.Request, sid string
 		}
 		f.Base, f.Auth, f.Scheme, f.Header, f.Param, f.TestPath, f.TLSPin, f.Project = a.Base, a.Auth, a.Scheme, a.Header, a.Param, a.TestPath, a.TLSPin, a.Project
 		fixed, extra, oauth, forwardRole, keyPool, wsKeyPath, ws = a.FixedHeaders, a.ExtraHeaders, a.OAuth2, a.ForwardRole, a.KeyPool, a.WebSocketKeyPath, a.WebSocket
-		f.Bitcoin, f.R2, pastedKey, pastedMethod = a.Bitcoin, a.R2, a.Key, a.TestMethod
+		f.Bitcoin, f.R2, f.ClientCredentials, pastedKey, pastedMethod = a.Bitcoin, a.R2, a.ClientCredentials, a.Key, a.TestMethod
 	} else if formProblem != "" {
 		again(http.StatusBadRequest, formProblem)
 		return
@@ -290,6 +300,10 @@ func (b *Backend) saveService(w http.ResponseWriter, r *http.Request, sid string
 	}
 	if (cur.Auth == policy.AuthR2TempCredentials) != (f.Auth == policy.AuthR2TempCredentials) {
 		again(http.StatusBadRequest, "An R2 temporary-credentials service stays one, and another service does not become one. Connect a new service for the other kind.")
+		return
+	}
+	if (cur.Auth == policy.AuthOAuth2ClientCredentials) != (f.Auth == policy.AuthOAuth2ClientCredentials) {
+		again(http.StatusBadRequest, "An OAuth client-credentials service stays one, and another service does not become one. Connect a new service for the other kind.")
 		return
 	}
 	if f.Auth == policy.AuthAESGCMSeal {
@@ -356,6 +370,7 @@ func (b *Backend) saveService(w http.ResponseWriter, r *http.Request, sid string
 	}
 	if pasted {
 		updated.R2 = f.R2
+		updated.ClientCredentials = f.ClientCredentials
 	}
 	if cur.BitcoinMainnet() != updated.BitcoinMainnet() {
 		// Grants given on one side of mainnet never carry over to the
@@ -467,6 +482,7 @@ func changedFields(old, now policy.Service) []string {
 		{"websocket", old.WebSocket != now.WebSocket},
 		{"extra_headers", !maps.Equal(old.ExtraHeaders, now.ExtraHeaders)},
 		{"oauth2", !old.OAuth2.Equal(now.OAuth2)},
+		{"client_credentials", !old.ClientCredentials.Equal(now.ClientCredentials)},
 		{"r2", old.R2 != now.R2 && (old.R2 == nil || now.R2 == nil || *old.R2 != *now.R2)},
 	} {
 		if c.diff {
@@ -474,4 +490,16 @@ func changedFields(old, now policy.Service) []string {
 		}
 	}
 	return append(changed, bitcoinChanges(old.Bitcoin, now.Bitcoin)...)
+}
+
+func tokenURLDifferentHost(base string, cc *policy.ClientCredentials) bool {
+	if cc == nil {
+		return false
+	}
+	bu, err1 := url.Parse(base)
+	tu, err2 := url.Parse(cc.TokenURL)
+	if err1 != nil || err2 != nil {
+		return true
+	}
+	return !strings.EqualFold(strings.TrimSuffix(bu.Hostname(), "."), strings.TrimSuffix(tu.Hostname(), "."))
 }

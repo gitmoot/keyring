@@ -56,21 +56,22 @@ type ServiceEntry struct {
 
 // ServiceSettings is the non-secret configuration of a listed service.
 type ServiceSettings struct {
-	Origin       string          `json:"origin,omitempty"`
-	Auth         string          `json:"auth,omitempty"`
-	Header       string          `json:"header,omitempty"`
-	Param        string          `json:"param,omitempty"`
-	Scheme       string          `json:"scheme,omitempty"`
-	Key          string          `json:"key,omitempty"`
-	KeyPool      bool            `json:"key_pool,omitempty"`
-	KeyValues    int             `json:"key_values,omitempty"`
-	HasTest      bool            `json:"has_test,omitempty"`
-	FixedHeaders []string        `json:"fixed_headers,omitempty"`
-	ExtraHeaders []string        `json:"extra_headers,omitempty"`
-	ForwardRole  bool            `json:"forward_role,omitempty"`
-	TLSPin       bool            `json:"tls_pin,omitempty"`
-	OAuth2       *OAuth2Settings `json:"oauth2,omitempty"`
-	R2           *R2Settings     `json:"r2,omitempty"`
+	Origin            string                     `json:"origin,omitempty"`
+	Auth              string                     `json:"auth,omitempty"`
+	Header            string                     `json:"header,omitempty"`
+	Param             string                     `json:"param,omitempty"`
+	Scheme            string                     `json:"scheme,omitempty"`
+	Key               string                     `json:"key,omitempty"`
+	KeyPool           bool                       `json:"key_pool,omitempty"`
+	KeyValues         int                        `json:"key_values,omitempty"`
+	HasTest           bool                       `json:"has_test,omitempty"`
+	FixedHeaders      []string                   `json:"fixed_headers,omitempty"`
+	ExtraHeaders      []string                   `json:"extra_headers,omitempty"`
+	ForwardRole       bool                       `json:"forward_role,omitempty"`
+	TLSPin            bool                       `json:"tls_pin,omitempty"`
+	OAuth2            *OAuth2Settings            `json:"oauth2,omitempty"`
+	ClientCredentials *ClientCredentialsSettings `json:"client_credentials,omitempty"`
+	R2                *R2Settings                `json:"r2,omitempty"`
 
 	// WebSocketKeyPath: WebSocket calls get the key at this path in the
 	// first message (#255).
@@ -85,6 +86,15 @@ type ServiceSettings struct {
 type OAuth2Settings struct {
 	TokenOrigin string `json:"token_origin,omitempty"`
 	ClientID    string `json:"client_id,omitempty"`
+}
+
+// ClientCredentialsSettings holds the non-secret configuration of an
+// oauth2-client-credentials service (never the client secret).
+type ClientCredentialsSettings struct {
+	TokenURL string `json:"token_url,omitempty"`
+	ClientID string `json:"client_id,omitempty"`
+	Scope    string `json:"scope,omitempty"`
+	Body     string `json:"body,omitempty"`
 }
 
 // R2Settings holds the non-secret configuration of an r2-temp-credentials
@@ -289,6 +299,14 @@ func serviceSettings(svc policy.Service, keyValues int) *ServiceSettings {
 				TokenOrigin: tokenOrigin,
 				ClientID:    svc.OAuth2.ClientID,
 			}
+		}
+	}
+	if svc.ClientCredentials != nil {
+		st.ClientCredentials = &ClientCredentialsSettings{
+			TokenURL: svc.ClientCredentials.TokenURL,
+			ClientID: svc.ClientCredentials.ClientID,
+			Scope:    svc.ClientCredentials.Scope,
+			Body:     svc.ClientCredentials.EffectiveBody(),
 		}
 	}
 	if svc.R2 != nil {
