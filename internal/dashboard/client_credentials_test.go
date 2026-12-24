@@ -12,7 +12,40 @@ import (
 	"github.com/gitmoot/keyring/internal/policy"
 	"github.com/gitmoot/keyring/internal/requests"
 	"github.com/gitmoot/keyring/internal/server"
+	"github.com/gitmoot/keyring/internal/store"
 )
+
+// TestClientCredentialsSecretReuseSaysWhy: the same value as another key or
+// as the notice token is refused, with the right reason.
+func TestClientCredentialsSecretReuseSaysWhy(t *testing.T) {
+	e := newEnv(t)
+	addMainnet(e)
+	const value = "cc-dash-secret-0123456789"
+	for name, v := range map[string]string{"CC_KEY": value, noticeTokenKey: "notice-token-0123456789abcdef"} {
+		if err := store.Set(e.backend.StorePath, name, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.withService("cloud", policy.Service{Base: "https://api.example.com", Key: "CC_KEY", Auth: policy.AuthOAuth2ClientCredentials,
+		ClientCredentials: &policy.ClientCredentials{TokenURL: "https://api.example.com/token", ClientID: "id"}})
+	e.reload(t)
+	for key, want := range map[string][2]string{
+		"API_KEY":      {"client-credentials", "Service api would use API_KEY, which holds the client secret"},
+		noticeTokenKey: {"client-credentials-notice", "The signature notice token " + noticeTokenKey + " would hold the client secret"},
+	} {
+		w := e.request("POST", "/keys/"+key+"/replace", url.Values{"value": {value}, "password": {password}})
+		loc, err := url.Parse(w.Header().Get("Location"))
+		if err != nil || w.Code != http.StatusSeeOther || loc.Query().Get("error") != want[0] {
+			t.Fatalf("replace %s: %d %s", key, w.Code, w.Header().Get("Location"))
+		}
+		if page := e.request("GET", loc.String(), nil).Body.String(); !strings.Contains(page, want[1]) {
+			t.Fatalf("the page does not say why:\n%s", page)
+		}
+		if now, _ := store.Load(e.backend.StorePath); now[key] == value {
+			t.Fatalf("%s saved", key)
+		}
+	}
+}
 
 func TestClientCredentialsRequestApproveStoreKeyCallEditAndKindChange(t *testing.T) {
 	// Fake token + API server on loopback.

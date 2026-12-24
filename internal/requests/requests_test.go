@@ -318,6 +318,43 @@ func TestFileTellsR2ProposalsApart(t *testing.T) {
 	}
 }
 
+func TestFileTellsClientCredentialsProposalsApart(t *testing.T) {
+	s := Open(filepath.Join(t.TempDir(), "requests.json"))
+	file := func(change func(*policy.ClientCredentials)) string {
+		t.Helper()
+		cc := &policy.ClientCredentials{TokenURL: "https://api.example.com/token", ClientID: "id-1"}
+		change(cc)
+		r, err := s.File(Request{
+			Role: "phobos",
+			NewService: &NewService{
+				Name: "cloud", Base: "https://api.example.com",
+				Auth: policy.AuthOAuth2ClientCredentials, ClientCredentials: cc,
+			},
+		}, access(), "x", now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.ID
+	}
+	first := file(func(*policy.ClientCredentials) {})
+	if again := file(func(c *policy.ClientCredentials) { c.Body = "form" }); again != first {
+		t.Fatal("the same proposal was filed twice")
+	}
+	seen := map[string]string{first: "the first"}
+	for name, change := range map[string]func(*policy.ClientCredentials){
+		"token_url": func(c *policy.ClientCredentials) { c.TokenURL = "https://login.example.com/token" },
+		"client_id": func(c *policy.ClientCredentials) { c.ClientID = "id-2" },
+		"scope":     func(c *policy.ClientCredentials) { c.Scope = "read" },
+		"body":      func(c *policy.ClientCredentials) { c.Body = "json" },
+	} {
+		id := file(change)
+		if other := seen[id]; other != "" {
+			t.Errorf("a proposal with another %s was merged with %s", name, other)
+		}
+		seen[id] = name
+	}
+}
+
 func TestLoadOldRequestFileWithoutR2(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "requests.json")
 	oldJSON := `[{"id":"old1","role":"phobos","services":[],"new_service":{"name":"echo","base":"https://api.example.com","auth":"bearer"},"from":"127.0.0.1","filed":"2026-10-01T00:00:00Z"}]`

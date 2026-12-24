@@ -3,7 +3,6 @@ package dashboard
 import (
 	"maps"
 	"net/http"
-	"net/url"
 	"slices"
 	"strings"
 
@@ -177,7 +176,7 @@ func (b *Backend) renderService(w http.ResponseWriter, sid string, status int, f
 	}
 	data := map[string]any{
 		"OAuth2": svc.OAuth2, "R2": svc.R2, "ClientCredentials": svc.ClientCredentials,
-		"TokenURLDifferentHost": tokenURLDifferentHost(svc.Base, svc.ClientCredentials),
+		"TokenURLDifferentHost": svc.ClientCredentials.DifferentHost(svc.Base),
 		"SecretStored":          secretStored, "SentAs": sentAs,
 		"Name": f.Name, "F": f, "Editable": editableService(svc), "Kind": svc.Auth,
 		"Keys": keys, "Agents": agents, "Notice": notice, "EditError": msg, "NoticeError": noticeError, "TestMethod": method, "ProjectStopped": cfg.ProjectStopped(svc, b.Now()),
@@ -490,16 +489,4 @@ func changedFields(old, now policy.Service) []string {
 		}
 	}
 	return append(changed, bitcoinChanges(old.Bitcoin, now.Bitcoin)...)
-}
-
-func tokenURLDifferentHost(base string, cc *policy.ClientCredentials) bool {
-	if cc == nil {
-		return false
-	}
-	bu, err1 := url.Parse(base)
-	tu, err2 := url.Parse(cc.TokenURL)
-	if err1 != nil || err2 != nil {
-		return true
-	}
-	return !strings.EqualFold(strings.TrimSuffix(bu.Hostname(), "."), strings.TrimSuffix(tu.Hostname(), "."))
 }

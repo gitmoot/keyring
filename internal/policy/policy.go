@@ -710,13 +710,20 @@ func (a AccessList) ClientCredentialsValues(keys map[string]string) map[string][
 			continue
 		}
 		if v := keys[svc.Key]; v != "" {
-			if values == nil {
-				values = map[string][]*ClientCredentials{}
-			}
-			if !slices.ContainsFunc(values[v], func(c *ClientCredentials) bool { return c.Equal(svc.ClientCredentials) }) {
-				values[v] = append(values[v], svc.ClientCredentials)
-			}
+			values = AddClientCredentialsOwner(values, v, svc.ClientCredentials)
 		}
+	}
+	return values
+}
+
+// AddClientCredentialsOwner adds cc to the settings that own value in values
+// (made when nil), unless equal settings are there already.
+func AddClientCredentialsOwner(values map[string][]*ClientCredentials, value string, cc *ClientCredentials) map[string][]*ClientCredentials {
+	if values == nil {
+		values = map[string][]*ClientCredentials{}
+	}
+	if !slices.ContainsFunc(values[value], cc.Equal) {
+		values[value] = append(values[value], cc)
 	}
 	return values
 }
@@ -1072,6 +1079,20 @@ func (o *OAuth2) validateSignIn() error {
 // printableToken: 1 to max printable ASCII characters, no spaces.
 func printableToken(s string, max int) bool {
 	return s != "" && len(s) <= max && strings.IndexFunc(s, func(r rune) bool { return r < 33 || r > 126 }) < 0
+}
+
+// DifferentHost reports whether the client secret goes to another host than
+// base, the API address (false without settings).
+func (c *ClientCredentials) DifferentHost(base string) bool {
+	if c == nil {
+		return false
+	}
+	bu, err1 := url.Parse(base)
+	tu, err2 := url.Parse(c.TokenURL)
+	if err1 != nil || err2 != nil {
+		return true
+	}
+	return !strings.EqualFold(strings.TrimSuffix(bu.Hostname(), "."), strings.TrimSuffix(tu.Hostname(), "."))
 }
 
 // printableScope: 1 to max printable ASCII characters (spaces allowed, no

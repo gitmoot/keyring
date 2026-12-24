@@ -1454,20 +1454,8 @@ func (h *Handler) TestKey(ctx context.Context, view TestView, service string) (i
 	}
 	ccVals := cfg.ClientCredentialsValues(keys)
 	for v, owners := range view.liveCC {
-		if ccVals == nil {
-			ccVals = map[string][]*policy.ClientCredentials{}
-		}
 		for _, o := range owners {
-			dup := false
-			for _, have := range ccVals[v] {
-				if have.Equal(o) {
-					dup = true
-					break
-				}
-			}
-			if !dup {
-				ccVals[v] = append(ccVals[v], o)
-			}
+			ccVals = policy.AddClientCredentialsOwner(ccVals, v, o)
 		}
 	}
 	snap := &snapshot{config: cfg, keys: keys, refusedValues: refusedValues(keys, bitfinex), ccValues: ccVals}

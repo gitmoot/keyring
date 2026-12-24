@@ -381,6 +381,12 @@ func TestClientCredentialsErrorsSafeAndRefundAndBackoff(t *testing.T) {
 				}
 			}
 
+			// The owner's Keys page and the instance status say why.
+			why, _ := h.OAuthFailure("CLOUD_SECRET")
+			if !strings.Contains(w.Body.String(), why) || why == "" {
+				t.Fatalf("owner status = %q, caller got %s", why, w.Body.String())
+			}
+
 			// Daily count must have been refunded: another call within 10s hits backoff (not 429) and doesn't re-fetch.
 			now = now.Add(5 * time.Second)
 			w2 := doAgentCall(t, h, http.MethodGet, "/cloud/v1/locations")

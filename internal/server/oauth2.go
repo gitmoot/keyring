@@ -333,17 +333,26 @@ func (h *Handler) retainOAuth(config *policy.Config, keys map[string]string) {
 	}
 }
 
-// OAuthFailure returns the last refresh failure and whether the provider
+// OAuthFailure returns the last failure to get an access token (a refresh, or
+// a client-credentials exchange) and whether the provider
 // rejected the credential or client. Values in use now are checked, so a
 // replaced token starts clean. Neither result contains credential material.
 func (h *Handler) OAuthFailure(keyName string) (message string, reconnect bool) {
 	snap := h.snap.Load()
 	for _, svc := range snap.config.Services {
-		if svc.Auth != policy.AuthOAuth2 || svc.Key != keyName {
+		if svc.Key != keyName {
 			continue
 		}
-		refresh, secret := oauthSecrets(svc, snap.keys)
-		k := oauthKey(*svc.OAuth2, refresh, secret)
+		var k [sha256.Size]byte
+		switch {
+		case svc.Auth == policy.AuthOAuth2:
+			refresh, secret := oauthSecrets(svc, snap.keys)
+			k = oauthKey(*svc.OAuth2, refresh, secret)
+		case svc.Auth == policy.AuthOAuth2ClientCredentials && svc.ClientCredentials != nil:
+			k = clientCredentialsKey(*svc.ClientCredentials, snap.keys[svc.Key])
+		default:
+			continue
+		}
 		h.oauth.mu.Lock()
 		e := h.oauth.entries[k]
 		var msg string

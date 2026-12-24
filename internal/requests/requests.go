@@ -16,7 +16,6 @@ import (
 	"regexp"
 	"slices"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -114,12 +113,7 @@ func (n NewService) TokenURLDifferentHost() bool {
 	if !n.IsClientCredentials() || n.ClientCredentials == nil {
 		return false
 	}
-	bu, err1 := url.Parse(n.Base)
-	tu, err2 := url.Parse(n.ClientCredentials.TokenURL)
-	if err1 != nil || err2 != nil {
-		return true
-	}
-	return !strings.EqualFold(strings.TrimSuffix(bu.Hostname(), "."), strings.TrimSuffix(tu.Hostname(), "."))
+	return n.ClientCredentials.DifferentHost(n.Base)
 }
 
 // ClientCredentialsBodyLabel returns the token request encoding in plain English.
@@ -444,5 +438,6 @@ func sameNewService(a, b *NewService) bool {
 		a.Param == b.Param &&
 		a.Scheme == b.Scheme &&
 		a.Network == b.Network &&
-		(a.R2 == b.R2 || (a.R2 != nil && b.R2 != nil && *a.R2 == *b.R2))
+		(a.R2 == b.R2 || (a.R2 != nil && b.R2 != nil && *a.R2 == *b.R2)) &&
+		a.ClientCredentials.Equal(b.ClientCredentials)
 }
