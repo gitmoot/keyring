@@ -30,7 +30,7 @@ func TestAcceptedLimitsAreGrantedAsAsked(t *testing.T) {
 	for range 500 {
 		l := &Limits{
 			Methods: some("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "get", "CONNECT", ""),
-			Paths: some("/", "/v1", "/v1/models", "/a-b_c~d", "v1", "", "/../x", "/a%2fb", "/a b", "/a\nb", "/\u202ex",
+			Paths: some("/", "/v1", "/v1/models", "/a-b_c~d", "v1", "", "/../x", "/a%2fb", "/a b", "/a\nb", "/\u202ex", "/a?x=1", "/a;b", "/a#b", `/a\b`,
 				"/"+strings.Repeat("p", 199), "/"+strings.Repeat("p", 200)),
 			DailyRequests: []int{0, 1, 200, -1}[rng.IntN(4)],
 		}
@@ -47,7 +47,7 @@ func TestAcceptedLimitsAreGrantedAsAsked(t *testing.T) {
 			t.Fatalf("%+v was accepted but grants %+v", l, acc)
 		}
 		for _, p := range l.Paths {
-			if len(p) > 200 || strings.ContainsAny(p, " \n%\u202e") {
+			if len(p) > 200 || strings.ContainsAny(p, " \n%\u202e?;#\\") {
 				t.Fatalf("path %q was accepted", p)
 			}
 		}

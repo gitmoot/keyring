@@ -80,6 +80,12 @@ func TestApprovingTakesClientIDAndSecretTogether(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	const stored = "already-stored-secret-012345"
+	if err := store.Set(e.backend.StorePath, "UNUSED_SECRET", stored); err != nil {
+		t.Fatal(err)
+	}
+	e.reload(t)
+	keysBefore["UNUSED_SECRET"] = stored
 	form := func(clientID, value string) url.Values {
 		return url.Values{"key": {newKeyChoice}, "new_key": {"CLOUD_SECRET"}, "client_id": {clientID}, "new_key_value": {value}}
 	}
@@ -89,12 +95,14 @@ func TestApprovingTakesClientIDAndSecretTogether(t *testing.T) {
 		"line break in the ID": form("a\nb", secret),
 		"too long an ID":       form(strings.Repeat("a", 513), secret),
 		"the secret twice":     form(secret, " "+secret+"\n"),
+		"a stored key as ID":   form(stored, secret),
+		"the picked key as ID": {"key": {"UNUSED_SECRET"}, "client_id": {stored}},
 	} {
 		w := e.approve(req, f)
 		if w.Code != http.StatusConflict {
 			t.Fatalf("%s: %d, want 409", name, w.Code)
 		}
-		if strings.Contains(w.Body.String(), secret) {
+		if strings.Contains(w.Body.String(), secret) || strings.Contains(w.Body.String()+e.audit.String(), stored) {
 			t.Fatalf("%s: the answer shows the secret", name)
 		}
 	}

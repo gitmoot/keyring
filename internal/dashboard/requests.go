@@ -22,7 +22,8 @@ import (
 // access to the services it named, creating it (with its own token's
 // fingerprint) when it is new. A request may propose a new service (#216):
 // approving adds it with the key the owner picks here, never one the agent
-// named, since the key goes wherever the service's base points.
+// named, since the key goes wherever the service's base points. For that
+// service the agent gets the limits it asked for, or full access without them.
 
 // fullAccess is what "give this agent this API" means: every method, every
 // path, no daily limit.
@@ -213,7 +214,8 @@ func bitcoinKeyInUse(services map[string]policy.Service, keys map[string]string,
 
 // enterClientID puts the client ID the owner typed into req's proposal, on a
 // copy: the pending request stays as filed. It returns why it cannot. A
-// secret typed as the ID too is refused: the ID is shown to agents.
+// secret typed as the ID too is refused, since the ID is shown to agents; a
+// secret already stored is refused inside the save (idIsStoredKey).
 func enterClientID(r *http.Request, req *requests.Request) string {
 	id := strings.TrimSpace(r.PostFormValue("client_id"))
 	if id == "" {
@@ -224,10 +226,23 @@ func enterClientID(r *http.Request, req *requests.Request) string {
 	}
 	s := req.NewService.WithClientID(id)
 	if err := s.Check(); err != nil {
-		return "check the client ID: it is printable ASCII without spaces, at most 512 characters."
+		return err.Error()
 	}
 	req.NewService = &s
 	return ""
+}
+
+const idIsStoredKeyMessage = "the client ID is the value of a stored key, and agents can see a client ID: enter the ID the provider shows."
+
+// idIsStoredKey reports whether the client ID the owner entered for s is the
+// value of a stored key.
+func idIsStoredKey(s *requests.NewService, keys map[string]string) bool {
+	for _, value := range keys {
+		if strings.TrimSpace(value) == s.ClientCredentials.ClientID {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid string) {
@@ -258,7 +273,8 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 	}
 	req := pending[i]
 	var idProblem string
-	if approve && req.NewService != nil && req.NewService.NeedsClientID() {
+	idEntered := approve && req.NewService != nil && req.NewService.NeedsClientID()
+	if idEntered {
 		idProblem = enterClientID(r, &req)
 	}
 	take := func() bool {
@@ -495,6 +511,10 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 				if _, _, msg = b.proposedKey(r, s, keys, checkAccess); msg != "" {
 					return errRefused
 				}
+				if idEntered && idIsStoredKey(s, keys) {
+					msg = idIsStoredKeyMessage
+					return errRefused
+				}
 				if err := store.MoveIn(keys, nil, map[string]string{keyName: val}); err != nil {
 					return err
 				}
@@ -533,6 +553,10 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 			if s := req.NewService; s != nil {
 				var key string
 				if key, waiting, msg = b.proposedKey(r, s, keys, *next); msg != "" {
+					return errRefused
+				}
+				if idEntered && idIsStoredKey(s, keys) {
+					msg = idIsStoredKeyMessage
 					return errRefused
 				}
 				if next.Services == nil {

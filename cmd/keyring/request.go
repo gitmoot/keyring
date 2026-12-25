@@ -24,7 +24,8 @@ import (
 const relayReloadHint = "reload the relay so it uses it (systemctl reload keyring-relay, or docker kill -s HUP <container>; open streams stay up)"
 
 // fileRequest asks the keyring for full access to services for role, and
-// with newService proposes a service to add. With tokensDir (a new agent),
+// with newService proposes a service to add, with the limits it names or
+// full access without them. With tokensDir (a new agent),
 // the role's token is made there if it is missing, and only its SHA-256 is
 // sent: the token never leaves this machine. The owner approves the request
 // in the dashboard, and picks a proposed service's key there.

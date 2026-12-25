@@ -67,7 +67,8 @@ type Request struct {
 	Fingerprint string   `json:"fingerprint,omitempty"`
 	Services    []string `json:"services"`
 	// NewService proposes a service to add; approving adds it with a key the
-	// owner picks, and gives the agent full access to it.
+	// owner picks, and gives the agent the limits it asked for, or full
+	// access without them.
 	NewService *NewService `json:"new_service,omitempty"`
 	// Projects asks for access to whole projects, services added to them
 	// later included (#111).
@@ -134,6 +135,9 @@ func (l Limits) check() error {
 	for i, p := range l.Paths {
 		if len(p) > maxLimitPathSize || strings.ContainsFunc(p, func(r rune) bool { return r <= ' ' || r > '~' }) {
 			return fmt.Errorf("limits: path %q must be printable ASCII without spaces, at most %d characters", p, maxLimitPathSize)
+		}
+		if strings.ContainsAny(p, `?#;\`) {
+			return fmt.Errorf("limits: path %q must be a path only: without a query, #, ; or \\", p)
 		}
 		if slices.Contains(l.Paths[:i], p) {
 			return fmt.Errorf("limits: path %q listed twice", p)
