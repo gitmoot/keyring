@@ -17,8 +17,12 @@ keyring request \
   --client-id example-client-id \
   --token-scope "compute:read" \
   --token-body form \
+  --methods GET --path /v1/instance-availability --path /v1/locations --daily 200 \
   --note "read-only instance availability and locations"
 ```
+
+- `--methods` and `--path` (repeat it) ask for that access only, `--daily` adds a cap per UTC day. The card shows them and approving grants exactly them. Without them the request asks for full access.
+- Leave `--client-id` out when the provider shows the ID together with a one-time secret: the owner then enters both on the request card.
 
 Pass `--new /etc/keyring/tokens` only if `my-agent` is a new role the keyring does not know yet.
 
@@ -26,8 +30,9 @@ Pass `--new /etc/keyring/tokens` only if `my-agent` is a new role the keyring do
 
 Open **Agents → Waiting for you** in the dashboard. The request card shows the base URL, token URL, client ID, optional scope, and body encoding in plain English, and warns if the token URL is on another host than the base URL:
 
-1. Enter the client secret directly on the approval card — or leave it empty to add it later on the **Keys** page or let the agent store it once with `keyring store-key`.
-2. Approve. The agent receives access to the new service; limit its methods, paths (for example `GET` on `/v1/instance-availability`, `/v1/instance-types`, `/v1/locations`), and daily limit on the agent's page as usual.
+1. If the card asks for the client ID, create the client at the provider now and enter ID and secret together. The secret then goes from the provider's page to the keyring and nowhere else. Agents can see the client ID, so keep the two apart.
+2. Otherwise enter the client secret directly on the approval card — or leave it empty to add it later on the **Keys** page or let the agent store it once with `keyring store-key`.
+3. Approve. The agent gets the access the card shows: the limits it asked for, or full access. Change it on the agent's page as usual.
 
 If the key was left empty for the agent, `keyring services --role my-agent` flags the missing key and prints the `keyring store-key` command. The agent pipes the secret on stdin without printing it or putting it in arguments or shell history:
 

@@ -70,8 +70,12 @@ const usage = `Usage:
         [--r2-ttl 900] [--r2-jurisdiction eu|fedramp] [--note TEXT] [--new TOKENS_DIR]
                                              propose an R2 temporary-credentials service; the owner enters its key
   keyring request --upstream URL --role NAME --new-service NAME --base URL --auth oauth2-client-credentials
-        --token-url URL --client-id ID [--token-scope SCOPE] [--token-body form|json] [--note TEXT] [--new TOKENS_DIR]
-                                             propose an OAuth client-credentials service; the owner enters its secret
+        --token-url URL [--client-id ID] [--token-scope SCOPE] [--token-body form|json] [--note TEXT] [--new TOKENS_DIR]
+                                             propose an OAuth client-credentials service; the owner enters its secret,
+                                             and the client ID too when it is left out
+        --methods GET[,POST ...] --path /PATH [--path ...] [--daily N]
+                                             with any --new-service except R2 and Bitcoin: ask for this access only,
+                                             which approving then grants, instead of full access
   keyring services --role NAME [--relay http://127.0.0.1:7700] [--search TEXT] [--details] [--json]
                                              list or search the services (name, provider, kind, whether
                                              the role may use them and how; --details adds settings and
@@ -120,6 +124,10 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.Var(&services, "service", "request: a service to get full access to (repeat)")
 	fs.Var(&projects, "project", "request: a whole project to get full access to, services added later included (repeat)")
 	note := fs.String("note", "", "request: why, shown to the owner")
+	limitMethods := fs.String("methods", "", "request --new-service: ask only for these methods, e.g. GET or GET,POST (with --path)")
+	var limitPaths stringList
+	fs.Var(&limitPaths, "path", "request --new-service: ask only for this path and below, e.g. /v1/models (repeat; with --methods)")
+	limitDaily := fs.Int("daily", 0, "request --new-service: with --methods and --path, at most this many calls per UTC day")
 	var proposal requests.NewService
 	fs.StringVar(&proposal.Name, "new-service", "", "request: propose a new service with this name")
 	fs.StringVar(&proposal.Base, "base", "", "request --new-service: the API's URL, e.g. https://api.example.com/v1")
@@ -278,6 +286,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		proposal.Network = *network
 		r2FlagSet := false
 		ccFlagSet := false
+		limitFlagSet := false
 		fs.Visit(func(f *flag.Flag) {
 			if strings.HasPrefix(f.Name, "r2-") {
 				r2FlagSet = true
@@ -285,6 +294,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			switch f.Name {
 			case "token-url", "client-id", "token-scope", "token-body":
 				ccFlagSet = true
+			case "methods", "path", "daily":
+				limitFlagSet = true
 			}
 		})
 		if r2FlagSet {
@@ -305,10 +316,18 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				Body:     *tokenBody,
 			}
 		}
+		if limitFlagSet {
+			proposal.Limits = &requests.Limits{Paths: limitPaths, DailyRequests: *limitDaily}
+			for _, m := range strings.Split(*limitMethods, ",") {
+				if m = strings.ToUpper(strings.TrimSpace(m)); m != "" {
+					proposal.Limits.Methods = append(proposal.Limits.Methods, m)
+				}
+			}
+		}
 		var newService *requests.NewService
 		if proposal != (requests.NewService{}) {
 			if proposal.Name == "" {
-				fmt.Fprintln(stderr, "keyring request: --base, --auth, --header, --param, --scheme, --network, --r2-* and --token-*/--client-id describe a --new-service NAME")
+				fmt.Fprintln(stderr, "keyring request: --base, --auth, --header, --param, --scheme, --network, --r2-*, --token-*/--client-id and --methods/--path/--daily describe a --new-service NAME")
 				return 2
 			}
 			newService = &proposal

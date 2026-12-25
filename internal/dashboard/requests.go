@@ -211,6 +211,25 @@ func bitcoinKeyInUse(services map[string]policy.Service, keys map[string]string,
 	return nil
 }
 
+// enterClientID puts the client ID the owner typed into req's proposal, on a
+// copy: the pending request stays as filed. It returns why it cannot. A
+// secret typed as the ID too is refused: the ID is shown to agents.
+func enterClientID(r *http.Request, req *requests.Request) string {
+	id := strings.TrimSpace(r.PostFormValue("client_id"))
+	if id == "" {
+		return "enter the client ID, together with the client secret."
+	}
+	if id == strings.TrimSpace(r.PostFormValue("new_key_value")) {
+		return "the client ID and the client secret are the same: enter each in its own field."
+	}
+	s := req.NewService.WithClientID(id)
+	if err := s.Check(); err != nil {
+		return "check the client ID: it is printable ASCII without spaces, at most 512 characters."
+	}
+	req.NewService = &s
+	return ""
+}
+
 func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid string) {
 	id := r.PathValue("id")
 	if b.Requests == nil {
@@ -238,6 +257,10 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 		return
 	}
 	req := pending[i]
+	var idProblem string
+	if approve && req.NewService != nil && req.NewService.NeedsClientID() {
+		idProblem = enterClientID(r, &req)
+	}
 	take := func() bool {
 		_, ok, err := b.Requests.Take(id)
 		if err != nil {
@@ -275,6 +298,9 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 		} else {
 			fields["new_service_base"] = s.Base
 		}
+		if s.Limits != nil {
+			fields["new_service_limits"] = s.Limits
+		}
 	}
 	if !approve {
 		if !take() {
@@ -286,6 +312,10 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 	}
 	refuse := func(msg string) {
 		b.render(w, http.StatusConflict, "error", sid, map[string]any{"Error": "Cannot approve: " + msg})
+	}
+	if idProblem != "" {
+		refuse(idProblem)
+		return
 	}
 	next, err := policy.LoadAccess(b.rules().AccessFile)
 	if err == nil {
@@ -335,6 +365,8 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 	if s := req.NewService; s != nil {
 		if s.IsR2() {
 			role.Access[s.Name] = r2Access()
+		} else if acc, limited := s.LimitedAccess(); limited {
+			role.Access[s.Name] = acc
 		} else {
 			role.Access[s.Name] = fullAccess()
 		}

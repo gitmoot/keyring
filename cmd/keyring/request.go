@@ -113,6 +113,9 @@ func fileRequest(upstream, role string, services, projects []string, newService 
 		} else {
 			asked = append(asked, "new service "+newService.Name+" ("+newService.Base+")")
 		}
+		if l := newService.Limits; l != nil {
+			asked[len(asked)-1] += " limited to " + strings.Join(l.Methods, ", ") + " on " + strings.Join(l.Paths, ", ")
+		}
 	}
 	fmt.Fprintf(stdout, "request %s filed: %s for %s; the owner approves it under Agents in the dashboard\n", out.ID, strings.Join(asked, ", "), role)
 	return nil

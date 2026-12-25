@@ -2208,6 +2208,10 @@ func (s *Service) validateEgress() error {
 	return nil
 }
 
+// Check is the validation a grant gets when the access list is loaded, for an
+// access an agent asks for.
+func (a Access) Check() error { return a.validate() }
+
 func (a Access) validate() error {
 	for _, m := range a.Methods {
 		if !methods[m] {
