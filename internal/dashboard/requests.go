@@ -22,7 +22,8 @@ import (
 // access to the services it named, creating it (with its own token's
 // fingerprint) when it is new. A request may propose a new service (#216):
 // approving adds it with the key the owner picks here, never one the agent
-// named, since the key goes wherever the service's base points.
+// named, since the key goes wherever the service's base points. For that
+// service the agent gets the limits it asked for, or full access without them.
 
 // fullAccess is what "give this agent this API" means: every method, every
 // path, no daily limit.
@@ -211,6 +212,39 @@ func bitcoinKeyInUse(services map[string]policy.Service, keys map[string]string,
 	return nil
 }
 
+// enterClientID puts the client ID the owner typed into req's proposal, on a
+// copy: the pending request stays as filed. It returns why it cannot. A
+// secret typed as the ID too is refused, since the ID is shown to agents; a
+// secret already stored is refused inside the save (idIsStoredKey).
+func enterClientID(r *http.Request, req *requests.Request) string {
+	id := strings.TrimSpace(r.PostFormValue("client_id"))
+	if id == "" {
+		return "enter the client ID, together with the client secret."
+	}
+	if id == strings.TrimSpace(r.PostFormValue("new_key_value")) {
+		return "the client ID and the client secret are the same: enter each in its own field."
+	}
+	s := req.NewService.WithClientID(id)
+	if err := s.Check(); err != nil {
+		return err.Error()
+	}
+	req.NewService = &s
+	return ""
+}
+
+const idIsStoredKeyMessage = "the client ID is the value of a stored key, and agents can see a client ID: enter the ID the provider shows."
+
+// idIsStoredKey reports whether the client ID the owner entered for s is the
+// value of a stored key.
+func idIsStoredKey(s *requests.NewService, keys map[string]string) bool {
+	for _, value := range keys {
+		if strings.TrimSpace(value) == s.ClientCredentials.ClientID {
+			return true
+		}
+	}
+	return false
+}
+
 func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid string) {
 	id := r.PathValue("id")
 	if b.Requests == nil {
@@ -238,6 +272,11 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 		return
 	}
 	req := pending[i]
+	var idProblem string
+	idEntered := approve && req.NewService != nil && req.NewService.NeedsClientID()
+	if idEntered {
+		idProblem = enterClientID(r, &req)
+	}
 	take := func() bool {
 		_, ok, err := b.Requests.Take(id)
 		if err != nil {
@@ -275,6 +314,9 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 		} else {
 			fields["new_service_base"] = s.Base
 		}
+		if s.Limits != nil {
+			fields["new_service_limits"] = s.Limits
+		}
 	}
 	if !approve {
 		if !take() {
@@ -286,6 +328,10 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 	}
 	refuse := func(msg string) {
 		b.render(w, http.StatusConflict, "error", sid, map[string]any{"Error": "Cannot approve: " + msg})
+	}
+	if idProblem != "" {
+		refuse(idProblem)
+		return
 	}
 	next, err := policy.LoadAccess(b.rules().AccessFile)
 	if err == nil {
@@ -335,6 +381,8 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 	if s := req.NewService; s != nil {
 		if s.IsR2() {
 			role.Access[s.Name] = r2Access()
+		} else if acc, limited := s.LimitedAccess(); limited {
+			role.Access[s.Name] = acc
 		} else {
 			role.Access[s.Name] = fullAccess()
 		}
@@ -463,6 +511,10 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 				if _, _, msg = b.proposedKey(r, s, keys, checkAccess); msg != "" {
 					return errRefused
 				}
+				if idEntered && idIsStoredKey(s, keys) {
+					msg = idIsStoredKeyMessage
+					return errRefused
+				}
 				if err := store.MoveIn(keys, nil, map[string]string{keyName: val}); err != nil {
 					return err
 				}
@@ -501,6 +553,10 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 			if s := req.NewService; s != nil {
 				var key string
 				if key, waiting, msg = b.proposedKey(r, s, keys, *next); msg != "" {
+					return errRefused
+				}
+				if idEntered && idIsStoredKey(s, keys) {
+					msg = idIsStoredKeyMessage
 					return errRefused
 				}
 				if next.Services == nil {

@@ -1653,7 +1653,7 @@ func (c *Config) Validate() error {
 			if _, ok := c.Services[svcName]; !ok {
 				return fmt.Errorf("role %s: unknown service %q", name, svcName)
 			}
-			if err := access.validate(); err != nil {
+			if err := access.Check(); err != nil {
 				return fmt.Errorf("role %s, service %s: %w", name, svcName, err)
 			}
 			if access.DailyBytes != 0 && c.Services[svcName].Auth != AuthEgressProxy {
@@ -1679,7 +1679,7 @@ func (c *Config) Validate() error {
 			if !serviceName.MatchString(project) {
 				return fmt.Errorf("role %s: project %q: use lowercase letters, digits and -", name, project)
 			}
-			if err := access.validate(); err != nil {
+			if err := access.Check(); err != nil {
 				return fmt.Errorf("role %s, project %s: %w", name, project, err)
 			}
 			if access.DailyBytes != 0 {
@@ -2208,7 +2208,8 @@ func (s *Service) validateEgress() error {
 	return nil
 }
 
-func (a Access) validate() error {
+// Check validates the methods, paths and caps of a grant, saved or asked for.
+func (a Access) Check() error {
 	for _, m := range a.Methods {
 		if !methods[m] {
 			return fmt.Errorf("method %q not supported", m)

@@ -265,6 +265,8 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 
 {{define "error"}}{{template "top" .}}<p class="error">{{.Error}}</p><p><a href="/keys">Back to keys</a></p>{{template "bottom"}}{{end}}
 
+{{define "asked"}}{{with .Limits}}limited to {{range $i, $m := .Methods}}{{if $i}}, {{end}}<b>{{$m}}</b>{{end}} on {{if .AllPaths}}every path{{else}}{{range $i, $p := .Paths}}{{if $i}}, {{end}}<code>{{$p}}</code>{{end}} and below{{end}}{{with .DailyRequests}}, at most {{.}} calls a day (UTC){{end}}{{else}}with full access to it{{end}}{{end}}
+
 {{define "access"}}{{template "top" .}}
 {{with .Notice}}<p class="notice">{{.}}</p>{{end}}
 {{with .Error}}<p class="error">{{.}}</p>{{end}}
@@ -284,16 +286,17 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 <label>Name of the new key<input name="new_key" value="{{index $.KeySuggest $rq.ID}}" autocomplete="off" spellcheck="false" autocapitalize="none"></label></div>
 <label>New key value (optional; leave empty for you or {{$rq.Role}} to store once)<input type="password" name="new_key_value" autocomplete="off" placeholder="ACCESS_KEY_ID:SECRET_ACCESS_KEY"></label>
 <p class="hint">Format: <code>ACCESS_KEY_ID:SECRET_ACCESS_KEY</code> (32 lowercase hex characters, <code>:</code>, 64 lowercase hex characters). In Cloudflare, open <b>R2 → Manage R2 API Tokens → Create API token</b>, choose <b>{{.R2TokenPermission}}</b> for <b>ONLY</b> bucket <code>{{.R2.Bucket}}</code>, and copy the Access Key ID and Secret Access Key. Only keys not used by any other service can be picked. Leave the value empty and {{$rq.Role}} can store it once (write-only: it can never read or replace it); the agent then handles the long-lived bucket key one time, so enter it yourself above or on the Keys page to avoid that.</p>
-{{else if .IsClientCredentials}}<p>A new OAuth client-credentials service <b>{{.Name}}</b>, with full access to it.</p>
-<p>API calls go to <code>{{.Base}}</code> with a short-lived bearer token fetched from <code>{{.ClientCredentials.TokenURL}}</code> as client <code>{{.ClientCredentials.ClientID}}</code>{{with .ClientCredentials.Scope}} (scope: <code>{{.}}</code>){{end}}, sent as {{.ClientCredentialsBodyLabel}}.</p>
+{{else if .IsClientCredentials}}<p>A new OAuth client-credentials service <b>{{.Name}}</b>, {{template "asked" .}}.</p>
+<p>API calls go to <code>{{.Base}}</code> with a short-lived bearer token fetched from <code>{{.ClientCredentials.TokenURL}}</code> as {{if .NeedsClientID}}the client you enter below{{else}}client <code>{{.ClientCredentials.ClientID}}</code>{{end}}{{with .ClientCredentials.Scope}} (scope: <code>{{.}}</code>){{end}}, sent as {{.ClientCredentialsBodyLabel}}.</p>
 {{if .TokenURLDifferentHost}}<p class="warnbox">The token URL is on another host than the base URL: the client secret goes to the token URL host, and the minted bearer token goes only to the base URL host.</p>{{end}}
 {{if .Plain}}<p class="warnbox">This address is not HTTPS: the token would cross the network unencrypted.</p>{{end}}
 {{if index $.Taken $rq.ID}}<p class="warnbox">A service named {{.Name}} exists now, so this proposal cannot be approved: decline it.</p>{{end}}
 <div class="two"><label>Client secret key<select name="key"><option value="{{$.NewKeyChoice}}" selected>A new key (enter the client secret below, or add it later on the Keys page)</option>{{range index $.KeyMenu $rq.ID}}<option value="{{.}}">{{.}}</option>{{end}}</select></label>
 <label>Name of the new key<input name="new_key" value="{{index $.KeySuggest $rq.ID}}" autocomplete="off" spellcheck="false" autocapitalize="none"></label></div>
-<label>Client secret (optional; enter it yourself here, or leave empty to add on the Keys page or let {{$rq.Role}} store it once)<input type="password" name="new_key_value" autocomplete="off" placeholder="client secret"></label>
-<p class="hint">You enter the client secret for <code>{{.ClientCredentials.ClientID}}</code>. The secret is sent only to <code>{{.ClientCredentials.TokenURL}}</code> and never to callers; the token endpoint is refused through the proxy. Leave the secret empty to add it later on the Keys page, or to let {{$rq.Role}} store it once with <code>keyring store-key</code>.</p>
-{{else}}<p>A new service <b>{{.Name}}</b>, with full access to it</p>
+{{if .NeedsClientID}}<label>Client ID (from the provider, shown with the secret; agents can see the ID)<input name="client_id" autocomplete="off" spellcheck="false" autocapitalize="none"></label>
+{{end}}<label>Client secret (optional; enter it yourself here, or leave empty to add on the Keys page or let {{$rq.Role}} store it once)<input type="password" name="new_key_value" autocomplete="off" placeholder="client secret"></label>
+<p class="hint">{{if .NeedsClientID}}Create the client at the provider now and enter both values here before you approve: many providers show the secret only once.{{else}}You enter the client secret for <code>{{.ClientCredentials.ClientID}}</code>.{{end}} The secret is sent only to <code>{{.ClientCredentials.TokenURL}}</code> and never to callers; the token endpoint is refused through the proxy. Leave the secret empty to add it later on the Keys page, or to let {{$rq.Role}} store it once with <code>keyring store-key</code>.</p>
+{{else}}<p>A new service <b>{{.Name}}</b>, {{template "asked" .}}</p>
 <p>Calls go to <code>{{.Base}}</code>; the key is sent as {{.SentAs}}.</p>
 {{if .Plain}}<p class="warnbox">This address is not HTTPS: the key would cross the network unencrypted.</p>{{end}}
 {{if index $.Taken $rq.ID}}<p class="warnbox">A service named {{.Name}} exists now, so this proposal cannot be approved: decline it.</p>{{end}}

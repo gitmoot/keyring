@@ -24,7 +24,8 @@ import (
 const relayReloadHint = "reload the relay so it uses it (systemctl reload keyring-relay, or docker kill -s HUP <container>; open streams stay up)"
 
 // fileRequest asks the keyring for full access to services for role, and
-// with newService proposes a service to add. With tokensDir (a new agent),
+// with newService proposes a service to add, with the limits it names or
+// full access without them. With tokensDir (a new agent),
 // the role's token is made there if it is missing, and only its SHA-256 is
 // sent: the token never leaves this machine. The owner approves the request
 // in the dashboard, and picks a proposed service's key there.
@@ -112,6 +113,9 @@ func fileRequest(upstream, role string, services, projects []string, newService 
 			asked = append(asked, "new service "+newService.Name+" (oauth2-client-credentials "+newService.Base+")")
 		} else {
 			asked = append(asked, "new service "+newService.Name+" ("+newService.Base+")")
+		}
+		if l := newService.Limits; l != nil {
+			asked[len(asked)-1] += " limited to " + strings.Join(l.Methods, ", ") + " on " + strings.Join(l.Paths, ", ")
 		}
 	}
 	fmt.Fprintf(stdout, "request %s filed: %s for %s; the owner approves it under Agents in the dashboard\n", out.ID, strings.Join(asked, ", "), role)

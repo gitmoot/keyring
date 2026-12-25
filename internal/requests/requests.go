@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -66,7 +67,8 @@ type Request struct {
 	Fingerprint string   `json:"fingerprint,omitempty"`
 	Services    []string `json:"services"`
 	// NewService proposes a service to add; approving adds it with a key the
-	// owner picks, and gives the agent full access to it.
+	// owner picks, and gives the agent the limits it asked for, or full
+	// access without them.
 	NewService *NewService `json:"new_service,omitempty"`
 	// Projects asks for access to whole projects, services added to them
 	// later included (#111).
@@ -87,15 +89,86 @@ type Request struct {
 // among a shared key's services, so an agent's path would not reliably test
 // this one; the owner sets it on the service page.
 type NewService struct {
-	Name              string                    `json:"name"`
-	Base              string                    `json:"base,omitempty"`
-	Auth              string                    `json:"auth"`
-	Header            string                    `json:"header,omitempty"`
-	Param             string                    `json:"param,omitempty"`
-	Scheme            string                    `json:"scheme,omitempty"`
-	Network           string                    `json:"network,omitempty"`
-	R2                *r2.Config                `json:"r2,omitempty"`
+	Name    string     `json:"name"`
+	Base    string     `json:"base,omitempty"`
+	Auth    string     `json:"auth"`
+	Header  string     `json:"header,omitempty"`
+	Param   string     `json:"param,omitempty"`
+	Scheme  string     `json:"scheme,omitempty"`
+	Network string     `json:"network,omitempty"`
+	R2      *r2.Config `json:"r2,omitempty"`
+	// ClientCredentials may leave the client ID out: a provider shows ID and
+	// secret together, once, so the owner enters both when approving (#308).
 	ClientCredentials *policy.ClientCredentials `json:"client_credentials,omitempty"`
+	// Limits is all the agent asks for; nil asks for full access (#308).
+	Limits *Limits `json:"limits,omitempty"`
+}
+
+const (
+	maxLimitPaths    = 20
+	maxLimitPathSize = 200
+)
+
+// Limits is the access a proposal asks for: the methods and paths it needs,
+// and optionally a cap on calls per UTC day. The approval card shows it and
+// approving grants exactly it.
+type Limits struct {
+	Methods       []string `json:"methods"`
+	Paths         []string `json:"paths"`
+	DailyRequests int      `json:"daily_requests,omitempty"`
+}
+
+// check refuses limits that would not limit (nothing named) and paths the
+// owner's card could not show as they are.
+func (l Limits) check() error {
+	if len(l.Methods) == 0 || len(l.Paths) == 0 {
+		return errors.New("limits name at least one method and one path")
+	}
+	if len(l.Paths) > maxLimitPaths {
+		return fmt.Errorf("limits name at most %d paths", maxLimitPaths)
+	}
+	for i, m := range l.Methods {
+		if slices.Contains(l.Methods[:i], m) {
+			return fmt.Errorf("limits: method %q listed twice", m)
+		}
+	}
+	for i, p := range l.Paths {
+		if len(p) > maxLimitPathSize || strings.ContainsFunc(p, func(r rune) bool { return r <= ' ' || r > '~' }) {
+			return fmt.Errorf("limits: path %q must be printable ASCII without spaces, at most %d characters", p, maxLimitPathSize)
+		}
+		if strings.ContainsAny(p, `?#;\`) {
+			return fmt.Errorf("limits: path %q must be a path only: without a query, #, ; or \\", p)
+		}
+		if slices.Contains(l.Paths[:i], p) {
+			return fmt.Errorf("limits: path %q listed twice", p)
+		}
+	}
+	if err := l.access().Check(); err != nil {
+		return fmt.Errorf("limits: %w", err)
+	}
+	return nil
+}
+
+func (l Limits) access() policy.Access {
+	return policy.Access{Methods: slices.Clone(l.Methods), Paths: slices.Clone(l.Paths), DailyRequests: l.DailyRequests}
+}
+
+// AllPaths reports limits that still allow every path.
+func (l Limits) AllPaths() bool { return slices.Contains(l.Paths, "/") }
+
+func (l *Limits) equal(o *Limits) bool {
+	if l == nil || o == nil {
+		return l == o
+	}
+	return slices.Equal(l.Methods, o.Methods) && slices.Equal(l.Paths, o.Paths) && l.DailyRequests == o.DailyRequests
+}
+
+// LimitedAccess is the grant n asks for, and whether it asked for limits.
+func (n NewService) LimitedAccess() (policy.Access, bool) {
+	if n.Limits == nil {
+		return policy.Access{}, false
+	}
+	return n.Limits.access(), true
 }
 
 // IsBitcoin reports whether this proposes a test-network Bitcoin signing service.
@@ -106,6 +179,20 @@ func (n NewService) IsR2() bool { return n.Auth == policy.AuthR2TempCredentials 
 
 // IsClientCredentials reports whether this proposes an oauth2-client-credentials service.
 func (n NewService) IsClientCredentials() bool { return n.Auth == policy.AuthOAuth2ClientCredentials }
+
+// NeedsClientID reports a client-credentials proposal without its client ID,
+// which the owner then enters with the secret when approving.
+func (n NewService) NeedsClientID() bool {
+	return n.IsClientCredentials() && n.ClientCredentials != nil && n.ClientCredentials.ClientID == ""
+}
+
+// WithClientID is n with the client ID the owner entered.
+func (n NewService) WithClientID(id string) NewService {
+	cc := *n.ClientCredentials
+	cc.ClientID = id
+	n.ClientCredentials = &cc
+	return n
+}
 
 // TokenURLDifferentHost reports whether this client-credentials proposal sends
 // the client secret to a different host than the API base URL.
@@ -194,6 +281,17 @@ func (n NewService) Check() error {
 	}
 	if n.IsClientCredentials() && (n.Header != "" || n.Param != "" || n.Scheme != "" || n.Network != "" || n.R2 != nil) {
 		return fmt.Errorf("service %s: oauth2-client-credentials does not take header, param, scheme, network or r2", n.Name)
+	}
+	if n.Limits != nil {
+		if n.IsBitcoin() || n.IsR2() {
+			return fmt.Errorf("service %s: %s does not take limits", n.Name, n.Auth)
+		}
+		if err := n.Limits.check(); err != nil {
+			return fmt.Errorf("service %s: %w", n.Name, err)
+		}
+	}
+	if n.NeedsClientID() {
+		n = n.WithClientID("ENTERED_WHEN_APPROVING") // the other settings are checked now
 	}
 	return policy.CheckProposedService(n.Name, n.Service(""))
 }
@@ -439,5 +537,6 @@ func sameNewService(a, b *NewService) bool {
 		a.Scheme == b.Scheme &&
 		a.Network == b.Network &&
 		(a.R2 == b.R2 || (a.R2 != nil && b.R2 != nil && *a.R2 == *b.R2)) &&
-		a.ClientCredentials.Equal(b.ClientCredentials)
+		a.ClientCredentials.Equal(b.ClientCredentials) &&
+		a.Limits.equal(b.Limits)
 }
