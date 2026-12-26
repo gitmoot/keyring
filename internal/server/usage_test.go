@@ -57,7 +57,7 @@ func TestUsageResetsDailyAndRestores(t *testing.T) {
 	}
 }
 
-func TestUsageKeepsSevenDaysAcrossRestarts(t *testing.T) {
+func TestUsageKeepsDaysAcrossRestarts(t *testing.T) {
 	up, _ := upstream(t)
 	h, _ := newHandler(t, up.URL, bearer, allowAll)
 	now := time.Date(2026, 9, 20, 12, 0, 0, 0, time.UTC)
@@ -81,7 +81,49 @@ func TestUsageKeepsSevenDaysAcrossRestarts(t *testing.T) {
 	}
 	now = now.AddDate(0, 0, 2) // two quiet days later
 	got := h.Usage()[0]
-	if got.Week() != [7]int{5, 6, 7, 8, 9, 0, 0} || len(got.Past) != 5 {
+	if got.Week() != [7]int{5, 6, 7, 8, 9, 0, 0} || len(got.Past) != 9 {
 		t.Fatalf("week two days later = %v (past %v)", got.Week(), got.Past)
+	}
+	now = now.AddDate(0, 0, 8) // day 38: the 14 days before start on day 24
+	if got := h.Usage()[0]; len(got.Past) != 5 || got.Past["2026-09-24"] != 5 {
+		t.Fatalf("day 38 = %v, want days 24 to 28", got.Past)
+	}
+}
+
+// An agent reads its own counts per day and service (#311), across a restart,
+// pool keys added up, and nothing of another agent.
+func TestAgentReadsItsOwnUsageOnly(t *testing.T) {
+	up, _ := upstream(t)
+	access := policy.Access{Paths: []string{"/v1/a"}, Methods: []string{"GET"}}
+	h, _ := newHandler(t, up.URL, bearer, access)
+	now := time.Date(2026, 9, 27, 10, 0, 0, 0, time.UTC)
+	h.now = func() time.Time { return now }
+	call(h, "GET", "/api/v1/a", testToken, nil)
+	call(h, "GET", "/api/v1/a", testToken, nil)
+	call(h, "GET", "/api/v1/other", testToken, nil)
+	saved := append(h.Usage(),
+		Usage{Role: "phobos", Service: "pool", Key: "K.a", Day: "2026-09-27", Calls: 2},
+		Usage{Role: "phobos", Service: "pool", Key: "K.b", Day: "2026-09-27", Calls: 3, Failed: 1},
+		Usage{Role: "tandem", Service: "secretservice", Day: "2026-09-27", Calls: 9})
+	h, _ = newHandler(t, up.URL, bearer, access)
+	now = now.AddDate(0, 0, 1)
+	h.now = func() time.Time { return now }
+	h.RestoreUsage(saved)
+	call(h, "GET", "/api/v1/a", testToken, nil)
+
+	want := `{"days":[` +
+		`{"day":"2026-09-27","service":"api","calls":3,"failed":1},` +
+		`{"day":"2026-09-27","service":"pool","calls":5,"failed":1},` +
+		`{"day":"2026-09-28","service":"api","calls":1,"failed":0}],"role":"phobos"}` + "\n"
+	for range 2 { // reading is not itself a counted call
+		if w := call(h, "GET", UsagePath, testToken, nil); w.Code != http.StatusOK || w.Body.String() != want {
+			t.Fatalf("own usage: %d %s", w.Code, w.Body)
+		}
+	}
+	if w := call(h, "GET", UsagePath, "wrong-token", nil); w.Code < 400 {
+		t.Fatalf("unknown agent: %d", w.Code)
+	}
+	if w := call(h, "POST", UsagePath, testToken, nil); w.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST: %d", w.Code)
 	}
 }
