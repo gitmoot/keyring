@@ -10,9 +10,14 @@
       "image": "./Dockerfile",
       "image_build_context": "../..",
       "instance_type": "basic",
-      "max_instances": 50
+      "max_instances": 50,
+      "observability": { "logs": { "enabled": false } } // see below
     }
   ],
+  // Off: Cloudflare stores the request URL with every stored log line, also
+  // without invocation logs, and the container's audit holds paths. Both can
+  // contain a person's search words, calendar or message IDs.
+  "observability": { "enabled": false },
   "durable_objects": {
     "bindings": [{ "name": "KEYRING", "class_name": "KeyringInstance" }]
   },

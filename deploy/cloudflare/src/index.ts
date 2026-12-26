@@ -279,6 +279,12 @@ const K_LAST_USED = "lastUsed";
  * sealed state (consentStamp; before return origins, the bare public_url).
  */
 const K_CONSENT = "consentPublicUrl";
+/**
+ * Pauses before a start is tried again when the container stops, or the
+ * platform refuses it, within one wait. A refusal comes back at once and may
+ * last some seconds.
+ */
+const RELAUNCH_MS = [2_000, 5_000];
 /** lastUsed is written to storage at most this often. */
 const LAST_USED_WRITE_MS = 30 * 1000;
 
@@ -362,6 +368,10 @@ export class KeyringInstance extends DurableObject<Env> {
 		this.starting = true;
 		try {
 			await this.startAndUnlock(m, c);
+		} catch (e) {
+			if (e instanceof Deleted || e instanceof KeyringError) throw e;
+			console.error(`keyring not started (${m.id}):`, String(e));
+			throw new NotStarted(String(e).slice(0, 300));
 		} finally {
 			this.starting = false;
 		}
@@ -376,7 +386,20 @@ export class KeyringInstance extends DurableObject<Env> {
 	private async startAndUnlock(m: Identity, c: Container): Promise<void> {
 		const adminHash = await sha256Hex(m.adminToken);
 		if (this.deleted) throw new Deleted();
-		if (!c.running) {
+		const mine = this.ready;
+		let up = false;
+		// The container has to be started: `running` is not relied on right
+		// after start(), so an ended start is known from its monitor.
+		let stopped = !c.running;
+		let launches = 0;
+		let launchAt = 0;
+		let last: unknown;
+		let exit: unknown; // why a started container ended; says more than last
+		const launch = () => {
+			launchAt = Date.now() + (RELAUNCH_MS[launches] ?? 0);
+			launches++;
+			stopped = false;
+			this.inactivityConfigured = false;
 			console.log(`keyring container starting (${m.id})`);
 			c.start({
 				enableInternet: true,
@@ -386,19 +409,40 @@ export class KeyringInstance extends DurableObject<Env> {
 					"--admin-token-sha256", adminHash,
 				],
 			});
-			const mine = this.ready;
 			c.monitor()
-				.catch((e) => console.error("keyring container stopped:", String(e)))
+				.catch((e) => {
+					exit = e;
+					console.error("keyring container stopped:", String(e));
+				})
 				.finally(() => {
+					if (!up) stopped = true; // the loop below starts it again
 					// Only the start this monitor belongs to is forgotten.
-					if (this.ready === mine) this.ready = null;
+					else if (this.ready === mine) this.ready = null;
 				});
-		}
-		await c.setInactivityTimeout(INACTIVITY_MS);
-		this.inactivityConfigured = true;
+		};
 		for (let i = 0; ; i++) {
 			if (this.deleted) throw new Deleted();
 			try {
+				// A container found running but already exiting has no monitor here.
+				if (launches === 0 && !c.running) stopped = true;
+				if (stopped) {
+					if (launches > RELAUNCH_MS.length) break;
+					if (Date.now() < launchAt) {
+						await scheduler.wait(250);
+						continue;
+					}
+					i = 0; // each start gets the full wait
+					try {
+						launch();
+					} catch (e) {
+						stopped = true;
+						throw e;
+					}
+				}
+				if (!this.inactivityConfigured) {
+					await c.setInactivityTimeout(INACTIVITY_MS);
+					this.inactivityConfigured = true;
+				}
 				const r = await this.adminCall(m, "GET", "/status", undefined, 1000);
 				if (r.ok) {
 					const s = await reply(r);
@@ -409,15 +453,19 @@ export class KeyringInstance extends DurableObject<Env> {
 						await this.adminJSON(m, "POST", "/unlock", { data_key: await this.dataKey(m), state: sealed.state, usage });
 						console.log(`keyring unlocked from sealed state v${sealed.version} (${m.id})`);
 					}
-					break;
+					if (!stopped) {
+						up = true;
+						return;
+					}
 				}
 			} catch (e) {
 				if (e instanceof Deleted || e instanceof KeyringError) throw e;
-				// not listening yet
+				last = e; // not listening yet
 			}
-			if (i >= 60) throw new KeyringError(503, "the keyring container did not start");
+			if (i >= 60) break;
 			await scheduler.wait(250);
 		}
+		throw new Error(`the keyring container did not start (${launches} starts): ${String(exit ?? last)}`);
 	}
 
 	/** Records a call; stores it now and then, never while deleting. */
@@ -734,6 +782,7 @@ export class KeyringInstance extends DurableObject<Env> {
 				return response;
 			} catch (e) {
 				const f = failure(e);
+				if (e instanceof NotStarted) return json(f.status, { error: f.error, cause: e.reason }, { "retry-after": "5" });
 				return json(f.status, { error: f.error });
 			} finally {
 				this.inFlight--;
@@ -844,6 +893,13 @@ class KeyringError extends Error {
 	}
 }
 
+/** The container never came up, so nothing was forwarded: any call may be repeated. */
+class NotStarted extends KeyringError {
+	constructor(readonly reason: string) {
+		super(503, "keyring_not_started");
+	}
+}
+
 /** The JSON body of a keyring reply; {} if it is not JSON. */
 async function reply(r: Response): Promise<Reply> {
 	const body: unknown = await r.json().catch(() => ({}));
@@ -852,6 +908,7 @@ async function reply(r: Response): Promise<Reply> {
 
 function failure(e: unknown): { status: number; error: string } {
 	if (e instanceof KeyringError) return { status: e.status, error: e.message };
+	if (!(e instanceof Deleted)) console.error("keyring unavailable:", String(e));
 	return { status: 502, error: "keyring unavailable" };
 }
 
