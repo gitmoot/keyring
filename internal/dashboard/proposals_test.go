@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"html"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -47,7 +49,7 @@ func TestApprovingAProposedServiceWithAnExistingKey(t *testing.T) {
 	req := e.propose()
 	page := e.request("GET", "/access", nil).Body.String()
 	for _, want := range []string{"A new service <b>echo</b>", e.proxy.Config().Services["api"].Base, "Authorization: Bearer",
-		"not HTTPS", `<option value="API_KEY">API_KEY</option>`, `name="new_key" value="ECHO_API_KEY"`} {
+		"not HTTPS", `<option value="API_KEY" selected>API_KEY</option>`, `name="new_key" value="ECHO_API_KEY"`} {
 		if !strings.Contains(page, want) {
 			t.Fatalf("request card lacks %q:\n%s", want, page)
 		}
@@ -854,5 +856,257 @@ func TestR2ApproveExistingMalformedKeyRefused(t *testing.T) {
 	}
 	if _, exists := e.proxy.Config().Services["r2-existing-bad"]; exists {
 		t.Fatal("refused approval added service")
+	}
+}
+
+var (
+	keySelectRe     = regexp.MustCompile(`<select name="key">([\s\S]*?)</select>`)
+	selectedOptRe   = regexp.MustCompile(`<option value="([^"]*)" selected>`)
+	newKeyInputRe   = regexp.MustCompile(`name="new_key" value="([^"]*)"`)
+	requestCardStop = `</form>`
+)
+
+// requestCardHTML returns the <form> HTML for request id from /access.
+func requestCardHTML(t *testing.T, page, id string) string {
+	t.Helper()
+	marker := `action="/requests/` + id + `"`
+	start := strings.Index(page, marker)
+	if start < 0 {
+		t.Fatalf("card for request %s not found in page", id)
+	}
+	end := strings.Index(page[start:], requestCardStop)
+	if end < 0 {
+		t.Fatalf("card for request %s not closed", id)
+	}
+	return page[start : start+end+len(requestCardStop)]
+}
+
+// selectedKeyFromCard returns the preselected <select name="key"> value and
+// prefilled new_key value from a request card, failing if not exactly one
+// option is selected.
+func selectedKeyFromCard(t *testing.T, card string) (key, newKey string) {
+	t.Helper()
+	sm := keySelectRe.FindStringSubmatch(card)
+	if sm == nil {
+		t.Fatalf("card has no key select:\n%s", card)
+	}
+	opts := selectedOptRe.FindAllStringSubmatch(sm[1], -1)
+	if len(opts) != 1 {
+		t.Fatalf("key select has %d selected options, want 1:\n%s", len(opts), sm[1])
+	}
+	key = html.UnescapeString(opts[0][1])
+	if nm := newKeyInputRe.FindStringSubmatch(card); nm != nil {
+		newKey = html.UnescapeString(nm[1])
+	}
+	return key, newKey
+}
+
+func TestProposedServiceKeyPreselectionBearerHeaderQuery(t *testing.T) {
+	t.Run("one match preselected and submitting unchanged links to it", func(t *testing.T) {
+		e := newEnv(t)
+		// Propose a new bearer service at the same origin (different path) as existing "api".
+		base := e.proxy.Config().Services["api"].Base + "/v2"
+		req := e.proposeService(requests.NewService{Name: "echo-v2", Base: base, Auth: policy.AuthBearer})
+
+		page := e.request("GET", "/access", nil).Body.String()
+		card := requestCardHTML(t, page, req.ID)
+		gotKey, gotNewKey := selectedKeyFromCard(t, card)
+		if gotKey != "API_KEY" {
+			t.Fatalf("preselected key = %q, want API_KEY\ncard:\n%s", gotKey, card)
+		}
+		wantNote := "This key is already used by service api for the same server; choose &#39;A new key&#39; if this service should have its own."
+		if !strings.Contains(card, wantNote) {
+			t.Fatalf("card missing preselection note %q:\n%s", wantNote, card)
+		}
+
+		// Submit the form unchanged with the preselected key and prefilled new_key.
+		w := e.approve(req, url.Values{"key": {gotKey}, "new_key": {gotNewKey}})
+		if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/access?done=approved" {
+			t.Fatalf("approve unchanged: %d loc=%q body=%s", w.Code, w.Header().Get("Location"), w.Body.String())
+		}
+		if svc := e.proxy.Config().Services["echo-v2"]; svc.Key != "API_KEY" {
+			t.Fatalf("echo-v2 key = %q, want API_KEY", svc.Key)
+		}
+		e.seenAuth.Store("")
+		if code := e.call("GET", "/echo-v2/ping", token); code != http.StatusOK || e.seenAuth.Load() != "Bearer "+oldValue {
+			t.Fatalf("call echo-v2: %d, upstream auth=%q", code, e.seenAuth.Load())
+		}
+	})
+
+	t.Run("default port and host case match; header and query match their own auth kind", func(t *testing.T) {
+		e := newEnv(t)
+		for name, val := range map[string]string{"HDR_KEY": "hdr-secret", "QRY_KEY": "qry-secret"} {
+			if err := store.Set(e.backend.StorePath, name, val); err != nil {
+				t.Fatal(err)
+			}
+		}
+		e.withService("hdr-svc", policy.Service{Base: "https://api.example.com/v1", Key: "HDR_KEY", Auth: policy.AuthHeader, Header: "X-Api-Key"})
+		e.withService("qry-svc", policy.Service{Base: "https://query.example.com:443/v1", Key: "QRY_KEY", Auth: policy.AuthQuery, Param: "api_key"})
+		e.reload(t)
+
+		rHdr := e.proposeService(requests.NewService{Name: "hdr-new", Base: "https://API.EXAMPLE.COM:443/v2", Auth: policy.AuthHeader, Header: "X-Other-Key"})
+		rQry := e.proposeService(requests.NewService{Name: "qry-new", Base: "https://query.example.com/v2", Auth: policy.AuthQuery, Param: "key"})
+		// Same origin as hdr-svc, but different auth kind (bearer vs header).
+		rDiffAuth := e.proposeService(requests.NewService{Name: "diff-auth", Base: "https://api.example.com/v2", Auth: policy.AuthBearer})
+		// Different port on same host.
+		rDiffPort := e.proposeService(requests.NewService{Name: "diff-port", Base: "https://api.example.com:8443/v2", Auth: policy.AuthHeader, Header: "X-Api-Key"})
+		// Different scheme (https vs existing http loopback "api").
+		rDiffScheme := e.proposeService(requests.NewService{Name: "diff-scheme", Base: strings.Replace(e.proxy.Config().Services["api"].Base, "http://", "https://", 1), Auth: policy.AuthBearer})
+		// Different host.
+		rDiffHost := e.proposeService(requests.NewService{Name: "diff-host", Base: "https://other.example.com/v2", Auth: policy.AuthHeader, Header: "X-Api-Key"})
+
+		page := e.request("GET", "/access", nil).Body.String()
+		if k, _ := selectedKeyFromCard(t, requestCardHTML(t, page, rHdr.ID)); k != "HDR_KEY" {
+			t.Errorf("header match: got %q, want HDR_KEY", k)
+		}
+		if k, _ := selectedKeyFromCard(t, requestCardHTML(t, page, rQry.ID)); k != "QRY_KEY" {
+			t.Errorf("query match: got %q, want QRY_KEY", k)
+		}
+		for name, id := range map[string]string{
+			"different auth kind": rDiffAuth.ID,
+			"different port":      rDiffPort.ID,
+			"different scheme":    rDiffScheme.ID,
+			"different host":      rDiffHost.ID,
+		} {
+			card := requestCardHTML(t, page, id)
+			if k, _ := selectedKeyFromCard(t, card); k != newKeyChoice {
+				t.Errorf("%s: got %q, want %q", name, k, newKeyChoice)
+			}
+			if strings.Contains(card, "already used by") || strings.Contains(card, "Stored keys for this server") {
+				t.Errorf("%s: unexpected preselection note in card:\n%s", name, card)
+			}
+		}
+	})
+
+	t.Run("two different keys on one origin leave A new key with note", func(t *testing.T) {
+		e := newEnv(t)
+		if err := store.Set(e.backend.StorePath, "API_KEY_2", "second-secret"); err != nil {
+			t.Fatal(err)
+		}
+		base := e.proxy.Config().Services["api"].Base
+		e.withService("api2", policy.Service{Base: base + "/other", Key: "API_KEY_2", Auth: policy.AuthBearer})
+		e.reload(t)
+
+		req := e.proposeService(requests.NewService{Name: "api3", Base: base + "/third", Auth: policy.AuthBearer})
+		page := e.request("GET", "/access", nil).Body.String()
+		card := requestCardHTML(t, page, req.ID)
+		if k, _ := selectedKeyFromCard(t, card); k != newKeyChoice {
+			t.Fatalf("two matching keys: got %q, want %q", k, newKeyChoice)
+		}
+		if !strings.Contains(card, "Stored keys for this server already exist; pick one from the list if this service should share it.") {
+			t.Fatalf("card missing several-keys note:\n%s", card)
+		}
+	})
+
+	t.Run("pooled key bare name is never preselected", func(t *testing.T) {
+		e := newEnv(t)
+		for name, val := range map[string]string{"POOL_KEYS.1": "val-1", "POOL_KEYS.2": "val-2"} {
+			if err := store.Set(e.backend.StorePath, name, val); err != nil {
+				t.Fatal(err)
+			}
+		}
+		e.withService("pooled", policy.Service{Base: "https://pool.example.com/v1", Key: "POOL_KEYS", Auth: policy.AuthBearer, KeyPool: true})
+		e.reload(t)
+
+		req := e.proposeService(requests.NewService{Name: "pooled-new", Base: "https://pool.example.com/v2", Auth: policy.AuthBearer})
+		page := e.request("GET", "/access", nil).Body.String()
+		card := requestCardHTML(t, page, req.ID)
+		if k, _ := selectedKeyFromCard(t, card); k != newKeyChoice {
+			t.Fatalf("pooled key: got %q, want %q", k, newKeyChoice)
+		}
+	})
+}
+
+func TestProposedServiceKeyPreselectionClientCredentials(t *testing.T) {
+	e := newEnv(t)
+	if err := store.Set(e.backend.StorePath, "CC_SECRET", "cc-stored-secret-012345"); err != nil {
+		t.Fatal(err)
+	}
+	e.withService("cloud-a", policy.Service{
+		Base: "https://api-a.example.com",
+		Key:  "CC_SECRET",
+		Auth: policy.AuthOAuth2ClientCredentials,
+		ClientCredentials: &policy.ClientCredentials{
+			TokenURL: "https://auth.example.com/token",
+			ClientID: "client-1",
+			Scope:    "read",
+			Body:     "form",
+		},
+	})
+	e.reload(t)
+
+	// 1. Equal client_credentials settings (empty body == "form"), different Base: preselects CC_SECRET.
+	rMatch := e.proposeService(requests.NewService{
+		Name: "cloud-b",
+		Base: "https://api-b.example.com",
+		Auth: policy.AuthOAuth2ClientCredentials,
+		ClientCredentials: &policy.ClientCredentials{
+			TokenURL: "https://auth.example.com/token",
+			ClientID: "client-1",
+			Scope:    "read",
+		},
+	})
+	// 2. Different client_id: not preselected.
+	rDiffID := e.proposeService(requests.NewService{
+		Name: "cloud-diff-id",
+		Base: "https://api-a.example.com",
+		Auth: policy.AuthOAuth2ClientCredentials,
+		ClientCredentials: &policy.ClientCredentials{
+			TokenURL: "https://auth.example.com/token",
+			ClientID: "client-2",
+			Scope:    "read",
+		},
+	})
+	// 3. Different scope: not preselected.
+	rDiffScope := e.proposeService(requests.NewService{
+		Name: "cloud-diff-scope",
+		Base: "https://api-a.example.com",
+		Auth: policy.AuthOAuth2ClientCredentials,
+		ClientCredentials: &policy.ClientCredentials{
+			TokenURL: "https://auth.example.com/token",
+			ClientID: "client-1",
+			Scope:    "write",
+		},
+	})
+
+	page := e.request("GET", "/access", nil).Body.String()
+	matchCard := requestCardHTML(t, page, rMatch.ID)
+	gotKey, gotNewKey := selectedKeyFromCard(t, matchCard)
+	if gotKey != "CC_SECRET" {
+		t.Fatalf("client-credentials match: got %q, want CC_SECRET\ncard:\n%s", gotKey, matchCard)
+	}
+	if !strings.Contains(matchCard, "This key is already used by service cloud-a for the same server; choose &#39;A new key&#39; if this service should have its own.") {
+		t.Fatalf("client-credentials match missing note:\n%s", matchCard)
+	}
+	if k, _ := selectedKeyFromCard(t, requestCardHTML(t, page, rDiffID.ID)); k != newKeyChoice {
+		t.Fatalf("different client ID: got %q, want %q", k, newKeyChoice)
+	}
+	if k, _ := selectedKeyFromCard(t, requestCardHTML(t, page, rDiffScope.ID)); k != newKeyChoice {
+		t.Fatalf("different scope: got %q, want %q", k, newKeyChoice)
+	}
+
+	// Typing a new client secret while the preselected stored key is selected must fail clearly, never silently drop it.
+	typedSecret := "typed-client-secret-must-not-be-dropped"
+	wErr := e.approve(rMatch, url.Values{"key": {gotKey}, "new_key": {gotNewKey}, "new_key_value": {typedSecret}})
+	if wErr.Code != http.StatusConflict {
+		t.Fatalf("typed secret with stored key selected: got %d, want 409 (%s)", wErr.Code, wErr.Body.String())
+	}
+	if !strings.Contains(wErr.Body.String(), "choose &#39;A new key&#39; to store the client secret you typed") {
+		t.Fatalf("typed secret refusal unclear: %s", wErr.Body.String())
+	}
+	if strings.Contains(wErr.Body.String(), typedSecret) || strings.Contains(e.audit.String(), typedSecret) {
+		t.Fatal("typed client secret was echoed in error or audit")
+	}
+	if _, exists := e.proxy.Config().Services["cloud-b"]; exists {
+		t.Fatal("refused approval created cloud-b")
+	}
+
+	// Submitting unchanged (empty new_key_value) links cloud-b to CC_SECRET.
+	wOK := e.approve(rMatch, url.Values{"key": {gotKey}, "new_key": {gotNewKey}})
+	if wOK.Code != http.StatusSeeOther || wOK.Header().Get("Location") != "/access?done=approved" {
+		t.Fatalf("approve client-credentials unchanged: %d loc=%q body=%s", wOK.Code, wOK.Header().Get("Location"), wOK.Body.String())
+	}
+	if svc := e.proxy.Config().Services["cloud-b"]; svc.Key != "CC_SECRET" {
+		t.Fatalf("cloud-b key = %q, want CC_SECRET", svc.Key)
 	}
 }

@@ -291,8 +291,9 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 {{if .TokenURLDifferentHost}}<p class="warnbox">The token URL is on another host than the base URL: the client secret goes to the token URL host, and the minted bearer token goes only to the base URL host.</p>{{end}}
 {{if .Plain}}<p class="warnbox">This address is not HTTPS: the token would cross the network unencrypted.</p>{{end}}
 {{if index $.Taken $rq.ID}}<p class="warnbox">A service named {{.Name}} exists now, so this proposal cannot be approved: decline it.</p>{{end}}
-<div class="two"><label>Client secret key<select name="key"><option value="{{$.NewKeyChoice}}" selected>A new key (enter the client secret below, or add it later on the Keys page)</option>{{range index $.KeyMenu $rq.ID}}<option value="{{.}}">{{.}}</option>{{end}}</select></label>
+{{$kd := index $.KeyDefault $rq.ID}}<div class="two"><label>Client secret key<select name="key"><option value="{{$.NewKeyChoice}}"{{if not $kd.Key}} selected{{end}}>A new key (enter the client secret below, or add it later on the Keys page)</option>{{range index $.KeyMenu $rq.ID}}<option value="{{.}}"{{if eq . $kd.Key}} selected{{end}}>{{.}}</option>{{end}}</select></label>
 <label>Name of the new key<input name="new_key" value="{{index $.KeySuggest $rq.ID}}" autocomplete="off" spellcheck="false" autocapitalize="none"></label></div>
+{{with $kd.Note}}<p class="hint">{{.}}</p>{{end}}
 {{if .NeedsClientID}}<label>Client ID (from the provider, shown with the secret; agents can see the ID)<input name="client_id" autocomplete="off" spellcheck="false" autocapitalize="none"></label>
 {{end}}<label>Client secret (optional; enter it yourself here, or leave empty to add on the Keys page or let {{$rq.Role}} store it once)<input type="password" name="new_key_value" autocomplete="off" placeholder="client secret"></label>
 <p class="hint">{{if .NeedsClientID}}Create the client at the provider now and enter both values here before you approve: many providers show the secret only once.{{else}}You enter the client secret for <code>{{.ClientCredentials.ClientID}}</code>.{{end}} The secret is sent only to <code>{{.ClientCredentials.TokenURL}}</code> and never to callers; the token endpoint is refused through the proxy. Leave the secret empty to add it later on the Keys page, or to let {{$rq.Role}} store it once with <code>keyring store-key</code>.</p>
@@ -300,8 +301,9 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 <p>Calls go to <code>{{.Base}}</code>; the key is sent as {{.SentAs}}.</p>
 {{if .Plain}}<p class="warnbox">This address is not HTTPS: the key would cross the network unencrypted.</p>{{end}}
 {{if index $.Taken $rq.ID}}<p class="warnbox">A service named {{.Name}} exists now, so this proposal cannot be approved: decline it.</p>{{end}}
-<div class="two"><label>Key it sends (to {{.Base}})<select name="key"><option value="{{$.NewKeyChoice}}" selected>A new key, added later (by you or the agent)</option>{{range index $.KeyMenu $rq.ID}}<option value="{{.}}">{{.}}</option>{{end}}</select></label>
+{{$kd := index $.KeyDefault $rq.ID}}<div class="two"><label>Key it sends (to {{.Base}})<select name="key"><option value="{{$.NewKeyChoice}}"{{if not $kd.Key}} selected{{end}}>A new key, added later (by you or the agent)</option>{{range index $.KeyMenu $rq.ID}}<option value="{{.}}"{{if eq . $kd.Key}} selected{{end}}>{{.}}</option>{{end}}</select></label>
 <label>Name of the new key<input name="new_key" value="{{index $.KeySuggest $rq.ID}}" autocomplete="off" spellcheck="false" autocapitalize="none"></label></div>
+{{with $kd.Note}}<p class="hint">{{.}}</p>{{end}}
 <p class="hint">Leaving a new key empty lets {{$rq.Role}} store a key whenever it is empty (write-only: it can never read or replace it; after deleting a key, remove the agent's access too if it must not add another), or you can add it on the Keys page. Pick an existing key only if it belongs to this server: it is sent there on every call.</p>{{end}}{{end}}
 {{if .Projects}}<p>Full access to the whole project{{if gt (len .Projects) 1}}s{{end}} {{range $i, $p := .Projects}}{{if $i}}, {{end}}<a class="chip" href="/projects/{{$p}}">{{$p}}</a>{{end}}, services added later included</p>
 <p class="hint">To give less, decline and use "Give an agent access" on the project page instead.</p>{{end}}
