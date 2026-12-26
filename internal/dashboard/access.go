@@ -280,6 +280,7 @@ func (b *Backend) accessPage(w http.ResponseWriter, r *http.Request, sid string)
 	// proposal). A store that cannot be read is reported once; the agents
 	// and requests still show. A name taken since filing offers no key.
 	keyMenu := map[string][]string{}
+	keyDefaults := map[string]keyDefault{}
 	suggest, taken := map[string]string{}, map[string]bool{}
 	bitcoinKeyTaken := map[string]*bitcoinKeyConflict{}
 	var keys map[string]string
@@ -307,6 +308,7 @@ func (b *Backend) accessPage(w http.ResponseWriter, r *http.Request, sid string)
 		suggest[p.ID] = suggestedKey(p.NewService.Name)
 		choices, isTaken := proposedKeyChoices(cfg.AccessList, cfg.NotifyTokenKey(), keys, p.NewService)
 		keyMenu[p.ID] = choices
+		keyDefaults[p.ID] = proposedKeyDefault(cfg.AccessList, choices, p.NewService)
 		if isTaken {
 			taken[p.ID] = true
 		}
@@ -315,7 +317,7 @@ func (b *Backend) accessPage(w http.ResponseWriter, r *http.Request, sid string)
 		"Services": services, "Rows": rows, "Notice": notice, "Requests": pending, "Error": errMsg, "Columns": cols,
 		"Project": project, "ProjectFilters": projectChips, "Mainnet": mainnet,
 		"MainnetMaxTx": policy.BitcoinMainnetMaxSatsPerTx, "MainnetMaxDay": policy.BitcoinMainnetMaxSatsPerDay,
-		"KeyMenu": keyMenu, "KeySuggest": suggest, "NewKeyChoice": newKeyChoice, "Taken": taken,
+		"KeyMenu": keyMenu, "KeyDefault": keyDefaults, "KeySuggest": suggest, "NewKeyChoice": newKeyChoice, "Taken": taken,
 		"BitcoinKeyTaken": bitcoinKeyTaken,
 		// Reveals whose seal service was removed: never opened, only
 		// marked done.

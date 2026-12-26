@@ -118,6 +118,111 @@ func proposedKeyChoices(access policy.AccessList, notifyToken string, keys map[s
 	return choices, false
 }
 
+// keyDefault is the approval card's preselected key and the short note shown
+// next to the key menu. Key is "" when "A new key" stays selected.
+type keyDefault struct {
+	Key      string
+	Services []string
+	Several  bool
+}
+
+// Note returns the plain-English hint shown beside the key menu, or "" when
+// no existing service matches.
+func (d keyDefault) Note() string {
+	if d.Key != "" {
+		if len(d.Services) == 1 {
+			return "This key is already used by service " + d.Services[0] + " for the same server; choose 'A new key' if this service should have its own."
+		}
+		return "This key is already used by services " + strings.Join(d.Services, ", ") + " for the same server; choose 'A new key' if this service should have its own."
+	}
+	if d.Several {
+		return "Stored keys for this server already exist; pick one from the list if this service should share it."
+	}
+	return ""
+}
+
+type urlOrigin struct {
+	scheme, host, port string
+}
+
+// baseOrigin returns the normalised scheme, host and port of raw, folding
+// default ports (80 for http, 443 for https) so explicit and implicit default
+// ports compare equal.
+func baseOrigin(raw string) (urlOrigin, bool) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Hostname() == "" {
+		return urlOrigin{}, false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if port == "" {
+		switch scheme {
+		case "https":
+			port = "443"
+		case "http":
+			port = "80"
+		}
+	}
+	return urlOrigin{scheme: scheme, host: host, port: port}, true
+}
+
+// proposedKeyDefault preselects an offered stored key when exactly one
+// distinct offered key already backs a matching existing service. R2 and
+// Bitcoin proposals are left unchanged.
+func proposedKeyDefault(access policy.AccessList, choices []string, svc *requests.NewService) keyDefault {
+	if svc == nil || len(choices) == 0 || svc.IsBitcoin() || svc.IsR2() {
+		return keyDefault{}
+	}
+	var wantOrigin urlOrigin
+	if !svc.IsClientCredentials() {
+		switch svc.Auth {
+		case policy.AuthBearer, policy.AuthHeader, policy.AuthQuery:
+		default:
+			return keyDefault{}
+		}
+		var ok bool
+		if wantOrigin, ok = baseOrigin(svc.Base); !ok {
+			return keyDefault{}
+		}
+	}
+	offered := make(map[string]bool, len(choices))
+	for _, c := range choices {
+		offered[c] = true
+	}
+	byKey := map[string][]string{}
+	for _, svcName := range sortedNames(access.Services) {
+		existing := access.Services[svcName]
+		// Never preselect a pooled key's bare name, and only consider keys
+		// the menu already offers.
+		if existing.KeyPool || existing.Auth != svc.Auth || !offered[existing.Key] {
+			continue
+		}
+		if svc.IsClientCredentials() {
+			if !existing.ClientCredentials.Equal(svc.ClientCredentials) {
+				continue
+			}
+		} else {
+			gotOrigin, ok := baseOrigin(existing.Base)
+			if !ok || gotOrigin != wantOrigin {
+				continue
+			}
+		}
+		byKey[existing.Key] = append(byKey[existing.Key], svcName)
+	}
+	switch len(byKey) {
+	case 0:
+		return keyDefault{}
+	case 1:
+		for key, svcs := range byKey {
+			return keyDefault{Key: key, Services: svcs}
+		}
+	default:
+		return keyDefault{Several: true}
+	}
+	return keyDefault{}
+}
+
 // proposedKey is the key the owner picked for the proposed service svc: a
 // stored key that fits it, or the name of a new key to add later that no
 // stored key or other service uses.
@@ -463,7 +568,11 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 		})
 	} else if s := req.NewService; s != nil && (s.IsR2() || s.IsClientCredentials()) && strings.TrimSpace(r.PostFormValue("new_key_value")) != "" {
 		if r.PostFormValue("key") != newKeyChoice {
-			refuse("leave the new key value empty when picking an existing key from the list.")
+			if s.IsClientCredentials() {
+				refuse("choose 'A new key' to store the client secret you typed, or leave the client secret empty to use the selected key.")
+			} else {
+				refuse("leave the new key value empty when picking an existing key from the list.")
+			}
 			return
 		}
 		rawVal := r.PostFormValue("new_key_value")
