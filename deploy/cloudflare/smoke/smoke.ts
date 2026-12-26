@@ -98,7 +98,8 @@ class FakeContainer {
 	// the last start() has exited, including one still starting.
 	async monitor() {
 		while (this.pending) await Bun.sleep(5);
-		await this.proc?.exited;
+		const code = await this.proc?.exited;
+		if (code === 1) throw new Error("fake: exit code 1");
 	}
 	async destroy() {
 		// Like the runtime's destroy(), this also ends a start under way.
@@ -623,10 +624,10 @@ try {
 		let c = await cold(["throw", "exit"]);
 		expect("two failed starts, then up: the keyring itself answers both calls", [c.res.map((x) => x.status), c.starts], [[401, 401], 3]);
 		// ...and one that never comes up says that nothing was forwarded.
-		c = await cold(["throw", "exit", "throw", "throw"]);
+		c = await cold(["throw", "exit", "throw"]);
 		expect("never up", [c.res.map((x) => [x.status, x.headers.get("retry-after")]), c.starts], [[[503, "5"], [503, "5"]], 3]);
 		expect("never up: fixed code", await stringField(c.res[0].clone(), "error"), "keyring_not_started");
-		expect("never up: the cause", await stringField(c.res[0], "cause"), "Error: the keyring container did not start (3 starts): Error: fake: no capacity");
+		expect("never up: the cause", await stringField(c.res[0], "cause"), "Error: the keyring container did not start (3 starts): Error: fake: exit code 1");
 		cf.badStarts = [];
 		expect("the next call starts it again", (await call("GET", `/admin/instances/${kf}/services`, ADMIN)).status, 200);
 		// A container still running when the call arrives, but on its way out.

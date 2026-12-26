@@ -394,6 +394,7 @@ export class KeyringInstance extends DurableObject<Env> {
 		let launches = 0;
 		let launchAt = 0;
 		let last: unknown;
+		let exit: unknown; // why a started container ended; says more than last
 		const launch = () => {
 			launchAt = Date.now() + (RELAUNCH_MS[launches] ?? 0);
 			launches++;
@@ -409,7 +410,10 @@ export class KeyringInstance extends DurableObject<Env> {
 				],
 			});
 			c.monitor()
-				.catch((e) => console.error("keyring container stopped:", String(e)))
+				.catch((e) => {
+					exit = e;
+					console.error("keyring container stopped:", String(e));
+				})
 				.finally(() => {
 					if (!up) stopped = true; // the loop below starts it again
 					// Only the start this monitor belongs to is forgotten.
@@ -461,7 +465,7 @@ export class KeyringInstance extends DurableObject<Env> {
 			if (i >= 60) break;
 			await scheduler.wait(250);
 		}
-		throw new Error(`the keyring container did not start (${launches} starts): ${String(last)}`);
+		throw new Error(`the keyring container did not start (${launches} starts): ${String(exit ?? last)}`);
 	}
 
 	/** Records a call; stores it now and then, never while deleting. */

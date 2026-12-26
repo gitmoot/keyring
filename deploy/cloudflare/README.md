@@ -24,7 +24,7 @@ The DO keeps each item under its own storage key, so writers of different items 
 | Daily counts | the container; the DO saves `GET /usage` every minute and before stopping the container, and passes it back on unlock | a restart does not reset a daily limit |
 | Consent links | the container's memory | the DO keeps the container running until the last link and its sign-in have expired (#50) |
 | Consent public URL | the container's sealed state; the DO keeps the last one sent (`consentPublicUrl`) | follows `PUBLIC_BASE`; see [Changing `PUBLIC_BASE`](#changing-public_base) |
-| Audit | the container's stdout; not stored, as `wrangler.jsonc` leaves `observability` out | never a key value or token, but paths, which can hold a person's calendar or message IDs |
+| Audit | the container's stdout; not stored, as `wrangler.jsonc` switches `observability` off | never a key value or token, but paths, which can hold a person's calendar or message IDs |
 | Container disk | transient Google CLI configuration under private `/var/lib/keyring/google` | never a durable credential store; persisted credentials belong in sealed state |
 
 ## Routes
