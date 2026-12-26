@@ -90,7 +90,7 @@ type Handler struct {
 	saveRefreshToken func(service, keyName string, expected policy.OAuth2, oldToken, newToken string) (bool, error)
 	// Set before serving in an instance: records a provider rejection or
 	// successful renewal in sealed state so status survives restarts.
-	onOAuthResult func(ctx context.Context, keyName, refresh, secret string, rejected bool, reason string)
+	onOAuthResult func(keyName, refresh, secret string, rejected bool, reason string)
 	// Set before serving: persists an agent-supplied key for an empty service
 	// through the single store-writer lock and fence.
 	saveAgentKey AgentKeySaver
@@ -110,7 +110,7 @@ func (h *Handler) SetOAuthRefreshSaver(fn func(service, keyName string, expected
 // rejects a refresh token or client (rejected=true) or issues an access token
 // (rejected=false). Transient failures do not invoke it. Must be set before
 // serving.
-func (h *Handler) SetOAuthResult(fn func(ctx context.Context, keyName, refresh, secret string, rejected bool, reason string)) {
+func (h *Handler) SetOAuthResult(fn func(keyName, refresh, secret string, rejected bool, reason string)) {
 	h.onOAuthResult = fn
 }
 
@@ -348,8 +348,9 @@ func (h *Handler) SwapWithMeta(config *policy.Config, keys map[string]string, or
 			snap.bitcoinKeyClash[name] = other
 		}
 	}
+	old := h.snap.Load()
 	var previous map[string]*apnsSigner
-	if old := h.snap.Load(); old != nil {
+	if old != nil {
 		previous = old.apns
 	}
 	snap.apns = apnsSigners(config, keys, previous)
@@ -359,6 +360,9 @@ func (h *Handler) SwapWithMeta(config *policy.Config, keys map[string]string, or
 	snap.gens = h.pool.generations(h.snap.Load(), keys)
 	h.snap.Store(snap)
 	h.pool.mu.Unlock()
+	if old != nil {
+		h.forgetChangedOAuthClients(old, snap)
+	}
 	h.retainOAuth(config, keys)
 	h.retainGoogle(config)
 	h.pruneOAuthNotices(config, keys)

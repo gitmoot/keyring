@@ -246,14 +246,14 @@ func (h *Handler) freshAccessToken(ctx context.Context, service string, svc poli
 		if isOAuthProviderRejected(err) {
 			h.recordOAuthRejected(refresh)
 			if h.onOAuthResult != nil {
-				h.onOAuthResult(ctx, svc.Key, refresh, secret, true, err.Error())
+				h.onOAuthResult(svc.Key, refresh, secret, true, err.Error())
 			}
 		}
 		return "", "", err
 	}
 	h.recordOAuthWorks(activeRefresh)
 	if h.onOAuthResult != nil {
-		h.onOAuthResult(ctx, svc.Key, activeRefresh, secret, false, "")
+		h.onOAuthResult(svc.Key, activeRefresh, secret, false, "")
 	}
 	if refreshLifetime > 0 {
 		h.RecordOAuthRefreshExpiry(activeRefresh, now.Add(refreshLifetime))
@@ -339,6 +339,22 @@ func (h *Handler) retainOAuth(config *policy.Config, keys map[string]string) {
 	}
 }
 
+// forgetChangedOAuthClients drops the refusals of refresh tokens whose client
+// (settings or secret) changed: the refusal may have been the old client's.
+func (h *Handler) forgetChangedOAuthClients(old, next *snapshot) {
+	for name, svc := range next.config.Services {
+		before := old.config.Services[name]
+		if svc.Auth != policy.AuthOAuth2 || svc.OAuth2 == nil || before.Auth != policy.AuthOAuth2 || before.OAuth2 == nil {
+			continue
+		}
+		refresh, secret := oauthSecrets(svc, next.keys)
+		_, oldSecret := oauthSecrets(before, old.keys)
+		if secret != oldSecret || !svc.OAuth2.Equal(before.OAuth2) {
+			h.recordOAuthWorks(refresh)
+		}
+	}
+}
+
 // ClearOAuthError forgets any cached refresh failure and notice rejection for
 // keyName after a new sign-in or credential write (even when the provider
 // re-issues the same refresh token value).
@@ -411,14 +427,16 @@ func (h *Handler) OAuthFailure(keyName string) (message string, reconnect bool) 
 			}
 		}
 		h.oauth.mu.Unlock()
-		if msg != "" {
+		// An outage after a refusal does not make the credential good again.
+		refused := h.oauthNoticeFailed(refresh)
+		if msg != "" && (rejected || !refused) {
 			return msg, rejected
 		}
 		if svc.Auth == policy.AuthOAuth2 && svc.OAuth2 != nil && refresh != "" {
 			if svc.OAuth2.ClientSecretKey != "" && secret == "" {
 				return "oauth2 refresh failed: no client secret stored", true
 			}
-			if h.oauthNoticeFailed(refresh) {
+			if refused {
 				return "oauth2 refresh failed: the provider rejected the refresh token or client; connect the account again", true
 			}
 		}

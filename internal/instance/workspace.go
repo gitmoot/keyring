@@ -152,15 +152,8 @@ func reconcileWorkspace(old, next *State) {
 		if !ok || previous.Generation != a.Generation {
 			continue
 		}
-		changed := previous.Key != a.Key || old.Keys[previous.Key] != next.Keys[a.Key]
-		for _, service := range []string{"gmail", "calendar"} {
-			before, after := old.Services[service], next.Services[service]
-			changed = changed || before.Auth != after.Auth || before.Key != after.Key || !before.OAuth2.Equal(after.OAuth2)
-			if before.OAuth2 != nil {
-				changed = changed || old.Keys[before.OAuth2.ClientSecretKey] != next.Keys[before.OAuth2.ClientSecretKey]
-			}
-		}
-		if changed {
+		if previous.Key != a.Key || old.Keys[previous.Key] != next.Keys[a.Key] ||
+			oauthBindingChanged(old, next, "gmail") || oauthBindingChanged(old, next, "calendar") {
 			a.Generation = accountID()
 			if next.Keys[a.Key] != "" {
 				a.Email, a.VerifiedAt = "", nil

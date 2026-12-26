@@ -467,6 +467,29 @@ func (f *workspaceFixture) connect(a map[string]any, name string) map[string]any
 	}
 	return f.listed(accountField(a, "account_id"))
 }
+
+// restart replaces the instance by one unlocked from its sealed state, so
+// nothing cached in memory is left.
+func (f *workspaceFixture) restart() {
+	f.t.Helper()
+	sealed := f.must("GET", "/state", nil, "")["state"].(string)
+	f.in.Close()
+	in, err := New(f.options)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.in, f.admin = in, in.AdminHandler()
+	f.must("POST", "/unlock", map[string]any{"data_key": f.key, "state": sealed}, "")
+}
+
+// answerRefresh makes the provider handle token renewals with fn; nil is the
+// normal answer.
+func (f *workspaceFixture) answerRefresh(fn func(http.ResponseWriter, *http.Request) bool) {
+	f.provider.mu.Lock()
+	defer f.provider.mu.Unlock()
+	f.provider.tokenOverride = fn
+}
+
 func (f *workspaceFixture) proxy(method, path, generation string) (int, map[string]any, error) {
 	req, err := http.NewRequest(method, "http://"+f.listen+path, strings.NewReader(`{"raw":"fixture"}`))
 	if err != nil {
@@ -931,18 +954,7 @@ func TestWorkspaceAccountRefusedRenewalSurvivesRestartAndClearsOnReconnect(t *te
 	personalID := accountField(personal, "account_id")
 
 	// Restart once so neither account has a cached access token in memory.
-	restart := func() {
-		t.Helper()
-		sealed := f.must("GET", "/state", nil, "")["state"].(string)
-		f.in.Close()
-		in, err := New(f.options)
-		if err != nil {
-			t.Fatal(err)
-		}
-		f.in, f.admin = in, in.AdminHandler()
-		f.must("POST", "/unlock", map[string]any{"data_key": f.key, "state": sealed}, "")
-	}
-	restart()
+	f.restart()
 
 	// Provider rejects refresh for both accounts with invalid_grant.
 	f.provider.mu.Lock()
@@ -990,7 +1002,7 @@ func TestWorkspaceAccountRefusedRenewalSurvivesRestartAndClearsOnReconnect(t *te
 	assertRejected("before restart")
 
 	// Restart container from sealed state (in-memory OAuth cache is empty).
-	restart()
+	f.restart()
 
 	before := f.provider.snapshot()
 	assertRejected("after restart")
@@ -1024,6 +1036,75 @@ func TestWorkspaceAccountRefusedRenewalSurvivesRestartAndClearsOnReconnect(t *te
 	if afterPersonal["status"] != "connected" || afterPersonal["connected"] != true {
 		t.Fatalf("personal after successful renewal: %v", afterPersonal)
 	}
+}
+
+// The account list and /status agree on a refused account: an outage does not
+// hide the refusal, and a replaced client secret or a renewal whose caller has
+// gone clears it.
+func TestWorkspaceAccountRefusalFollowsCredentialNotOutage(t *testing.T) {
+	f := newWorkspaceFixture(t, 0)
+	id := accountField(f.hydrate(f.migrate()), "account_id")
+	expect := func(step string, refused bool) {
+		t.Helper()
+		listed := f.listed(id)
+		reconnect, _ := f.must("GET", "/status", nil, "")["reconnect_required"].(map[string]any)
+		if listed["connected"] != !refused || (reconnect["gmail"] == true) != refused || (reconnect["calendar"] == true) != refused {
+			t.Fatalf("%s: connected=%v, /status reconnect=%v, want refused=%v", step, listed["connected"], reconnect, refused)
+		}
+	}
+	profile := func(want int) {
+		t.Helper()
+		if code, _, err := f.proxy("GET", "/gmail/gmail/v1/users/me/profile", ""); err != nil || code != want {
+			t.Fatalf("profile: %d %v, want %d", code, err, want)
+		}
+	}
+	answer := func(status int, body string) func(http.ResponseWriter, *http.Request) bool {
+		return func(w http.ResponseWriter, _ *http.Request) bool {
+			http.Error(w, body, status)
+			return true
+		}
+	}
+
+	f.restart()
+	f.answerRefresh(answer(400, `{"error":"invalid_client"}`))
+	profile(http.StatusServiceUnavailable)
+	expect("refused", true)
+
+	f.restart()
+	f.answerRefresh(answer(503, "down"))
+	profile(http.StatusBadGateway)
+	expect("outage after the refusal", true)
+
+	f.must("PUT", "/keys/WORKSPACE_CLIENT_SECRET", map[string]string{"value": "fixture-secret-2"}, "")
+	expect("client secret replaced", false)
+
+	f.answerRefresh(answer(400, `{"error":"invalid_client"}`))
+	profile(http.StatusServiceUnavailable)
+	expect("refused again", true)
+	f.must("PUT", "/keys/WORKSPACE_CLIENT_SECRET", map[string]string{"value": "fixture-secret"}, "")
+	expect("client secret replaced without a restart", false)
+
+	f.answerRefresh(answer(400, `{"error":"invalid_grant"}`))
+	profile(http.StatusServiceUnavailable)
+	f.restart()
+	expect("refused before the caller leaves", true)
+	ctx, leave := context.WithCancel(context.Background())
+	defer leave()
+	f.answerRefresh(func(http.ResponseWriter, *http.Request) bool {
+		leave() // the provider still answers with a good token
+		return false
+	})
+	request := httptest.NewRequest("GET", "/gmail/gmail/v1/users/me/profile", nil).WithContext(ctx)
+	request.RemoteAddr = "127.0.0.1:1234"
+	request.Header.Set("X-Keyring-Token", f.token)
+	func() {
+		defer func() { _ = recover() }() // the proxy aborts a call whose caller is gone
+		f.in.proxy.ServeHTTP(httptest.NewRecorder(), request)
+	}()
+	if ctx.Err() == nil {
+		t.Fatal("the token was not renewed")
+	}
+	expect("renewed after the caller left", false)
 }
 
 func TestWorkspaceAccountMissingCredentialAndTransientOutage(t *testing.T) {

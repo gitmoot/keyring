@@ -1,7 +1,6 @@
 package instance
 
 import (
-	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -374,15 +373,14 @@ var errNoOAuthChange = errors.New("no oauth rejection state change")
 
 // recordOAuthResult seals a provider rejection (invalid_grant, invalid_client,
 // unauthorized_client) or clears it after a successful renewal so status
-// survives container restarts. Never takes workspaceMu or accountGate.
-func (in *Instance) recordOAuthResult(ctx context.Context, keyName, refresh, secret string, rejected bool, reason string) {
+// survives container restarts. It counts even when the caller has gone: the
+// token is cached for everyone, and a result for replaced credentials is
+// dropped below. Never takes workspaceMu or accountGate.
+func (in *Instance) recordOAuthResult(keyName, refresh, secret string, rejected bool, reason string) {
 	if keyName == "" || refresh == "" {
 		return
 	}
 	_, _ = in.change(func(s *State) error {
-		if ctx.Err() != nil {
-			return errNoOAuthChange
-		}
 		if s.Keys[keyName] != refresh {
 			return errNoOAuthChange
 		}
@@ -432,20 +430,21 @@ func (in *Instance) recordOAuthResult(ctx context.Context, keyName, refresh, sec
 	})
 }
 
+// oauthBindingChanged reports whether service's key name, OAuth2 settings or
+// client secret differ between the two states.
+func oauthBindingChanged(old, next *State, service string) bool {
+	before, after := old.Services[service], next.Services[service]
+	return before.Auth != after.Auth || before.Key != after.Key || !before.OAuth2.Equal(after.OAuth2) ||
+		(before.OAuth2 != nil && old.Keys[before.OAuth2.ClientSecretKey] != next.Keys[before.OAuth2.ClientSecretKey])
+}
+
 // reconcileOAuthRejected drops sealed provider rejections when the refresh key,
 // client secret, or OAuth2 settings they belonged to changed or were removed.
 func reconcileOAuthRejected(old, next *State) {
 	if len(next.OAuthRejected) == 0 {
 		return
 	}
-	workspaceChanged := false
-	for _, service := range []string{"gmail", "calendar"} {
-		before, after := old.Services[service], next.Services[service]
-		if before.Auth != after.Auth || before.Key != after.Key || !before.OAuth2.Equal(after.OAuth2) ||
-			(before.OAuth2 != nil && old.Keys[before.OAuth2.ClientSecretKey] != next.Keys[before.OAuth2.ClientSecretKey]) {
-			workspaceChanged = true
-		}
-	}
+	workspaceChanged := oauthBindingChanged(old, next, "gmail") || oauthBindingChanged(old, next, "calendar")
 	for keyName := range next.OAuthRejected {
 		if next.Keys[keyName] == "" || next.Keys[keyName] != old.Keys[keyName] {
 			delete(next.OAuthRejected, keyName)
@@ -469,9 +468,7 @@ func reconcileOAuthRejected(old, next *State) {
 			if after.Auth != policy.AuthOAuth2 || after.Key != keyName {
 				continue
 			}
-			before := old.Services[name]
-			if before.Auth != after.Auth || before.Key != after.Key || !before.OAuth2.Equal(after.OAuth2) ||
-				(before.OAuth2 != nil && old.Keys[before.OAuth2.ClientSecretKey] != next.Keys[before.OAuth2.ClientSecretKey]) {
+			if oauthBindingChanged(old, next, name) {
 				svcChanged = true
 				break
 			}
@@ -803,7 +800,7 @@ func (in *Instance) status(w http.ResponseWriter, _ *http.Request) {
 	for name, svc := range s.Services {
 		if svc.Auth == policy.AuthOAuth2 {
 			why, rejected := in.proxy.OAuthFailure(svc.Key)
-			if why == "" && s.OAuthRejected[svc.Key] != "" {
+			if !rejected && s.OAuthRejected[svc.Key] != "" {
 				why, rejected = s.OAuthRejected[svc.Key], true
 			}
 			if why != "" {

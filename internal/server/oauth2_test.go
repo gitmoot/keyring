@@ -250,6 +250,22 @@ func TestOAuthFailureMissingSecretAndPersistedRejection(t *testing.T) {
 		t.Fatalf("post-restart OAuthFailure = (%q, %v), want reconnect=true", why, reconnect)
 	}
 
+	// An outage does not hide the refusal; a replaced client secret clears it.
+	te.mu.Lock()
+	te.reply = func(w http.ResponseWriter) { http.Error(w, "down", http.StatusServiceUnavailable) }
+	te.mu.Unlock()
+	if w := call(h2, "GET", "/api/v1/x", testToken, nil); w.Code != http.StatusBadGateway {
+		t.Fatalf("outage call: %d %s", w.Code, w.Body)
+	}
+	if why, reconnect = h2.OAuthFailure("API_KEY"); !reconnect || !strings.Contains(why, "connect the account again") {
+		t.Fatalf("OAuthFailure during an outage = (%q, %v), want the refusal", why, reconnect)
+	}
+	h2.Swap(h2.Config(), map[string]string{"API_KEY": testRefresh, "CLIENT_SECRET": testSecret + "-new"})
+	if why, reconnect = h2.OAuthFailure("API_KEY"); why != "" || reconnect {
+		t.Fatalf("OAuthFailure after a new client secret = (%q, %v), want clean", why, reconnect)
+	}
+	h2.recordOAuthRejected(testRefresh)
+
 	// Successful renewal clears the persisted failure.
 	te.mu.Lock()
 	te.reply = nil
