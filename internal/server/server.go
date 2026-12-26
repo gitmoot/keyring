@@ -88,6 +88,9 @@ type Handler struct {
 	// Set before serving: persists a rotated OAuth2 refresh token through
 	// the single store-writer lock and fence.
 	saveRefreshToken func(service, keyName string, expected policy.OAuth2, oldToken, newToken string) (bool, error)
+	// Set before serving in an instance: records a provider rejection or
+	// successful renewal in sealed state so status survives restarts.
+	onOAuthResult func(ctx context.Context, keyName, refresh, secret string, rejected bool, reason string)
 	// Set before serving: persists an agent-supplied key for an empty service
 	// through the single store-writer lock and fence.
 	saveAgentKey AgentKeySaver
@@ -101,6 +104,14 @@ type Handler struct {
 // before serving.
 func (h *Handler) SetOAuthRefreshSaver(fn func(service, keyName string, expected policy.OAuth2, oldToken, newToken string) (bool, error)) {
 	h.saveRefreshToken = fn
+}
+
+// SetOAuthResult installs the callback invoked when an OAuth2 token endpoint
+// rejects a refresh token or client (rejected=true) or issues an access token
+// (rejected=false). Transient failures do not invoke it. Must be set before
+// serving.
+func (h *Handler) SetOAuthResult(fn func(ctx context.Context, keyName, refresh, secret string, rejected bool, reason string)) {
+	h.onOAuthResult = fn
 }
 
 // SetGoogleCommand installs the container credential boundary before serving.

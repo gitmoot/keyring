@@ -228,9 +228,16 @@ func (in *Instance) viewLocked(a workspace.Record) workspace.View {
 	}
 	bitcoinRefused := slices.ContainsFunc(in.bitcoinUses, func(u policy.StoredKeyError) bool { return u.Account == a.Alias })
 	for _, name := range v.AffectedServices {
-		svc := s.Services[name]
+		svc, configured := s.Services[name]
 		svc.Key = a.Key
 		failure := ""
+		missingExtra := false
+		for _, extraKey := range svc.ExtraHeaders {
+			if s.Keys[extraKey] == "" {
+				missingExtra = true
+				break
+			}
+		}
 		switch {
 		case connected && bitcoinRefused:
 			// Loaded with the state: refused at request time until the
@@ -238,7 +245,19 @@ func (in *Instance) viewLocked(a workspace.Record) workspace.View {
 			failure = "bitcoin_key_refused"
 			v.Status = "reconnect_required"
 			v.Connected = false
-		case connected && svc.OAuth2 != nil && in.proxy.WorkspaceRejected(svc, s.Keys[a.Key], s.Keys[svc.OAuth2.ClientSecretKey]):
+		case connected && (!configured || svc.Auth != policy.AuthOAuth2 || svc.OAuth2 == nil):
+			failure = "service_not_configured"
+			v.Status = "reconnect_required"
+			v.Connected = false
+		case connected && svc.OAuth2.ClientSecretKey != "" && s.Keys[svc.OAuth2.ClientSecretKey] == "":
+			failure = "missing_client_secret"
+			v.Status = "reconnect_required"
+			v.Connected = false
+		case connected && missingExtra:
+			failure = "missing_credential"
+			v.Status = "reconnect_required"
+			v.Connected = false
+		case connected && (s.OAuthRejected[a.Key] != "" || in.proxy.WorkspaceRejected(svc, s.Keys[a.Key], s.Keys[svc.OAuth2.ClientSecretKey])):
 			failure = "account_reconnect_required"
 			v.Status = "reconnect_required"
 			v.Connected = false
@@ -539,9 +558,13 @@ func (b workspaceBoundary) CommitConsent(ctx context.Context, binding workspace.
 		a.VerifiedAt = &now
 		a.Generation = accountID()
 		s.Keys[a.Key] = refresh
+		delete(s.OAuthRejected, a.Key)
 		s.WorkspaceAccounts[a.ID] = a
 		return nil
 	})
+	if err == nil {
+		in.clearOAuthError(binding.Service.Key)
+	}
 	return err
 }
 

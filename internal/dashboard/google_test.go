@@ -666,3 +666,57 @@ func TestGooglePageShowsRefreshTokenExpiry(t *testing.T) {
 		t.Fatalf("expected 'Ends on 26 Dec 2026 06:00 UTC' on /google page:\n%s", page)
 	}
 }
+
+func TestGoogleConnectPageShowsReconnectRequiredOnMissingSecret(t *testing.T) {
+	e := newEnv(t)
+	enableConsent(t, e)
+	if w := e.request("POST", "/google/client", url.Values{
+		"client_id":     {testGoogleClientID},
+		"client_secret": {testGoogleClientSecret},
+		"password":      {password},
+	}); w.Code != http.StatusSeeOther {
+		t.Fatalf("save client: %d %s", w.Code, w.Body.String())
+	}
+	if w := e.request("POST", "/google/create", url.Values{
+		"label":    {"Status"},
+		"service":  {"gmail-status"},
+		"template": {"gmail-readonly"},
+		"password": {password},
+	}); w.Code != http.StatusOK {
+		t.Fatalf("create service: %d %s", w.Code, w.Body.String())
+	}
+	// Store refresh token, then remove the client secret: /google must not claim Connected.
+	if _, err := store.Update(e.backend.StorePath, func(keys map[string]string) error {
+		keys["GMAIL_STATUS_REFRESH_TOKEN"] = "1//status-refresh-token"
+		delete(keys, googleConnectSecretKey)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.proxy.Swap(e.proxy.Config(), mustKeys(t, e))
+
+	w := e.request("GET", "/google", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /google: %d", w.Code)
+	}
+	body := w.Body.String()
+	if !strings.Contains(body, "Reconnect required:") || !strings.Contains(body, "no client secret stored") {
+		t.Fatalf("GET /google missing reconnect-required status:\n%s", body)
+	}
+	if strings.Contains(body, ">Connected<") {
+		t.Fatalf("GET /google claimed Connected despite missing client secret:\n%s", body)
+	}
+
+	// Restoring client secret restores Connected.
+	if _, err := store.Update(e.backend.StorePath, func(keys map[string]string) error {
+		keys[googleConnectSecretKey] = testGoogleClientSecret
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.proxy.Swap(e.proxy.Config(), mustKeys(t, e))
+	w = e.request("GET", "/google", nil)
+	if !strings.Contains(w.Body.String(), "Connected") || strings.Contains(w.Body.String(), "Reconnect required:") {
+		t.Fatalf("GET /google after restoring secret:\n%s", w.Body.String())
+	}
+}

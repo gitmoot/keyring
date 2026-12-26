@@ -499,7 +499,11 @@ func (b *Backend) renderOAuthConnect(w http.ResponseWriter, r *http.Request, sid
 				}
 				if row.StatusText == "" {
 					if hasVal {
-						row.StatusText = "Connected"
+						if failure, reconnect := b.Proxy.OAuthFailure(svc.Key); reconnect {
+							row.StatusText = "Reconnect required: " + failure
+						} else {
+							row.StatusText = "Connected"
+						}
 					} else {
 						row.StatusText = "Waiting for sign-in"
 						row.StatusMuted = true

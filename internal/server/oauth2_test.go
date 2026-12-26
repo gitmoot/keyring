@@ -211,6 +211,57 @@ func TestOAuthRevokedRefreshTokenFailsClosed(t *testing.T) {
 	}
 }
 
+func TestOAuthFailureMissingSecretAndPersistedRejection(t *testing.T) {
+	up, _ := upstream(t)
+	te := newTokenEndpoint(t, 3600)
+	base := t.TempDir() + "/store"
+
+	// 1. Missing client secret is reported before any proxy call.
+	h1, _, _ := newOAuthHandler(t, up.URL, te.srv.URL, policy.Access{Paths: []string{"/"}})
+	h1.Swap(h1.Config(), map[string]string{"API_KEY": testRefresh})
+	why, reconnect := h1.OAuthFailure("API_KEY")
+	if !reconnect || !strings.Contains(why, "no client secret stored") {
+		t.Fatalf("missing secret OAuthFailure = (%q, %v)", why, reconnect)
+	}
+
+	// 2. Provider rejection persisted in oauth-notices survives a restart and clears on renewal.
+	h1.Swap(h1.Config(), map[string]string{"API_KEY": testRefresh, "CLIENT_SECRET": testSecret})
+	te.reply = func(w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		io.WriteString(w, `{"error":"invalid_grant"}`)
+	}
+	if err := h1.OpenOAuthNotices(base); err != nil {
+		t.Fatal(err)
+	}
+	if w := call(h1, "GET", "/api/v1/x", testToken, nil); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("revoked call: %d %s", w.Code, w.Body)
+	}
+	h1.CloseOAuthNotices()
+
+	// Fresh handler loads persisted oauth-notices without any in-memory oauthCache entry.
+	h2, _, _ := newOAuthHandler(t, up.URL, te.srv.URL, policy.Access{Paths: []string{"/"}})
+	if err := h2.OpenOAuthNotices(base); err != nil {
+		t.Fatal(err)
+	}
+	defer h2.CloseOAuthNotices()
+	why, reconnect = h2.OAuthFailure("API_KEY")
+	if !reconnect || why == "" {
+		t.Fatalf("post-restart OAuthFailure = (%q, %v), want reconnect=true", why, reconnect)
+	}
+
+	// Successful renewal clears the persisted failure.
+	te.mu.Lock()
+	te.reply = nil
+	te.mu.Unlock()
+	if w := call(h2, "GET", "/api/v1/x", testToken, nil); w.Code != http.StatusOK {
+		t.Fatalf("recovered call: %d %s", w.Code, w.Body)
+	}
+	if why, reconnect = h2.OAuthFailure("API_KEY"); why != "" || reconnect {
+		t.Fatalf("after recovery OAuthFailure = (%q, %v), want clean", why, reconnect)
+	}
+}
+
 func TestOAuthTransientFailureIsBadGateway(t *testing.T) {
 	up, got := upstream(t)
 	te := newTokenEndpoint(t, 3600)

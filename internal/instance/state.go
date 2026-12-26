@@ -52,6 +52,10 @@ type State struct {
 	Google                    *googlelogin.Snapshot       `json:"google,omitempty"`
 	WorkspaceAccounts         map[string]workspace.Record `json:"workspace_accounts,omitempty"`
 	DefaultWorkspaceAccountID string                      `json:"default_workspace_account_id,omitempty"`
+	// OAuthRejected maps OAuth2 refresh key names to a safe refusal reason
+	// when the provider rejected the current token or client. Cleared on
+	// successful renewal, credential replacement, client change, or disconnect.
+	OAuthRejected map[string]string `json:"oauth_rejected,omitempty"`
 }
 
 // clone returns a deep enough copy to change without touching s.
@@ -59,6 +63,9 @@ func (s *State) clone() *State {
 	c := *s
 	// Records and their grant maps are immutable after publication.
 	c.WorkspaceAccounts = maps.Clone(s.WorkspaceAccounts)
+	if s.OAuthRejected != nil {
+		c.OAuthRejected = maps.Clone(s.OAuthRejected)
+	}
 	c.AllowSources = append([]string(nil), s.AllowSources...)
 	if s.Consent != nil {
 		k := *s.Consent

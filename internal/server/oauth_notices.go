@@ -413,6 +413,20 @@ func (h *Handler) oauthNoticeSent(refreshToken string) bool {
 	return e != nil && e.FailedSent
 }
 
+// oauthNoticeFailed reports whether refreshToken was previously rejected by
+// the provider (persisted in <store>.oauth-notices.json across restarts).
+func (h *Handler) oauthNoticeFailed(refreshToken string) bool {
+	if refreshToken == "" {
+		return false
+	}
+	fp := oauthTokenFingerprint(refreshToken)
+	n := &h.oauthNotices
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	e := n.tokens[fp]
+	return e != nil && e.Failed
+}
+
 // recordOAuthRejected marks refreshToken as rejected by the provider and
 // dispatches one notice asynchronously (never delaying the caller).
 func (h *Handler) recordOAuthRejected(refreshToken string) {
