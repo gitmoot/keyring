@@ -73,6 +73,8 @@ class FakeContainer {
 	proc: Subprocess | null = null;
 	pending: Timer | null = null;
 	base = 0;
+	/** The next starts that fail: start() throws, or the container exits at once. */
+	badStarts: ("throw" | "exit")[] = [];
 	get running() {
 		return this.proc !== null && this.proc.exitCode === null;
 	}
@@ -82,11 +84,14 @@ class FakeContainer {
 	start(opts: { entrypoint: string[] }) {
 		if (!this.base) this.base = freeBase();
 		starts++;
+		const bad = this.badStarts.shift();
+		if (bad === "throw") throw new Error("fake: no capacity");
 		// `running` turning true right away is not documented, so here it
 		// turns true a little later.
 		this.pending = setTimeout(() => {
 			this.pending = null;
-			this.proc = spawn([BIN!, ...opts.entrypoint.slice(1).map((a) => this.map(a))], { stdout: "ignore", stderr: "ignore" });
+			const cmd = bad === "exit" ? ["false"] : [BIN!, ...opts.entrypoint.slice(1).map((a) => this.map(a))];
+			this.proc = spawn(cmd, { stdout: "ignore", stderr: "ignore" });
 		}, 20);
 	}
 	// Like the runtime's monitor(): resolves when the container started by
@@ -604,6 +609,25 @@ try {
 		// A call arriving after that alarm must join the start in progress.
 		const [w, w2] = await Promise.all([wake, call("GET", `/admin/instances/${kf}/services`, ADMIN)]);
 		expect("alarm during a start", [w.status, w2.status, starts - startsAt, containers.get(kf)!.running], [200, 200, 1, true]);
+
+		// #318: a start that fails is tried again within the same wait...
+		const cf = containers.get(kf)!;
+		const cold = async (bad: ("throw" | "exit")[]) => {
+			await cf.destroy();
+			objects.delete(kf);
+			cf.badStarts = bad;
+			const at = starts;
+			const res = await Promise.all([1, 2].map(() => call("GET", `/p/${kf}/nosuchservice/x`, { "x-keyring-caller": "caller-secret" })));
+			return { res, starts: starts - at };
+		};
+		let c = await cold(["throw", "exit"]);
+		expect("two failed starts, then up: the keyring itself answers both calls", [c.res.map((x) => x.status), c.starts], [[401, 401], 3]);
+		// ...and one that never comes up says that nothing was forwarded.
+		c = await cold(["exit", "throw", "exit", "exit"]);
+		expect("never up", [c.res.map((x) => [x.status, x.headers.get("retry-after")]), c.starts], [[[503, "5"], [503, "5"]], 3]);
+		expect("never up: fixed code", await stringField(c.res[0], "error"), "keyring_not_started");
+		cf.badStarts = [];
+		expect("the next call starts it again", (await call("GET", `/admin/instances/${kf}/services`, ADMIN)).status, 200);
 		await call("DELETE", `/admin/instances/${kf}`, ADMIN);
 	}
 
