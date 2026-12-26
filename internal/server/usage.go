@@ -70,6 +70,28 @@ func (u *Usage) rollTo(day string) {
 	}
 }
 
+// addLate counts a call that started on an earlier day than the one being
+// counted, such as a stream running past midnight, and reports whether it did.
+// Rolling back to that day would drop the newer counts. A day before the
+// window means the clock was wrong when u.Day was set: then it reports false.
+func (u *Usage) addLate(day string, failed bool) bool {
+	end, err := time.Parse("2006-01-02", u.Day)
+	if err != nil || day >= u.Day || day < end.AddDate(0, 0, -(keepDays-1)).Format("2006-01-02") {
+		return false
+	}
+	if u.Past == nil {
+		u.Past = map[string]int{}
+	}
+	u.Past[day]++
+	if failed {
+		if u.PastFailed == nil {
+			u.PastFailed = map[string]int{}
+		}
+		u.PastFailed[day]++
+	}
+	return true
+}
+
 // Week returns the calls of the historyDays days ending today, oldest
 // first. It reads a copy made by Handler.Usage, whose Day is today.
 func (u Usage) Week() [historyDays]int {
@@ -109,10 +131,13 @@ func (b *usageBook) record(role, service, key string, status int, at time.Time) 
 		u = &Usage{Role: role, Service: service, Key: key}
 		b.rows[k] = u
 	}
-	u.rollTo(day)
-	u.Calls++
-	if status >= http.StatusBadRequest {
-		u.Failed++
+	failed := status >= http.StatusBadRequest
+	if !u.addLate(day, failed) {
+		u.rollTo(day)
+		u.Calls++
+		if failed {
+			u.Failed++
+		}
 	}
 	if at.After(u.LastUsed) {
 		u.LastUsed, u.LastStatus = at.UTC(), status
@@ -158,8 +183,11 @@ type UsageDay struct {
 }
 
 // roleUsage lists role's days with calls, oldest first, then by service; the
-// keys of a pool are added up.
+// keys of a pool are added up. A service the role may not see now is left out:
+// its refused calls are counted too, and would tell that it exists.
 func (h *Handler) roleUsage(role string) []UsageDay {
+	cfg, now := h.Config(), h.now()
+	caller := cfg.Roles[role]
 	sums := map[[2]string]UsageDay{}
 	add := func(day, service string, calls, failed int) {
 		if calls == 0 {
@@ -170,7 +198,7 @@ func (h *Handler) roleUsage(role string) []UsageDay {
 		sums[k] = UsageDay{Day: day, Service: service, Calls: s.Calls + calls, Failed: s.Failed + failed}
 	}
 	for _, u := range h.Usage() {
-		if u.Role != role {
+		if u.Role != role || !cfg.ServiceVisible(&caller, u.Service, now) {
 			continue
 		}
 		add(u.Day, u.Service, u.Calls, u.Failed)
