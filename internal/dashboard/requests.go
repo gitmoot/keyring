@@ -168,23 +168,22 @@ func baseOrigin(raw string) (urlOrigin, bool) {
 }
 
 // proposedKeyDefault preselects an offered stored key when exactly one
-// distinct offered key already backs a matching existing service. R2 and
-// Bitcoin proposals are left unchanged.
+// distinct offered key already backs an existing service of the same kind on
+// the same server: an agent chooses the base, so credentials used elsewhere
+// must never be preselected for it (#315). R2 and Bitcoin proposals are left
+// unchanged.
 func proposedKeyDefault(access policy.AccessList, choices []string, svc *requests.NewService) keyDefault {
 	if svc == nil || len(choices) == 0 || svc.IsBitcoin() || svc.IsR2() {
 		return keyDefault{}
 	}
-	var wantOrigin urlOrigin
-	if !svc.IsClientCredentials() {
-		switch svc.Auth {
-		case policy.AuthBearer, policy.AuthHeader, policy.AuthQuery:
-		default:
-			return keyDefault{}
-		}
-		var ok bool
-		if wantOrigin, ok = baseOrigin(svc.Base); !ok {
-			return keyDefault{}
-		}
+	switch svc.Auth {
+	case policy.AuthBearer, policy.AuthHeader, policy.AuthQuery, policy.AuthOAuth2ClientCredentials:
+	default:
+		return keyDefault{}
+	}
+	wantOrigin, ok := baseOrigin(svc.Base)
+	if !ok {
+		return keyDefault{}
 	}
 	offered := make(map[string]bool, len(choices))
 	for _, c := range choices {
@@ -198,15 +197,11 @@ func proposedKeyDefault(access policy.AccessList, choices []string, svc *request
 		if existing.KeyPool || existing.Auth != svc.Auth || !offered[existing.Key] {
 			continue
 		}
-		if svc.IsClientCredentials() {
-			if !existing.ClientCredentials.Equal(svc.ClientCredentials) {
-				continue
-			}
-		} else {
-			gotOrigin, ok := baseOrigin(existing.Base)
-			if !ok || gotOrigin != wantOrigin {
-				continue
-			}
+		if svc.IsClientCredentials() && !existing.ClientCredentials.Equal(svc.ClientCredentials) {
+			continue
+		}
+		if got, ok := baseOrigin(existing.Base); !ok || got != wantOrigin {
+			continue
 		}
 		byKey[existing.Key] = append(byKey[existing.Key], svcName)
 	}
@@ -243,6 +238,10 @@ func (b *Backend) proposedKey(r *http.Request, svc *requests.NewService, keys ma
 				return "", false, "pick an unused R2 key in ACCESS_KEY_ID:SECRET_ACCESS_KEY format, or name a new key."
 			}
 			return "", false, "pick the key the new service sends, or a name for a key you add later."
+		}
+		// A changed name says the owner wants a key of its own (#316).
+		if typed := strings.TrimSpace(r.PostFormValue("new_key")); typed != "" && typed != suggestedKey(svc.Name) {
+			return "", false, "choose 'A new key' to use the name you typed, or leave the name as it was to use the selected key."
 		}
 		return choice, false, ""
 	}

@@ -1035,10 +1035,21 @@ func TestProposedServiceKeyPreselectionClientCredentials(t *testing.T) {
 	})
 	e.reload(t)
 
-	// 1. Equal client_credentials settings (empty body == "form"), different Base: preselects CC_SECRET.
+	// 0. Equal settings on another server: the token would go there, so not preselected (#315).
+	rElsewhere := e.proposeService(requests.NewService{
+		Name: "cloud-elsewhere",
+		Base: "https://api-b.example.com",
+		Auth: policy.AuthOAuth2ClientCredentials,
+		ClientCredentials: &policy.ClientCredentials{
+			TokenURL: "https://auth.example.com/token",
+			ClientID: "client-1",
+			Scope:    "read",
+		},
+	})
+	// 1. Equal client_credentials settings (empty body == "form") on the same server: preselects CC_SECRET.
 	rMatch := e.proposeService(requests.NewService{
 		Name: "cloud-b",
-		Base: "https://api-b.example.com",
+		Base: "https://api-a.example.com/v2",
 		Auth: policy.AuthOAuth2ClientCredentials,
 		ClientCredentials: &policy.ClientCredentials{
 			TokenURL: "https://auth.example.com/token",
@@ -1078,6 +1089,10 @@ func TestProposedServiceKeyPreselectionClientCredentials(t *testing.T) {
 	if !strings.Contains(matchCard, "This key is already used by service cloud-a for the same server; choose &#39;A new key&#39; if this service should have its own.") {
 		t.Fatalf("client-credentials match missing note:\n%s", matchCard)
 	}
+	elsewhere := requestCardHTML(t, page, rElsewhere.ID)
+	if k, _ := selectedKeyFromCard(t, elsewhere); k != newKeyChoice || strings.Contains(elsewhere, "for the same server") {
+		t.Fatalf("another server: got %q, want %q and no note\ncard:\n%s", k, newKeyChoice, elsewhere)
+	}
 	if k, _ := selectedKeyFromCard(t, requestCardHTML(t, page, rDiffID.ID)); k != newKeyChoice {
 		t.Fatalf("different client ID: got %q, want %q", k, newKeyChoice)
 	}
@@ -1096,6 +1111,15 @@ func TestProposedServiceKeyPreselectionClientCredentials(t *testing.T) {
 	}
 	if strings.Contains(wErr.Body.String(), typedSecret) || strings.Contains(e.audit.String(), typedSecret) {
 		t.Fatal("typed client secret was echoed in error or audit")
+	}
+	if _, exists := e.proxy.Config().Services["cloud-b"]; exists {
+		t.Fatal("refused approval created cloud-b")
+	}
+
+	// A changed key name with the stored key still selected is refused, not dropped (#316).
+	if w := e.approve(rMatch, url.Values{"key": {gotKey}, "new_key": {"CLOUD_B_OWN_KEY"}}); w.Code != http.StatusConflict ||
+		!strings.Contains(w.Body.String(), "to use the name you typed") {
+		t.Fatalf("typed key name with stored key selected: %d %s", w.Code, w.Body.String())
 	}
 	if _, exists := e.proxy.Config().Services["cloud-b"]; exists {
 		t.Fatal("refused approval created cloud-b")
