@@ -143,6 +143,10 @@ A service in a **client-owned** project is listed only to roles with access to i
 
 A wrong name says what was meant: a call answers `403 no service named cloudflare-workers-ai (did you mean cloudflare-vcf?); list them with: keyring services --role my-agent`, and `keyring request` answers `unknown service "cloudflare-workers-ai" (did you mean cloudflare-vcf?)`. A service the role can see but may not use answers with the `keyring request` command to ask for it. Each listing is audited (note `services list`, with the search words).
 
+## Reading your own call counts
+
+An agent can read how often it called each service itself: `GET /_keyring/usage` with its role token (through a relay: `http://127.0.0.1:7700/<role>/_keyring/usage`) answers `{"role","days":[{"day","service","calls","failed"}]}`, one entry per UTC day and service with calls, for today and the 14 days before. `calls` counts every call that reached the keyring for that service on the day it started, refused ones too; `failed` is the part answered with a status of 400 or more, by the keyring or the service. It never shows another agent's calls, nor a service that is gone or that the agent may not see, and needs no permission. The counts are statistics: a sudden stop of the keyring can lose the newest ones. Failures are counted since v0.17.31, and older versions kept 7 days: for days before that update `failed` is 0 and days may be missing.
+
 ## Key pools: several keys behind one service
 
 A service with `"key_pool": true` uses every value of its key: one key such as `CLAUDE_KEYS` holding `1`, `2`, `3` (or named values). Agents call one service (`claude-api`) and never know which value answered.

@@ -1,7 +1,9 @@
 package server
 
 import (
+	"encoding/json"
 	"maps"
+	"net/http"
 	"sort"
 	"sync"
 	"time"
@@ -17,14 +19,21 @@ type Usage struct {
 	Key        string    `json:"key,omitempty"`
 	Day        string    `json:"day"` // UTC date that Calls counts
 	Calls      int       `json:"calls"`
+	Failed     int       `json:"failed,omitempty"` // those of Calls answered with a status from 400
 	LastUsed   time.Time `json:"last_used"`
 	LastStatus int       `json:"last_status"`
-	// Past holds the calls of the previous days (UTC date → calls), at most
-	// historyDays-1 of them, for the dashboard's 7-day chart.
-	Past map[string]int `json:"past,omitempty"`
+	// Past and PastFailed hold the counts of the previous days (UTC date →
+	// calls), at most keepDays-1 of them.
+	Past       map[string]int `json:"past,omitempty"`
+	PastFailed map[string]int `json:"past_failed,omitempty"`
 }
 
-const historyDays = 7
+const (
+	historyDays = 7 // shown in the dashboard's chart
+	// keepDays is today and 14 full days: an agent comparing once a week
+	// finds the whole week even when it runs some days late.
+	keepDays = 15
+)
 
 // rollTo moves the counts of an earlier day into Past and keeps only the
 // days that still fit in the history window ending on day.
@@ -38,20 +47,49 @@ func (u *Usage) rollTo(day string) {
 		}
 		u.Past[u.Day] += u.Calls
 	}
-	u.Day, u.Calls = day, 0
+	if u.Day != "" && u.Failed > 0 {
+		if u.PastFailed == nil {
+			u.PastFailed = map[string]int{}
+		}
+		u.PastFailed[u.Day] += u.Failed
+	}
+	u.Day, u.Calls, u.Failed = day, 0, 0
 	end, err := time.Parse("2006-01-02", day)
 	if err != nil {
 		return
 	}
-	oldest := end.AddDate(0, 0, -(historyDays - 1)).Format("2006-01-02")
-	for d := range u.Past {
-		if d < oldest || d >= day {
-			delete(u.Past, d)
-		}
-	}
+	oldest := end.AddDate(0, 0, -(keepDays - 1)).Format("2006-01-02")
+	outside := func(d string, _ int) bool { return d < oldest || d >= day }
+	maps.DeleteFunc(u.Past, outside)
+	maps.DeleteFunc(u.PastFailed, outside)
 	if len(u.Past) == 0 {
 		u.Past = nil
 	}
+	if len(u.PastFailed) == 0 {
+		u.PastFailed = nil
+	}
+}
+
+// addLate counts a call that started on an earlier day than the one being
+// counted, such as a stream running past midnight, and reports whether it did.
+// Rolling back to that day would drop the newer counts. A day before the
+// window means the clock was wrong when u.Day was set: then it reports false.
+func (u *Usage) addLate(day string, failed bool) bool {
+	end, err := time.Parse("2006-01-02", u.Day)
+	if err != nil || day >= u.Day || day < end.AddDate(0, 0, -(keepDays-1)).Format("2006-01-02") {
+		return false
+	}
+	if u.Past == nil {
+		u.Past = map[string]int{}
+	}
+	u.Past[day]++
+	if failed {
+		if u.PastFailed == nil {
+			u.PastFailed = map[string]int{}
+		}
+		u.PastFailed[day]++
+	}
+	return true
 }
 
 // Week returns the calls of the historyDays days ending today, oldest
@@ -93,8 +131,14 @@ func (b *usageBook) record(role, service, key string, status int, at time.Time) 
 		u = &Usage{Role: role, Service: service, Key: key}
 		b.rows[k] = u
 	}
-	u.rollTo(day)
-	u.Calls++
+	failed := status >= http.StatusBadRequest
+	if !u.addLate(day, failed) {
+		u.rollTo(day)
+		u.Calls++
+		if failed {
+			u.Failed++
+		}
+	}
 	if at.After(u.LastUsed) {
 		u.LastUsed, u.LastStatus = at.UTC(), status
 	}
@@ -108,7 +152,7 @@ func (h *Handler) Usage() []Usage {
 	out := make([]Usage, 0, len(h.usage.rows))
 	for _, u := range h.usage.rows {
 		c := *u
-		c.Past = maps.Clone(u.Past)
+		c.Past, c.PastFailed = maps.Clone(u.Past), maps.Clone(u.PastFailed)
 		c.rollTo(today)
 		out = append(out, c)
 	}
@@ -123,6 +167,68 @@ func (h *Handler) Usage() []Usage {
 		return out[i].Key < out[j].Key
 	})
 	return out
+}
+
+// UsagePath answers an agent with its own calls per UTC day and service
+// (#311): counts only, never another agent's, so it needs no permission.
+const UsagePath = "/_keyring/usage"
+
+// UsageDay is one agent's calls to one service on one UTC day. Calls counts
+// refused ones too; Failed is the part answered with a status from 400.
+type UsageDay struct {
+	Day     string `json:"day"`
+	Service string `json:"service"`
+	Calls   int    `json:"calls"`
+	Failed  int    `json:"failed"`
+}
+
+// roleUsage lists role's days with calls, oldest first, then by service; the
+// keys of a pool are added up. A service the role may not see now is left out:
+// its refused calls are counted too, and would tell that it exists.
+func (h *Handler) roleUsage(role string) []UsageDay {
+	cfg, now := h.Config(), h.now()
+	caller := cfg.Roles[role]
+	sums := map[[2]string]UsageDay{}
+	add := func(day, service string, calls, failed int) {
+		if calls == 0 {
+			return
+		}
+		k := [2]string{day, service}
+		s := sums[k]
+		sums[k] = UsageDay{Day: day, Service: service, Calls: s.Calls + calls, Failed: s.Failed + failed}
+	}
+	for _, u := range h.Usage() {
+		if u.Role != role || !cfg.ServiceVisible(&caller, u.Service, now) {
+			continue
+		}
+		add(u.Day, u.Service, u.Calls, u.Failed)
+		for d, calls := range u.Past {
+			add(d, u.Service, calls, u.PastFailed[d])
+		}
+	}
+	out := make([]UsageDay, 0, len(sums))
+	for _, s := range sums {
+		out = append(out, s)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Day != out[j].Day {
+			return out[i].Day < out[j].Day
+		}
+		return out[i].Service < out[j].Service
+	})
+	return out
+}
+
+func (h *Handler) serveRoleUsage(w http.ResponseWriter, r *http.Request, role string, rec *auditRecord, fail func(int, string)) {
+	rec.Path = UsagePath
+	if r.Method != http.MethodGet {
+		fail(http.StatusMethodNotAllowed, "the usage list is GET only")
+		return
+	}
+	rec.Status = http.StatusOK
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(map[string]any{"role": role, "days": h.roleUsage(role)})
 }
 
 // keyUsageSummary is today's call count and latest use time for one store key.
@@ -164,7 +270,7 @@ func (h *Handler) RestoreUsage(rows []Usage) {
 	h.usage.rows = make(map[[3]string]*Usage, len(rows))
 	for _, u := range rows {
 		c := u
-		c.Past = maps.Clone(u.Past)
+		c.Past, c.PastFailed = maps.Clone(u.Past), maps.Clone(u.PastFailed)
 		h.usage.rows[[3]string{u.Role, u.Service, u.Key}] = &c
 	}
 }

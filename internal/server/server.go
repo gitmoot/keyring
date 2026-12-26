@@ -550,6 +550,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.serveAuditSearch(w, r, snap, role.AuditRead, &rec, fail)
 		return
 	}
+	if r.URL.Path == UsagePath {
+		h.serveRoleUsage(w, r, roleName, &rec, fail)
+		return
+	}
 	var accountID string
 	var accountErr error
 	r, accountID, accountErr = workspaceRequest(r)

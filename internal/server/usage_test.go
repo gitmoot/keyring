@@ -2,6 +2,7 @@ package server
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -57,7 +58,7 @@ func TestUsageResetsDailyAndRestores(t *testing.T) {
 	}
 }
 
-func TestUsageKeepsSevenDaysAcrossRestarts(t *testing.T) {
+func TestUsageKeepsDaysAcrossRestarts(t *testing.T) {
 	up, _ := upstream(t)
 	h, _ := newHandler(t, up.URL, bearer, allowAll)
 	now := time.Date(2026, 9, 20, 12, 0, 0, 0, time.UTC)
@@ -81,7 +82,99 @@ func TestUsageKeepsSevenDaysAcrossRestarts(t *testing.T) {
 	}
 	now = now.AddDate(0, 0, 2) // two quiet days later
 	got := h.Usage()[0]
-	if got.Week() != [7]int{5, 6, 7, 8, 9, 0, 0} || len(got.Past) != 5 {
+	if got.Week() != [7]int{5, 6, 7, 8, 9, 0, 0} || len(got.Past) != 9 {
 		t.Fatalf("week two days later = %v (past %v)", got.Week(), got.Past)
+	}
+	now = now.AddDate(0, 0, 8) // day 38: the 14 days before start on day 24
+	if got := h.Usage()[0]; len(got.Past) != 5 || got.Past["2026-09-24"] != 5 {
+		t.Fatalf("day 38 = %v, want days 24 to 28", got.Past)
+	}
+}
+
+// A call that ends after midnight counts for the day it started and leaves the
+// new day's counts alone.
+func TestUsageCallPastMidnightKeepsNewDay(t *testing.T) {
+	up, _ := upstream(t)
+	h, _ := newHandler(t, up.URL, bearer, allowAll)
+	late := time.Date(2026, 9, 27, 23, 59, 0, 0, time.UTC)
+	now := late.Add(time.Hour)
+	h.now = func() time.Time { return now }
+	for range 5 {
+		call(h, "GET", "/api/v1/a", testToken, nil)
+	}
+	h.usage.record("phobos", "api", "", http.StatusBadGateway, late)
+	got := h.Usage()[0]
+	if got.Day != "2026-09-28" || got.Calls != 5 || got.Failed != 0 || got.LastStatus != http.StatusOK ||
+		got.Past["2026-09-27"] != 1 || got.PastFailed["2026-09-27"] != 1 {
+		t.Fatalf("usage = %+v", got)
+	}
+	// A clock that was years ahead does not hold up counting for good.
+	h.usage.record("phobos", "api", "", http.StatusOK, now.AddDate(5, 0, 0))
+	h.usage.record("phobos", "api", "", http.StatusOK, now)
+	if got := h.Usage()[0]; got.Day != "2026-09-28" || got.Calls != 1 {
+		t.Fatalf("after a wrong clock: %+v", got)
+	}
+}
+
+// A refused call must not tell an agent that a client-owned service exists.
+func TestAgentUsageHidesClientOwnedServices(t *testing.T) {
+	up, _ := upstream(t)
+	h, _ := newHandler(t, up.URL, bearer, allowAll)
+	cfg := h.Config()
+	hidden := cfg.Services["api"]
+	hidden.Project = "client"
+	cfg.Services["hidden-crm"] = hidden
+	cfg.Projects = map[string]policy.Project{"client": {ClientOwned: true}}
+	if w := call(h, "GET", "/hidden-crm/v1/a", testToken, nil); w.Code != http.StatusForbidden {
+		t.Fatalf("hidden service: %d", w.Code)
+	}
+	if w := call(h, "GET", UsagePath, testToken, nil); w.Body.String() != `{"days":[],"role":"phobos"}`+"\n" {
+		t.Fatalf("own usage: %s", w.Body)
+	}
+	if rows := h.Usage(); len(rows) != 1 || rows[0].Service != "hidden-crm" {
+		t.Fatalf("the owner's table = %+v, want the refused call", rows)
+	}
+	cfg.Roles["phobos"].Access["hidden-crm"] = allowAll
+	if w := call(h, "GET", UsagePath, testToken, nil); !strings.Contains(w.Body.String(), `"service":"hidden-crm","calls":1,"failed":1`) {
+		t.Fatalf("usage once granted: %s", w.Body)
+	}
+}
+
+// An agent reads its own counts per day and service (#311), across a restart,
+// pool keys added up, and nothing of another agent.
+func TestAgentReadsItsOwnUsageOnly(t *testing.T) {
+	up, _ := upstream(t)
+	access := policy.Access{Paths: []string{"/v1/a"}, Methods: []string{"GET"}}
+	h, _ := newHandler(t, up.URL, bearer, access)
+	now := time.Date(2026, 9, 27, 10, 0, 0, 0, time.UTC)
+	h.now = func() time.Time { return now }
+	call(h, "GET", "/api/v1/a", testToken, nil)
+	call(h, "GET", "/api/v1/a", testToken, nil)
+	call(h, "GET", "/api/v1/other", testToken, nil)
+	saved := append(h.Usage(),
+		Usage{Role: "phobos", Service: "pool", Key: "K.a", Day: "2026-09-27", Calls: 2},
+		Usage{Role: "phobos", Service: "pool", Key: "K.b", Day: "2026-09-27", Calls: 3, Failed: 1},
+		Usage{Role: "tandem", Service: "secretservice", Day: "2026-09-27", Calls: 9})
+	h, _ = newHandler(t, up.URL, bearer, access)
+	h.Config().Services["pool"] = h.Config().Services["api"]
+	now = now.AddDate(0, 0, 1)
+	h.now = func() time.Time { return now }
+	h.RestoreUsage(saved)
+	call(h, "GET", "/api/v1/a", testToken, nil)
+
+	want := `{"days":[` +
+		`{"day":"2026-09-27","service":"api","calls":3,"failed":1},` +
+		`{"day":"2026-09-27","service":"pool","calls":5,"failed":1},` +
+		`{"day":"2026-09-28","service":"api","calls":1,"failed":0}],"role":"phobos"}` + "\n"
+	for range 2 { // reading is not itself a counted call
+		if w := call(h, "GET", UsagePath, testToken, nil); w.Code != http.StatusOK || w.Body.String() != want {
+			t.Fatalf("own usage: %d %s", w.Code, w.Body)
+		}
+	}
+	if w := call(h, "GET", UsagePath, "wrong-token", nil); w.Code < 400 {
+		t.Fatalf("unknown agent: %d", w.Code)
+	}
+	if w := call(h, "POST", UsagePath, testToken, nil); w.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST: %d", w.Code)
 	}
 }
