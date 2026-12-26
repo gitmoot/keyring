@@ -304,6 +304,7 @@ func (in *Instance) commit(next *State, key []byte) error {
 			}
 		}
 		in.consent = consent.New(in.proxy.Config, instanceKeys{in}, in.opt.Audit)
+		in.proxy.SetOAuthResult(in.recordOAuthResult)
 		if in.google != nil {
 			in.proxy.SetGoogleCommand(in.google.Token)
 			in.proxy.SetGoogleRefusal(in.google.RecordRefusal)
@@ -360,11 +361,137 @@ func (in *Instance) change(fn func(*State) error) (uint64, error) {
 		return 0, err
 	}
 	reconcileWorkspace(in.state, next)
+	reconcileOAuthRejected(in.state, next)
 	next.Version++
 	if err := in.commit(next, in.key); err != nil {
 		return 0, err
 	}
 	return next.Version, nil
+}
+
+var errNoOAuthChange = errors.New("no oauth rejection state change")
+
+// recordOAuthResult seals a provider rejection (invalid_grant, invalid_client,
+// unauthorized_client) or clears it after a successful renewal so status
+// survives container restarts. It counts even when the caller has gone: the
+// token is cached for everyone, and a result for replaced credentials is
+// dropped below. Never takes workspaceMu or accountGate.
+func (in *Instance) recordOAuthResult(keyName, refresh, secret string, rejected bool, reason string) {
+	if keyName == "" || refresh == "" {
+		return
+	}
+	_, _ = in.change(func(s *State) error {
+		if s.Keys[keyName] != refresh {
+			return errNoOAuthChange
+		}
+		matched := false
+		for _, a := range s.WorkspaceAccounts {
+			if a.Key == keyName {
+				svc, ok := s.Services["gmail"]
+				if !ok || svc.OAuth2 == nil || s.Keys[svc.OAuth2.ClientSecretKey] != secret {
+					return errNoOAuthChange
+				}
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			for _, svc := range s.Services {
+				if svc.Auth == policy.AuthOAuth2 && svc.OAuth2 != nil && svc.Key == keyName {
+					if s.Keys[svc.OAuth2.ClientSecretKey] != secret {
+						return errNoOAuthChange
+					}
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			return errNoOAuthChange
+		}
+		if rejected {
+			if s.OAuthRejected[keyName] == reason {
+				return errNoOAuthChange
+			}
+			if s.OAuthRejected == nil {
+				s.OAuthRejected = map[string]string{}
+			}
+			s.OAuthRejected[keyName] = reason
+			return nil
+		}
+		if s.OAuthRejected[keyName] == "" {
+			return errNoOAuthChange
+		}
+		delete(s.OAuthRejected, keyName)
+		if len(s.OAuthRejected) == 0 {
+			s.OAuthRejected = nil
+		}
+		return nil
+	})
+}
+
+// oauthBindingChanged reports whether service's key name, OAuth2 settings or
+// client secret differ between the two states.
+func oauthBindingChanged(old, next *State, service string) bool {
+	before, after := old.Services[service], next.Services[service]
+	return before.Auth != after.Auth || before.Key != after.Key || !before.OAuth2.Equal(after.OAuth2) ||
+		(before.OAuth2 != nil && old.Keys[before.OAuth2.ClientSecretKey] != next.Keys[before.OAuth2.ClientSecretKey])
+}
+
+// reconcileOAuthRejected drops sealed provider rejections when the refresh key,
+// client secret, or OAuth2 settings they belonged to changed or were removed.
+func reconcileOAuthRejected(old, next *State) {
+	if len(next.OAuthRejected) == 0 {
+		return
+	}
+	workspaceChanged := oauthBindingChanged(old, next, "gmail") || oauthBindingChanged(old, next, "calendar")
+	for keyName := range next.OAuthRejected {
+		if next.Keys[keyName] == "" || next.Keys[keyName] != old.Keys[keyName] {
+			delete(next.OAuthRejected, keyName)
+			continue
+		}
+		isWorkspace := false
+		for _, a := range next.WorkspaceAccounts {
+			if a.Key == keyName {
+				isWorkspace = true
+				break
+			}
+		}
+		if isWorkspace {
+			if workspaceChanged {
+				delete(next.OAuthRejected, keyName)
+			}
+			continue
+		}
+		svcChanged := false
+		for name, after := range next.Services {
+			if after.Auth != policy.AuthOAuth2 || after.Key != keyName {
+				continue
+			}
+			if oauthBindingChanged(old, next, name) {
+				svcChanged = true
+				break
+			}
+		}
+		if svcChanged {
+			delete(next.OAuthRejected, keyName)
+		}
+	}
+	if len(next.OAuthRejected) == 0 {
+		next.OAuthRejected = nil
+	}
+}
+
+func (in *Instance) clearOAuthError(keys ...string) {
+	in.mu.Lock()
+	p := in.proxy
+	in.mu.Unlock()
+	if p == nil {
+		return
+	}
+	for _, k := range keys {
+		p.ClearOAuthError(k)
+	}
 }
 
 // instanceKeys lets consent links store keys through the instance's state.
@@ -383,7 +510,14 @@ func (k instanceKeys) Set(name, value string) error {
 	if err := refuseSealValue(value); err != nil {
 		return err
 	}
-	_, err := k.in.changeBindings(name, func(s *State) error { s.Keys[name] = value; return nil })
+	_, err := k.in.changeBindings(name, func(s *State) error {
+		s.Keys[name] = value
+		delete(s.OAuthRejected, name)
+		return nil
+	})
+	if err == nil {
+		k.in.clearOAuthError(name)
+	}
 	return err
 }
 
@@ -401,9 +535,13 @@ func (k instanceKeys) SetAll(values map[string]string) error {
 	_, err := k.in.changeMatchingBindings(func(name string) bool { _, exists := values[name]; return exists }, func(s *State) error {
 		for name, value := range values {
 			s.Keys[name] = value
+			delete(s.OAuthRejected, name)
 		}
 		return nil
 	})
+	if err == nil {
+		k.in.clearOAuthError(slices.Collect(maps.Keys(values))...)
+	}
 	return err
 }
 
@@ -662,6 +800,9 @@ func (in *Instance) status(w http.ResponseWriter, _ *http.Request) {
 	for name, svc := range s.Services {
 		if svc.Auth == policy.AuthOAuth2 {
 			why, rejected := in.proxy.OAuthFailure(svc.Key)
+			if !rejected && s.OAuthRejected[svc.Key] != "" {
+				why, rejected = s.OAuthRejected[svc.Key], true
+			}
 			if why != "" {
 				failing[name] = why
 			}
@@ -869,7 +1010,14 @@ func (in *Instance) putKey(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	v, err := in.changeBindings(name, func(s *State) error { s.Keys[name] = req.Value; return nil })
+	v, err := in.changeBindings(name, func(s *State) error {
+		s.Keys[name] = req.Value
+		delete(s.OAuthRejected, name)
+		return nil
+	})
+	if err == nil {
+		in.clearOAuthError(name)
+	}
 	in.changed(w, "key_set", map[string]any{"key": name}, v, err, nil)
 }
 

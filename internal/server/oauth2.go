@@ -245,10 +245,16 @@ func (h *Handler) freshAccessToken(ctx context.Context, service string, svc poli
 	if err != nil {
 		if isOAuthProviderRejected(err) {
 			h.recordOAuthRejected(refresh)
+			if h.onOAuthResult != nil {
+				h.onOAuthResult(svc.Key, refresh, secret, true, err.Error())
+			}
 		}
 		return "", "", err
 	}
 	h.recordOAuthWorks(activeRefresh)
+	if h.onOAuthResult != nil {
+		h.onOAuthResult(svc.Key, activeRefresh, secret, false, "")
+	}
 	if refreshLifetime > 0 {
 		h.RecordOAuthRefreshExpiry(activeRefresh, now.Add(refreshLifetime))
 	}
@@ -333,6 +339,59 @@ func (h *Handler) retainOAuth(config *policy.Config, keys map[string]string) {
 	}
 }
 
+// forgetChangedOAuthClients drops the refusals of refresh tokens whose client
+// (settings or secret) changed: the refusal may have been the old client's.
+func (h *Handler) forgetChangedOAuthClients(old, next *snapshot) {
+	for name, svc := range next.config.Services {
+		before := old.config.Services[name]
+		if svc.Auth != policy.AuthOAuth2 || svc.OAuth2 == nil || before.Auth != policy.AuthOAuth2 || before.OAuth2 == nil {
+			continue
+		}
+		refresh, secret := oauthSecrets(svc, next.keys)
+		_, oldSecret := oauthSecrets(before, old.keys)
+		if secret != oldSecret || !svc.OAuth2.Equal(before.OAuth2) {
+			h.recordOAuthWorks(refresh)
+		}
+	}
+}
+
+// ClearOAuthError forgets any cached refresh failure and notice rejection for
+// keyName after a new sign-in or credential write (even when the provider
+// re-issues the same refresh token value).
+func (h *Handler) ClearOAuthError(keyName string) {
+	snap := h.snap.Load()
+	if snap == nil {
+		return
+	}
+	refresh := snap.keys[keyName]
+	if refresh != "" {
+		h.recordOAuthWorks(refresh)
+	}
+	var keys [][sha256.Size]byte
+	for _, svc := range snap.config.Services {
+		if svc.Auth == policy.AuthOAuth2 && svc.OAuth2 != nil && svc.Key == keyName {
+			r, s := oauthSecrets(svc, snap.keys)
+			keys = append(keys, oauthKey(*svc.OAuth2, r, s))
+		}
+	}
+	if svc, ok := snap.config.Services["gmail"]; h.workspace != nil && ok && svc.Auth == policy.AuthOAuth2 && svc.OAuth2 != nil {
+		if id, account := strings.CutPrefix(keyName, workspace.AccountKeyPrefix); account && workspace.ValidID(id) {
+			keys = append(keys, oauthKey(*svc.OAuth2, refresh, snap.keys[svc.OAuth2.ClientSecretKey]))
+		}
+	}
+	if len(keys) == 0 {
+		return
+	}
+	h.oauth.mu.Lock()
+	defer h.oauth.mu.Unlock()
+	for _, k := range keys {
+		if e := h.oauth.entries[k]; e != nil && e.refreshing == nil {
+			e.err = nil
+			e.retryAt = time.Time{}
+		}
+	}
+}
+
 // OAuthFailure returns the last failure to get an access token (a refresh, or
 // a client-credentials exchange) and whether the provider
 // rejected the credential or client. Values in use now are checked, so a
@@ -344,9 +403,10 @@ func (h *Handler) OAuthFailure(keyName string) (message string, reconnect bool) 
 			continue
 		}
 		var k [sha256.Size]byte
+		var refresh, secret string
 		switch {
-		case svc.Auth == policy.AuthOAuth2:
-			refresh, secret := oauthSecrets(svc, snap.keys)
+		case svc.Auth == policy.AuthOAuth2 && svc.OAuth2 != nil:
+			refresh, secret = oauthSecrets(svc, snap.keys)
 			k = oauthKey(*svc.OAuth2, refresh, secret)
 		case svc.Auth == policy.AuthOAuth2ClientCredentials && svc.ClientCredentials != nil:
 			k = clientCredentialsKey(*svc.ClientCredentials, snap.keys[svc.Key])
@@ -367,8 +427,18 @@ func (h *Handler) OAuthFailure(keyName string) (message string, reconnect bool) 
 			}
 		}
 		h.oauth.mu.Unlock()
-		if msg != "" {
+		// An outage after a refusal does not make the credential good again.
+		refused := h.oauthNoticeFailed(refresh)
+		if msg != "" && (rejected || !refused) {
 			return msg, rejected
+		}
+		if svc.Auth == policy.AuthOAuth2 && svc.OAuth2 != nil && refresh != "" {
+			if svc.OAuth2.ClientSecretKey != "" && secret == "" {
+				return "oauth2 refresh failed: no client secret stored", true
+			}
+			if refused {
+				return "oauth2 refresh failed: the provider rejected the refresh token or client; connect the account again", true
+			}
 		}
 	}
 	return "", false

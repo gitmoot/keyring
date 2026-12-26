@@ -59,10 +59,13 @@ names to secret store keys, through the existing service PUT API and
 
 The consent link collects both values in one submission; the Worker forwards
 them to the keyring without retaining plaintext. Service status is connected
-only when all required credentials exist. Missing credentials return 503 before
-upstream dispatch. Deleting the service's keys removes all credentials in the
-bundle. Extra headers do not widen the router's access grant. Deploy both the
-Worker and the new keyring container image for this feature.
+only when all required credentials exist (the service key, any `extra_headers`
+keys, and for `oauth2` services any configured `oauth2.client_secret_key`) and
+the provider has not refused the grant. Missing credentials return 503 before
+upstream dispatch and report `connected: false` with a safe `failing` hint.
+Deleting the service's keys removes all credentials in the bundle. Extra headers
+do not widen the router's access grant. Deploy both the Worker and the new
+keyring container image for this feature.
 
 ## Deploying (needs the owner's approval: changes the Cloudflare account and costs money)
 
@@ -405,10 +408,24 @@ bounded `revoke_error` diagnostic when remote revocation fails.
 Missing generation returns 428; stale generation returns 409
 `account_binding_changed`. Disconnected/unverified bindings return 409
 `account_disconnected` / `account_identity_unverified`. Identity hydration reports
-`account_reconnect_required` when its refresh grant is rejected. An account
-whose stored refresh token is a Bitcoin key (a state sealed before v0.15.3)
-lists as `reconnect_required` with its services failing `bitcoin_key_refused`;
-its calls are refused before any provider request. Account failures
+`account_reconnect_required` when its refresh grant is rejected. When the
+provider refuses renewal (`invalid_grant`, `invalid_client`,
+`unauthorized_client`), the account lists as `status: "reconnect_required"`,
+`connected: false`, with both services failing `account_reconnect_required`;
+that refusal is sealed in the instance state so it survives container restarts,
+and is cleared by a successful renewal, credential replacement, client change,
+or new sign-in. An older keyring image refuses a state that holds such a
+refusal, so do not roll the image back while an account lists as refused:
+reconnect or disconnect that account first, or go forward again. Transient provider outages (network errors, 5xx, 429) do not
+mark an account disconnected or `reconnect_required`. If a connected account's
+required client secret or extra-header credential is missing, or its Gmail or
+Calendar service is no longer configured as `oauth2`, it lists as
+`reconnect_required`, `connected: false`, with `failing` set to
+`missing_client_secret`, `missing_credential`, or `service_not_configured`
+respectively. An account whose stored refresh token is a Bitcoin key (a state
+sealed before v0.15.3) lists as `reconnect_required` with its services failing
+`bitcoin_key_refused`; its calls are refused before any provider request.
+Account failures
 use `{error:<fixed code>}`; ordinary proxy errors retain their existing format.
 Re-list and obtain a new approval rather than retrying a write against another binding.
 Old unqualified service routes stay pinned to the original default, even after

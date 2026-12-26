@@ -241,7 +241,7 @@ interface Reply {
 	expires_at?: string;
 	unlocked?: boolean;
 	keys?: string[];
-	services?: Record<string, { key: string; auth?: string; google_account?: string; extra_headers?: Record<string, string> }>;
+	services?: Record<string, { key: string; auth?: string; google_account?: string; extra_headers?: Record<string, string>; oauth2?: { client_secret_key?: string } }>;
 	google?: { phase: string; busy: boolean; error?: string; step?: string };
 	failing?: Record<string, string>;
 	reconnect_required?: Record<string, boolean>;
@@ -578,9 +578,9 @@ export class KeyringInstance extends DurableObject<Env> {
 				signal: AbortSignal.timeout(60_000),
 			});
 			const out = await reply(response);
+			if (method !== "GET" && !path.endsWith("/links")) await this.sync(m);
 			if (!response.ok) return { status: response.status, error: out.error ?? "account_operation_failed" };
 			if (path.endsWith("/links")) return this.publishLink(m, out);
-			if (method !== "GET") await this.sync(m);
 			return { status: response.status, body: out };
 		});
 	}
@@ -609,7 +609,8 @@ export class KeyringInstance extends DurableObject<Env> {
 			const list = Object.entries(s.services ?? {})
 				.map(([name, svc]) => {
 					const google = svc.google_account === "me" && (svc.auth === "gcloud" || svc.auth === "gcloud-login");
-					const credentialsPresent = keys.has(svc.key) && Object.values(svc.extra_headers ?? {}).every((key) => keys.has(key));
+					const clientSecretPresent = !svc.oauth2?.client_secret_key || keys.has(svc.oauth2.client_secret_key);
+					const credentialsPresent = keys.has(svc.key) && clientSecretPresent && Object.values(svc.extra_headers ?? {}).every((key) => keys.has(key));
 					// Google refusing the login's tokens (401) is not connected, even with a sealed login.
 					return { name, connected: google ? s.google?.phase === "connected" && !s.reconnect_required?.[name] : credentialsPresent && !s.reconnect_required?.[name],
 						failing: google ? googleError ?? s.failing?.[name] ?? (s.google?.phase === "connected" ? null : "Google connection is not ready") : s.failing?.[name] ?? null };
