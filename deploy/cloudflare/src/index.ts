@@ -371,7 +371,7 @@ export class KeyringInstance extends DurableObject<Env> {
 		} catch (e) {
 			if (e instanceof Deleted || e instanceof KeyringError) throw e;
 			console.error(`keyring not started (${m.id}):`, String(e));
-			throw new NotStarted();
+			throw new NotStarted(String(e).slice(0, 300));
 		} finally {
 			this.starting = false;
 		}
@@ -419,6 +419,8 @@ export class KeyringInstance extends DurableObject<Env> {
 		for (let i = 0; ; i++) {
 			if (this.deleted) throw new Deleted();
 			try {
+				// A container found running but already exiting has no monitor here.
+				if (launches === 0 && !c.running) stopped = true;
 				if (stopped) {
 					if (launches > RELAUNCH_MS.length) break;
 					if (Date.now() < launchAt) {
@@ -776,7 +778,8 @@ export class KeyringInstance extends DurableObject<Env> {
 				return response;
 			} catch (e) {
 				const f = failure(e);
-				return json(f.status, { error: f.error }, e instanceof NotStarted ? { "retry-after": "5" } : {});
+				if (e instanceof NotStarted) return json(f.status, { error: f.error, cause: e.reason }, { "retry-after": "5" });
+				return json(f.status, { error: f.error });
 			} finally {
 				this.inFlight--;
 				this.touch();
@@ -888,7 +891,7 @@ class KeyringError extends Error {
 
 /** The container never came up, so nothing was forwarded: any call may be repeated. */
 class NotStarted extends KeyringError {
-	constructor() {
+	constructor(readonly reason: string) {
 		super(503, "keyring_not_started");
 	}
 }

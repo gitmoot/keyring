@@ -10,15 +10,12 @@
       "image": "./Dockerfile",
       "image_build_context": "../..",
       "instance_type": "basic",
-      "max_instances": 50,
-      // The container prints the audit: paths can hold a person's calendar or
-      // message IDs, so they are not stored unless you decide so.
-      "observability": { "logs": { "enabled": false } }
+      "max_instances": 50
     }
   ],
-  // The Worker's own messages (starts, stops, causes of a 502 or 503). Without
-  // invocation logs: those hold request URLs with a person's search words.
-  "observability": { "logs": { "enabled": true, "invocation_logs": false } },
+  // No "observability": Cloudflare stores the request URL with every stored
+  // log line, also without invocation logs, and the container's audit holds
+  // paths. Both can contain a person's search words, calendar or message IDs.
   "durable_objects": {
     "bindings": [{ "name": "KEYRING", "class_name": "KeyringInstance" }]
   },

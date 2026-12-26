@@ -623,11 +623,18 @@ try {
 		let c = await cold(["throw", "exit"]);
 		expect("two failed starts, then up: the keyring itself answers both calls", [c.res.map((x) => x.status), c.starts], [[401, 401], 3]);
 		// ...and one that never comes up says that nothing was forwarded.
-		c = await cold(["exit", "throw", "exit", "exit"]);
+		c = await cold(["throw", "exit", "throw", "throw"]);
 		expect("never up", [c.res.map((x) => [x.status, x.headers.get("retry-after")]), c.starts], [[[503, "5"], [503, "5"]], 3]);
-		expect("never up: fixed code", await stringField(c.res[0], "error"), "keyring_not_started");
+		expect("never up: fixed code", await stringField(c.res[0].clone(), "error"), "keyring_not_started");
+		expect("never up: the cause", await stringField(c.res[0], "cause"), "Error: the keyring container did not start (3 starts): Error: fake: no capacity");
 		cf.badStarts = [];
 		expect("the next call starts it again", (await call("GET", `/admin/instances/${kf}/services`, ADMIN)).status, 200);
+		// A container still running when the call arrives, but on its way out.
+		await cf.destroy();
+		objects.delete(kf);
+		cf.proc = spawn(["sleep", "1"]);
+		const dyingAt = starts;
+		expect("a call to a container that is exiting starts a new one", [(await call("GET", `/admin/instances/${kf}/services`, ADMIN)).status, starts - dyingAt], [200, 1]);
 		await call("DELETE", `/admin/instances/${kf}`, ADMIN);
 	}
 

@@ -24,7 +24,7 @@ The DO keeps each item under its own storage key, so writers of different items 
 | Daily counts | the container; the DO saves `GET /usage` every minute and before stopping the container, and passes it back on unlock | a restart does not reset a daily limit |
 | Consent links | the container's memory | the DO keeps the container running until the last link and its sign-in have expired (#50) |
 | Consent public URL | the container's sealed state; the DO keeps the last one sent (`consentPublicUrl`) | follows `PUBLIC_BASE`; see [Changing `PUBLIC_BASE`](#changing-public_base) |
-| Audit | the container's stdout; stored only if `observability` is switched on for the container in `wrangler.jsonc` | never a key value or token, but paths, which can hold a person's calendar or message IDs |
+| Audit | the container's stdout; not stored, as `wrangler.jsonc` leaves `observability` out | never a key value or token, but paths, which can hold a person's calendar or message IDs |
 | Container disk | transient Google CLI configuration under private `/var/lib/keyring/google` | never a durable credential store; persisted credentials belong in sealed state |
 
 ## Routes
@@ -68,11 +68,12 @@ do not widen the router's access grant. Deploy both the Worker and the new
 keyring container image for this feature.
 
 When a start is refused by the platform or the container stops before it is
-up, it is started again after 2 and then 5 seconds. If it does not come up, the Worker answers `503
-{"error":"keyring_not_started"}` (on `/p/` with `Retry-After: 5`): nothing was
-forwarded, so any call may be repeated. A `502 {"error":"keyring unavailable"}`
-can also come after the call was forwarded: repeat only calls that are safe to
-send twice. The Worker's log holds the cause of both.
+up, it is started again after 2 and then 5 seconds. If it does not come up, the
+Worker answers `503 {"error":"keyring_not_started"}`: nothing was forwarded, so
+any call may be repeated. On `/p/` it adds `Retry-After: 5` and `cause`, the
+runtime's own error text, for the router's log only. A `502 {"error":"keyring
+unavailable"}` can also come after the call was forwarded: repeat only calls
+that are safe to send twice. `wrangler tail` shows the causes live.
 
 ## Deploying (needs the owner's approval: changes the Cloudflare account and costs money)
 
