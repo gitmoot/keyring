@@ -38,7 +38,8 @@ func registerAccess(b *Backend) {
 	a.Handle("GET /agents/{role}", b.agentPage)
 	a.Handle("POST /agents/{role}/token", b.newAgentToken)
 	a.Handle("POST /agents/{role}/revoke", b.revokeAgent)
-	a.Handle("POST /agents/{role}/audit", b.setAuditRead)
+	a.Handle("POST /agents/{role}/audit", b.setRoleRead("agent_audit_read", "audit", func(rl *policy.Role) *bool { return &rl.AuditRead }))
+	a.Handle("POST /agents/{role}/usage", b.setRoleRead("agent_usage_read", "usage", func(rl *policy.Role) *bool { return &rl.UsageRead }))
 }
 
 // maxChips is how many APIs an agent's row lists before "+N more".
@@ -804,12 +805,20 @@ func (b *Backend) agentPage(w http.ResponseWriter, r *http.Request, sid string) 
 		"File":          tokenDir + "/" + role + ".token", "Current": rl.TokenSHA256[:12],
 		"Error": agentErrors[r.URL.Query().Get("error")], "Added": r.URL.Query().Get("done") == "added",
 		"AuditRead": rl.AuditRead, "AuditSaved": r.URL.Query().Get("done") == "audit",
+		"UsageRead": rl.UsageRead, "UsageSaved": r.URL.Query().Get("done") == "usage",
 	})
 }
 
-// setAuditRead allows or stops the agent's audit search (owner, 2026-11-15:
-// per agent, off by default).
-func (b *Backend) setAuditRead(w http.ResponseWriter, r *http.Request, sid string) {
+// setRoleRead allows or stops something the agent may read about every agent:
+// the audit search (owner, 2026-11-15) or the call counts. Per agent, off by
+// default; event is audited and done names the saved notice.
+func (b *Backend) setRoleRead(event, done string, field func(*policy.Role) *bool) func(http.ResponseWriter, *http.Request, string) {
+	return func(w http.ResponseWriter, r *http.Request, sid string) {
+		b.saveRoleRead(w, r, sid, event, done, field)
+	}
+}
+
+func (b *Backend) saveRoleRead(w http.ResponseWriter, r *http.Request, sid, event, done string, field func(*policy.Role) *bool) {
 	role := r.PathValue("role")
 	if !b.Admin.Confirm(sid, r.PostFormValue("password")) {
 		http.Redirect(w, r, "/agents/"+role+"?error=password", http.StatusSeeOther)
@@ -828,16 +837,16 @@ func (b *Backend) setAuditRead(w http.ResponseWriter, r *http.Request, sid strin
 		b.notFound(w, sid)
 		return
 	}
-	if rl.AuditRead != allow {
-		rl.AuditRead = allow
+	if on := field(&rl); *on != allow {
+		*on = allow
 		next.Roles[role] = rl
 		if err := b.saveAndApply(next); err != nil {
 			b.fail(w, sid, err)
 			return
 		}
-		b.Admin.Audit("agent_audit_read", sid, map[string]any{"role": role, "allowed": allow})
+		b.Admin.Audit(event, sid, map[string]any{"role": role, "allowed": allow})
 	}
-	http.Redirect(w, r, "/agents/"+role+"?done=audit", http.StatusSeeOther)
+	http.Redirect(w, r, "/agents/"+role+"?done="+done, http.StatusSeeOther)
 }
 
 func (b *Backend) newAgentToken(w http.ResponseWriter, r *http.Request, sid string) {

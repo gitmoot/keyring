@@ -147,6 +147,8 @@ A wrong name says what was meant: a call answers `403 no service named cloudflar
 
 An agent can read how often it called each service itself: `GET /_keyring/usage` with its role token (through a relay: `http://127.0.0.1:7700/<role>/_keyring/usage`) answers `{"role","days":[{"day","service","calls","failed"}]}`, one entry per UTC day and service with calls, for today and the 14 days before. `calls` counts every call that reached the keyring for that service on the day it started, refused ones too; `failed` is the part answered with a status of 400 or more, by the keyring or the service. It never shows another agent's calls, nor a service that is gone or that the agent may not see, and needs no permission. The counts are statistics: a sudden stop of the keyring can lose the newest ones. Failures are counted since v0.17.31, and older versions kept 7 days: for days before that update `failed` is 0 and days may be missing.
 
+**Every agent's counts.** The owner can allow an agent to read the counts of all agents (off by default; agent's page, "Call counts", with the password; stored as `"usage_read": true` on the role). `GET /_keyring/usage?roles=all` then answers the same list with a `role` in every entry, for all services, removed and client-owned ones included. It never shows paths, times, status codes or key names, and does not open the audit log. Without the permission it answers 403. A version before v0.17.32 refuses an access file with this setting: stop the permission before going back.
+
 ## Key pools: several keys behind one service
 
 A service with `"key_pool": true` uses every value of its key: one key such as `CLAUDE_KEYS` holding `1`, `2`, `3` (or named values). Agents call one service (`claude-api`) and never know which value answered.

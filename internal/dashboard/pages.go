@@ -416,6 +416,10 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 <ul class="grants">{{range .Services}}<li><a class="grant" href="/access/{{$.Role}}/{{.Service}}"><span class="svc">{{.Service}}</span><span class="what">{{.Label}}{{with .Via}} · through project {{.}}{{end}}</span></a></li>{{else}}<li class="mute">None yet.</li>{{end}}</ul>
 {{if .Off}}<form method="get" action="/access/{{.Role}}/-" class="add" data-pathpick><select name="service" aria-label="Add a service"><option value="">Add a service…</option>{{range .Off}}<option>{{.}}</option>{{end}}</select><noscript><button class="ghost">Open</button></noscript></form>{{end}}
 </div>
+<div class="card"><h2>Call counts</h2>{{if .UsageSaved}}<p class="notice">Saved.</p>{{end}}
+<p>{{if .UsageRead}}{{.Role}} may read how often every agent called each service per day, never paths or key values.{{else}}{{.Role}} may read only its own call counts.{{end}}</p>
+<form method="post" action="/agents/{{.Role}}/usage"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="allow" value="{{if .UsageRead}}no{{else}}yes{{end}}">
+{{template "password" .}}<div class="actions"><button{{if .UsageRead}} class="ghost"{{end}}>{{if .UsageRead}}Only its own counts{{else}}Allow all agents' counts{{end}}</button></div></form></div>
 <div class="card"><h2>Activity log</h2>{{if .AuditSaved}}<p class="notice">Saved.</p>{{end}}
 <p>{{if .AuditRead}}{{.Role}} may search the audit log: every agent's calls (time, service, path, status) and dashboard events, never key values.{{else}}{{.Role}} may not search the audit log.{{end}}</p>
 <form method="post" action="/agents/{{.Role}}/audit"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="allow" value="{{if .AuditRead}}no{{else}}yes{{end}}">

@@ -1329,6 +1329,10 @@ type Role struct {
 	// dashboard events, never values) at the keyring's /_keyring/audit. Off
 	// unless the owner allows it on the agent's page (owner, 2026-11-15).
 	AuditRead bool `json:"audit_read,omitempty"`
+	// UsageRead lets the role read every agent's call counts per day and
+	// service at /_keyring/usage?roles=all: no paths, times or key names. Off
+	// unless the owner allows it on the agent's page.
+	UsageRead bool `json:"usage_read,omitempty"`
 }
 
 type Access struct {
