@@ -566,7 +566,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == UsagePath {
-		h.serveRoleUsage(w, r, roleName, &rec, fail)
+		h.serveRoleUsage(w, r, roleName, role.UsageRead, &rec, fail)
 		return
 	}
 	var accountID string

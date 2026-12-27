@@ -140,6 +140,44 @@ func TestAgentUsageHidesClientOwnedServices(t *testing.T) {
 	}
 }
 
+// The owner allows one agent every agent's counts: also of a removed service,
+// pool keys added up without their names. Without that it stays refused.
+func TestAllAgentsUsageNeedsPermission(t *testing.T) {
+	up, _ := upstream(t)
+	h, _ := newHandler(t, up.URL, bearer, allowAll)
+	now := time.Date(2026, 9, 28, 10, 0, 0, 0, time.UTC)
+	h.now = func() time.Time { return now }
+	h.RestoreUsage([]Usage{
+		{Role: "tandem", Service: "pool", Key: "K.a", Day: "2026-09-28", Calls: 2, Past: map[string]int{"2026-09-27": 4}, PastFailed: map[string]int{"2026-09-27": 1}},
+		{Role: "tandem", Service: "pool", Key: "K.b", Day: "2026-09-28", Calls: 3, Failed: 1},
+		{Role: "phobos", Service: "removed", Day: "2026-09-28", Calls: 6},
+	})
+	const all = UsagePath + "?roles=all"
+	w := call(h, "GET", all, testToken, nil)
+	if w.Code != http.StatusForbidden || strings.Contains(w.Body.String(), "tandem") {
+		t.Fatalf("without permission: %d %s", w.Code, w.Body)
+	}
+	role := h.Config().Roles["phobos"]
+	role.UsageRead = true
+	h.Config().Roles["phobos"] = role
+	want := `{"days":[` +
+		`{"role":"tandem","day":"2026-09-27","service":"pool","calls":4,"failed":1},` +
+		`{"role":"phobos","day":"2026-09-28","service":"removed","calls":6,"failed":0},` +
+		`{"role":"tandem","day":"2026-09-28","service":"pool","calls":5,"failed":1}],"role":"phobos"}` + "\n"
+	if w := call(h, "GET", all, testToken, nil); w.Code != http.StatusOK || w.Body.String() != want {
+		t.Fatalf("with permission: %d %s", w.Code, w.Body)
+	}
+	if w := call(h, "GET", UsagePath, testToken, nil); w.Body.String() != `{"days":[],"role":"phobos"}`+"\n" {
+		t.Fatalf("own counts changed by the permission: %s", w.Body)
+	}
+	if w := call(h, "GET", UsagePath+"?roles=tandem", testToken, nil); w.Code != http.StatusBadRequest {
+		t.Fatalf("roles=tandem: %d", w.Code)
+	}
+	if w := call(h, "GET", AuditPath, testToken, nil); w.Code != http.StatusForbidden {
+		t.Fatalf("the counts permission opened the audit log: %d", w.Code)
+	}
+}
+
 // An agent reads its own counts per day and service (#311), across a restart,
 // pool keys added up, and nothing of another agent.
 func TestAgentReadsItsOwnUsageOnly(t *testing.T) {

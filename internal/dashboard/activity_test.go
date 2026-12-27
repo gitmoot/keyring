@@ -57,6 +57,33 @@ func TestActivityFindsTheCallerByMinuteAndPath(t *testing.T) {
 	}
 }
 
+// The counts of every agent are allowed on the agent's page, with the
+// password, apart from the audit search.
+func TestAllowAndStopAgentUsageRead(t *testing.T) {
+	e := newEnv(t)
+	set := func(allow, pw string) string {
+		return e.request("POST", "/agents/phobos/usage", url.Values{"allow": {allow}, "password": {pw}}).Header().Get("Location")
+	}
+	if !strings.Contains(e.request("GET", "/agents/phobos", nil).Body.String(), "Allow all agents' counts") {
+		t.Fatal("agent page has no control for the counts")
+	}
+	if got := set("yes", "wrong-password-123"); got != "/agents/phobos?error=password" || e.proxy.Config().Roles["phobos"].UsageRead {
+		t.Fatalf("wrong password: %s", got)
+	}
+	if got := set("yes", password); got != "/agents/phobos?done=usage" {
+		t.Fatalf("allow: %s", got)
+	}
+	if rl := e.proxy.Config().Roles["phobos"]; !rl.UsageRead || rl.AuditRead {
+		t.Fatalf("usage %v, audit %v; want only the counts", rl.UsageRead, rl.AuditRead)
+	}
+	if !strings.Contains(e.audit.String(), `"agent_usage_read"`) || !strings.Contains(string(e.accessBytes()), `"usage_read": true`) {
+		t.Fatal("not audited or not saved to the access file")
+	}
+	if set("no", password); e.proxy.Config().Roles["phobos"].UsageRead {
+		t.Fatal("stop did not take effect")
+	}
+}
+
 // Owner, 2026-11-15: audit search is allowed per agent on its page, with the
 // password, off by default, and the change is audited.
 func TestAllowAndStopAgentAuditSearch(t *testing.T) {

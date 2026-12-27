@@ -170,12 +170,14 @@ func (h *Handler) Usage() []Usage {
 }
 
 // UsagePath answers an agent with its own calls per UTC day and service
-// (#311): counts only, never another agent's, so it needs no permission.
+// (#311): counts only, so it needs no permission. With ?roles=all it answers
+// with every agent's, for a role the owner allows (policy.Role.UsageRead).
 const UsagePath = "/_keyring/usage"
 
 // UsageDay is one agent's calls to one service on one UTC day. Calls counts
 // refused ones too; Failed is the part answered with a status from 400.
 type UsageDay struct {
+	Role    string `json:"role,omitempty"` // only in the list of every agent
 	Day     string `json:"day"`
 	Service string `json:"service"`
 	Calls   int    `json:"calls"`
@@ -188,22 +190,36 @@ type UsageDay struct {
 func (h *Handler) roleUsage(role string) []UsageDay {
 	cfg, now := h.Config(), h.now()
 	caller := cfg.Roles[role]
-	sums := map[[2]string]UsageDay{}
-	add := func(day, service string, calls, failed int) {
+	return h.usageDays(func(u *Usage) (string, bool) {
+		return "", u.Role == role && cfg.ServiceVisible(&caller, u.Service, now)
+	})
+}
+
+// allUsage is roleUsage for every agent and service, removed ones included.
+func (h *Handler) allUsage() []UsageDay {
+	return h.usageDays(func(u *Usage) (string, bool) { return u.Role, true })
+}
+
+// usageDays adds up the rows pick keeps, per role name it returns, day and
+// service.
+func (h *Handler) usageDays(pick func(*Usage) (role string, keep bool)) []UsageDay {
+	sums := map[[3]string]UsageDay{}
+	add := func(role, day, service string, calls, failed int) {
 		if calls == 0 {
 			return
 		}
-		k := [2]string{day, service}
+		k := [3]string{role, day, service}
 		s := sums[k]
-		sums[k] = UsageDay{Day: day, Service: service, Calls: s.Calls + calls, Failed: s.Failed + failed}
+		sums[k] = UsageDay{Role: role, Day: day, Service: service, Calls: s.Calls + calls, Failed: s.Failed + failed}
 	}
 	for _, u := range h.Usage() {
-		if u.Role != role || !cfg.ServiceVisible(&caller, u.Service, now) {
+		role, keep := pick(&u)
+		if !keep {
 			continue
 		}
-		add(u.Day, u.Service, u.Calls, u.Failed)
+		add(role, u.Day, u.Service, u.Calls, u.Failed)
 		for d, calls := range u.Past {
-			add(d, u.Service, calls, u.PastFailed[d])
+			add(role, d, u.Service, calls, u.PastFailed[d])
 		}
 	}
 	out := make([]UsageDay, 0, len(sums))
@@ -214,21 +230,38 @@ func (h *Handler) roleUsage(role string) []UsageDay {
 		if out[i].Day != out[j].Day {
 			return out[i].Day < out[j].Day
 		}
+		if out[i].Role != out[j].Role {
+			return out[i].Role < out[j].Role
+		}
 		return out[i].Service < out[j].Service
 	})
 	return out
 }
 
-func (h *Handler) serveRoleUsage(w http.ResponseWriter, r *http.Request, role string, rec *auditRecord, fail func(int, string)) {
+func (h *Handler) serveRoleUsage(w http.ResponseWriter, r *http.Request, role string, allowAll bool, rec *auditRecord, fail func(int, string)) {
 	rec.Path = UsagePath
 	if r.Method != http.MethodGet {
 		fail(http.StatusMethodNotAllowed, "the usage list is GET only")
 		return
 	}
+	var days []UsageDay
+	switch roles := r.URL.Query().Get("roles"); {
+	case roles == "":
+		days = h.roleUsage(role)
+	case roles != "all":
+		fail(http.StatusBadRequest, "roles can only be all; leave it out for your own calls")
+		return
+	case !allowAll:
+		fail(http.StatusForbidden, "this agent may not read other agents' call counts; the owner allows it on the agent's page in the dashboard")
+		return
+	default:
+		rec.Note = "every agent's call counts"
+		days = h.allUsage()
+	}
 	rec.Status = http.StatusOK
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
-	_ = json.NewEncoder(w).Encode(map[string]any{"role": role, "days": h.roleUsage(role)})
+	_ = json.NewEncoder(w).Encode(map[string]any{"role": role, "days": days})
 }
 
 // keyUsageSummary is today's call count and latest use time for one store key.
