@@ -59,6 +59,18 @@ A notice is a JSON body of at most 4 KiB, `{"text": "..."}` and nothing else (41
 
 Under systemd, `herdr gram send` talks to the herdr server over its unix socket in the home directory, so the unit's sandbox needs `ProtectHome=read-only` (instead of `yes`), `AF_UNIX` added to `RestrictAddressFamilies`, and `Environment=HOME=/root` (the home of the user running herdr). Without them every notice gets 502.
 
+### Seat approvals
+
+The dashboard uses the same authenticated listener to notify the **seat**, not the owner, when access is approved. To receive these notices, add `--notify-spool /var/lib/keyring-relay` to the relay. The directory must already exist, be owned by the relay user, be private (0700), and have a parent owned by that user and not writable by others. Under systemd use `StateDirectory=keyring-relay` and `StateDirectoryMode=0700`.
+
+On `POST /notify` with `seat`, `approval` and an optional `request_id` instead of `text`, the relay publishes one private (0600) JSON file by atomic rename and returns 204. A separate local sender watches `*.json` (ignore hidden temporary files), delivers `message` to the Gitmoot inbox for `role` so OMP or agy wakes up, and removes the file only after acceptance. Deduplicate request cards by `request_id`; direct grants have no request ID. The relay needs no write access to Gitmoot. Example:
+
+```json
+{"role":"editor","request_id":"0123456789abcdef","decision":"approved","time":"2026-12-28T10:00:00Z","message":"Keyring approved request 0123456789abcdef: images."}
+```
+
+Seat names start with a lowercase letter or digit and contain only lowercase letters, digits and hyphens. The relay refuses invalid approval notices, returns 501 without a configured outbox and limits approvals separately to 60 per minute. It never forwards them to Gram. Delivery is asynchronous: a failed handoff is logged by the keyring, not retried by the dashboard, and does not undo the grant.
+
 ## Relay in a Docker container
 
 A Docker caller needs a separate relay sharing its loopback network namespace;

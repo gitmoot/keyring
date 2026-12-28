@@ -700,6 +700,11 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 		fields["seal_not_granted"] = sealSkipped
 	}
 	b.Admin.Audit("request_approved", sid, fields)
+	// Access is already in force even if removing the card fails. Notify
+	// once per decision, never once per service or for an all-seal request.
+	if len(req.Services) > len(sealSkipped) || len(req.Projects) > 0 || req.NewService != nil {
+		b.Proxy.NotifyApproval(req.Role, req.ID, approvalMessage(req, sealSkipped, waiting))
+	}
 	if _, _, err := b.Requests.Take(id); err != nil {
 		b.fail(w, sid, fmt.Errorf("the access was granted, but the request could not be removed from the queue: %w", err))
 		return
@@ -712,4 +717,35 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 		done.Set("key", "waiting")
 	}
 	http.Redirect(w, r, "/access?"+done.Encode(), http.StatusSeeOther)
+}
+
+// Only validated names and the keyring's own request ID go to the seat.
+// Never forward the note, the fingerprint, the URL or any key settings.
+func approvalMessage(req requests.Request, skipped []string, waiting bool) string {
+	var grants []string
+	if s := req.NewService; s != nil {
+		grants = append(grants, s.Name)
+	}
+	for _, name := range req.Services {
+		if !slices.Contains(skipped, name) {
+			grants = append(grants, name)
+		}
+	}
+	for _, name := range req.Projects {
+		grants = append(grants, "project "+name)
+	}
+	msg := "Keyring approved request " + req.ID
+	if names := strings.Join(grants, ", "); len(names) <= 700 {
+		msg += ": " + names
+	} else {
+		msg += fmt.Sprintf(" (%d grants; see keyring services)", len(grants))
+	}
+	msg += "."
+	if waiting {
+		msg += " The new service still needs its key."
+	}
+	if len(skipped) > 0 {
+		msg += " Seal permissions were not granted."
+	}
+	return msg
 }

@@ -1,16 +1,82 @@
 package dashboard
 
 import (
+	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/gitmoot/keyring/internal/policy"
+	"github.com/gitmoot/keyring/internal/requests"
 
 	"github.com/gitmoot/keyring/internal/store"
 )
 
 // noticeTokenKey is the notice token's store key in newEnv's rules.
 const noticeTokenKey = "KEYRING_NOTIFY_TOKEN"
+
+// A request containing a skipped seal grant and a new service waiting
+// for its key must wake the requesting seat, not tell the owner on Gram
+// or report that all requested permissions are ready.
+func TestApprovalNotifiesTheSeat(t *testing.T) {
+	e := newEnv(t)
+	e.newSeal()
+	const bearer = "approval-token-0123456789abcdef"
+	delivered := make(chan map[string]string, 8)
+	listener := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]string
+		if r.Method != "POST" || r.URL.Path != "/notify" || r.Header.Get("Authorization") != "Bearer "+bearer ||
+			json.NewDecoder(r.Body).Decode(&body) != nil {
+			t.Error("invalid delivery to the notice listener")
+		}
+		delivered <- body
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer listener.Close()
+	if err := store.Set(e.backend.StorePath, noticeTokenKey, bearer); err != nil {
+		t.Fatal(err)
+	}
+	cfg := *e.proxy.Config()
+	cfg.Notify = &policy.Notify{Channel: policy.NotifyGram, URL: listener.URL + "/notify", TokenKey: noticeTokenKey}
+	keys, err := store.Load(e.backend.StorePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.proxy.Swap(&cfg, keys)
+	e.backend.Requests = requests.Open(filepath.Join(t.TempDir(), "requests.json"))
+	req, err := e.backend.Requests.File(requests.Request{Role: "phobos", Services: []string{"names", "api"}, Note: "private-note",
+		NewService: &requests.NewService{Name: "echo", Base: cfg.Services["api"].Base, Auth: policy.AuthBearer}},
+		cfg.AccessList, "100.64.0.20", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := e.approve(req, url.Values{"key": {"not-stored"}}); w.Code != http.StatusConflict {
+		t.Fatalf("invalid choice: %d", w.Code)
+	}
+	if w := e.approve(req, url.Values{"key": {"+new"}, "new_key": {"ECHO_API_KEY"}}); w.Code != http.StatusSeeOther {
+		t.Fatalf("approve: %d", w.Code)
+	}
+	select {
+	case body := <-delivered:
+		msg := body["approval"]
+		if len(body) != 3 || body["seat"] != req.Role || body["request_id"] != req.ID ||
+			!strings.Contains(msg, req.ID) || !strings.Contains(msg, "echo") || !strings.Contains(msg, "api") ||
+			!strings.Contains(msg, "needs its key") || !strings.Contains(msg, "not granted") {
+			t.Fatalf("wrong recipient or grant summary: %v", body)
+		}
+		for _, private := range []string{"private-note", "ECHO_API_KEY", "names", cfg.Services["api"].Base, oldValue, bearer} {
+			if strings.Contains(msg, private) {
+				t.Errorf("approval disclosed %q", private)
+			}
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no approval reached the seat listener")
+	}
+}
 
 // Owner, 2026-11-26: the Bitcoin service page shows the signature notice
 // channel (Gram, the only one offered) and sends a test notice after the
