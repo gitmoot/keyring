@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"reflect"
 	"regexp"
 	"slices"
 	"sort"
@@ -613,6 +614,13 @@ func (b *Backend) saveCell(w http.ResponseWriter, r *http.Request, sid string) {
 		}
 	}
 	b.Admin.Audit("access_changed", sid, fields)
+	if f.On && !reflect.DeepEqual(before, acc) {
+		if !had || before.Expired(b.Now()) {
+			b.Proxy.NotifyApproval(f.Role, "", "Keyring granted access to "+f.Service+".")
+		} else {
+			b.Proxy.NotifyApproval(f.Role, "", "Keyring updated access to "+f.Service+". Check the new limits with keyring services.")
+		}
+	}
 	http.Redirect(w, r, "/access?done=saved", http.StatusSeeOther)
 }
 
@@ -845,6 +853,13 @@ func (b *Backend) saveRoleRead(w http.ResponseWriter, r *http.Request, sid, even
 			return
 		}
 		b.Admin.Audit(event, sid, map[string]any{"role": role, "allowed": allow})
+		if allow {
+			permission := "the audit log"
+			if done == "usage" {
+				permission = "all agents' call counts"
+			}
+			b.Proxy.NotifyApproval(role, "", "Keyring granted access to "+permission+".")
+		}
 	}
 	http.Redirect(w, r, "/agents/"+role+"?done="+done, http.StatusSeeOther)
 }

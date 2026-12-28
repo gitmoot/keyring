@@ -86,11 +86,11 @@ const usage = `Usage:
                                              was approved for (write-only; value from stdin only)
   keyring relay --listen 127.0.0.1:7700 --upstream URL --tokens DIR
         [--uid-role ACCOUNT=ROLE ...]
-        [--notify-listen IP:PORT --notify-allow IP [--notify-allow IP ...] --notify-token-file FILE [--gram-command PATH]]
+        [--notify-listen IP:PORT --notify-allow IP [--notify-allow IP ...] --notify-token-file FILE [--gram-command PATH] [--notify-spool DIR]]
                                              on the agent machine: forward /<role>/<service>/... to the keyring;
                                              with --uid-role, lock each listed local account to its own role (Linux);
-                                             with --notify-listen, also take the keyring's signature notices
-                                             (POST /notify) and send each with herdr gram send
+                                             with --notify-listen, send owner notices with herdr gram send;
+                                             --notify-spool queues approvals for the named seat
   keyring upgrade [--version vX.Y.Z]        on the Mac, as root (sudo keyring-upgrade): install the latest
                                              release from GitHub after checking its SHA-256 (or go to vX.Y.Z)
   keyring version                            print this build's release tag
@@ -159,6 +159,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.Var(&notifyAllow, "notify-allow", "relay: source IP allowed on --notify-listen (repeat)")
 	notifyTokenFile := fs.String("notify-token-file", "", "relay: file holding the notice token (mode 600, the relay user's)")
 	gramCommand := fs.String("gram-command", "herdr", "relay: the herdr command, a name looked up in PATH or an absolute path")
+	notifySpool := fs.String("notify-spool", "", "relay: private outbox directory for seat approvals")
 	upgradeTo := fs.String("version", "", "upgrade: install this release tag instead of the latest")
 	secretFile := fs.String("file", "", "set: import a private file verbatim, or /dev/stdin for a protected pipe (up to 1 MiB)")
 	adminTokenSHA := fs.String("admin-token-sha256", "", "instance: hex SHA-256 of the supervisor's admin token")
@@ -350,7 +351,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "keyring relay: --upstream and --tokens are required")
 			return 2
 		}
-		notify := relayNotify{listen: *notifyListen, allow: notifyAllow, tokenFile: *notifyTokenFile, gramCommand: *gramCommand}
+		notify := relayNotify{listen: *notifyListen, allow: notifyAllow, tokenFile: *notifyTokenFile, gramCommand: *gramCommand, spool: *notifySpool}
 		fs.Visit(func(f *flag.Flag) { notify.gramSet = notify.gramSet || f.Name == "gram-command" })
 		err = runRelay(*listen, *upstream, *tokensDir, uidRoleSpecs, notify, stderr)
 	case "upgrade":

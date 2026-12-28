@@ -85,27 +85,7 @@ func CheckUpstream(raw string) (*url.URL, error) {
 // opened, with symlinks refused, so a file swapped between check and read is
 // never trusted.
 func LoadTokens(dir string) (map[string]string, error) {
-	info, err := os.Lstat(dir)
-	if err != nil {
-		return nil, err
-	}
-	if !info.IsDir() {
-		return nil, fmt.Errorf("%s must be a directory, not a symlink or file", dir)
-	}
-	if err := private(dir, info, 0o077, "chmod 700"); err != nil {
-		return nil, err
-	}
-	// Whoever can rename entries in the parent could swap the directory after
-	// this check, so the parent must be closed to other users too.
-	parent := filepath.Dir(filepath.Clean(dir))
-	pinfo, err := os.Lstat(parent)
-	if err != nil {
-		return nil, err
-	}
-	if !pinfo.IsDir() {
-		return nil, fmt.Errorf("%s must be a real directory", parent)
-	}
-	if err := private(parent, pinfo, 0o022, "chmod go-w"); err != nil {
+	if err := privateDir(dir); err != nil {
 		return nil, err
 	}
 	entries, err := os.ReadDir(dir)
@@ -163,6 +143,31 @@ func ReadToken(path string) (string, error) {
 		return "", fmt.Errorf("%s does not hold a valid token", path)
 	}
 	return token, nil
+}
+
+// privateDir protects both the relay's tokens and its approval outbox.
+func privateDir(dir string) error {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("%s must be a directory, not a symlink or file", dir)
+	}
+	if err := private(dir, info, 0o077, "chmod 700"); err != nil {
+		return err
+	}
+	// Whoever can rename entries in the parent could swap the directory after
+	// this check, so the parent must be closed to other users too.
+	parent := filepath.Dir(filepath.Clean(dir))
+	pinfo, err := os.Lstat(parent)
+	if err != nil {
+		return err
+	}
+	if !pinfo.IsDir() {
+		return fmt.Errorf("%s must be a real directory", parent)
+	}
+	return private(parent, pinfo, 0o022, "chmod go-w")
 }
 
 // private checks that info is owned by the current user and has none of the

@@ -3,6 +3,7 @@ package dashboard
 import (
 	"maps"
 	"net/http"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -368,7 +369,9 @@ func (b *Backend) grantProject(w http.ResponseWriter, r *http.Request, sid strin
 		b.renderProject(w, r, sid, http.StatusBadRequest, name, "This project has no services yet. Tick \"services added later\" to give access to the whole project.")
 		return
 	}
+	changed := false
 	if later {
+		changed = !reflect.DeepEqual(rl.Projects[name], acc)
 		if rl.Projects == nil {
 			rl.Projects = map[string]policy.Access{}
 		}
@@ -378,6 +381,7 @@ func (b *Backend) grantProject(w http.ResponseWriter, r *http.Request, sid strin
 			rl.Access = map[string]policy.Access{}
 		}
 		for _, sname := range services {
+			changed = changed || !reflect.DeepEqual(rl.Access[sname], acc)
 			rl.Access[sname] = acc
 		}
 	}
@@ -402,6 +406,13 @@ func (b *Backend) grantProject(w http.ResponseWriter, r *http.Request, sid strin
 			f["service"] = sname
 			b.Admin.Audit("access_changed", sid, f)
 		}
+	}
+	if changed {
+		scope := "current services in project " + name
+		if later {
+			scope = "project " + name + ", including future services"
+		}
+		b.Proxy.NotifyApproval(role, "", "Keyring granted access to "+scope+".")
 	}
 	http.Redirect(w, r, "/projects/"+name+"?done=granted", http.StatusSeeOther)
 }

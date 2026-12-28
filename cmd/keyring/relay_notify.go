@@ -21,6 +21,7 @@ type relayNotify struct {
 	allow       []string // source IPs
 	tokenFile   string
 	gramCommand string // a name looked up in PATH or an absolute path
+	spool       string // private outbox for approvals
 	gramSet     bool   // --gram-command was given
 }
 
@@ -28,8 +29,8 @@ type relayNotify struct {
 // --notify-listen is not set. gramCommand becomes the resolved path.
 func (n *relayNotify) server() (*http.Server, error) {
 	if n.listen == "" {
-		if len(n.allow) != 0 || n.tokenFile != "" || n.gramSet {
-			return nil, errors.New("--notify-allow, --notify-token-file and --gram-command need --notify-listen")
+		if len(n.allow) != 0 || n.tokenFile != "" || n.gramSet || n.spool != "" {
+			return nil, errors.New("--notify-allow, --notify-token-file, --gram-command and --notify-spool need --notify-listen")
 		}
 		return nil, nil
 	}
@@ -69,8 +70,14 @@ func (n *relayNotify) server() (*http.Server, error) {
 		command = path
 	}
 	n.gramCommand = command
+	handler := relay.NewNotifier(token, allow, command)
+	if n.spool != "" {
+		if err := handler.SetSpool(n.spool); err != nil {
+			return nil, err
+		}
+	}
 	return &http.Server{
-		Handler:           relay.NewNotifier(token, allow, command),
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       2 * time.Minute,

@@ -40,6 +40,31 @@ var noticeClient = &http.Client{
 // (Handler.TestView), is refused before anything is sent
 // (policy.AccessList.RefuseNoticeToken). The error never holds the token.
 func SendNotice(ctx context.Context, view TestView, text string) error {
+	return postNotice(ctx, view, map[string]string{"text": text})
+}
+
+// NotifyApproval sends one notice for a saved dashboard action. Use the
+// published snapshot, not form values or a later read of the store. A seat
+// notice has no "text" field: even an old relay cannot send it to Gram.
+func (h *Handler) NotifyApproval(role, id, message string) {
+	s := h.snap.Load()
+	if s.config.Notify == nil || s.keys[s.config.Notify.TokenKey] == "" {
+		return
+	}
+	go func() {
+		fields := map[string]string{"seat": role, "approval": message}
+		if id != "" {
+			fields["request_id"] = id
+		}
+		err := postNotice(context.Background(), TestView{config: s.config, keys: s.keys}, fields)
+		if err != nil {
+			h.writeAudit(auditRecord{Time: h.now().UTC().Format(time.RFC3339), Source: "keyring", Role: role,
+				Method: "NOTIFY", Path: "/approval", Note: "approval notice not sent: " + err.Error()})
+		}
+	}()
+}
+
+func postNotice(ctx context.Context, view TestView, fields map[string]string) error {
 	cfg, keys := view.config, view.keys
 	notify := cfg.Notify
 	if notify == nil {
@@ -57,7 +82,7 @@ func SendNotice(ctx context.Context, view TestView, text string) error {
 	default:
 		return fmt.Errorf("channel %q is not supported", notify.Channel)
 	}
-	body, err := json.Marshal(map[string]string{"text": text})
+	body, err := json.Marshal(fields)
 	if err != nil {
 		return err
 	}
