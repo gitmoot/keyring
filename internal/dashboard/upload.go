@@ -15,6 +15,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/gitmoot/keyring/internal/evm"
 	"github.com/gitmoot/keyring/internal/policy"
 	"github.com/gitmoot/keyring/internal/seal"
 	"github.com/gitmoot/keyring/internal/store"
@@ -50,9 +51,12 @@ func inspectKeyFile(filename string, raw []byte) (keyFile, string) {
 	if !utf8.Valid(raw) || strings.ContainsRune(string(raw), 0) {
 		return keyFile{}, "The file is not a text key file. Upload the .p8 or .pem file itself."
 	}
-	// A seal key is never uploaded, wherever in the file it is (#221).
+	// A seal or EVM key is never uploaded, wherever in the file it is (#221, #325).
 	if strings.Contains(string(raw), seal.Prefix) {
 		return keyFile{}, errSealPasted.Error()
+	}
+	if evm.HasPrefix(string(raw)) || strings.Contains(string(raw), evm.Prefix) {
+		return keyFile{}, errEVMPasted.Error()
 	}
 	lower := strings.ToLower(filename)
 	p8 := strings.HasSuffix(lower, ".p8")
@@ -173,6 +177,9 @@ func (b *Backend) uploadKey(w http.ResponseWriter, r *http.Request, sid string) 
 		// not) refuses the upload, so no ciphertext loses its key.
 		if b.sealKey(keys, name) {
 			return refuse(http.StatusConflict, name+" holds seal keys: the keyring generates them, so they are never replaced by an upload. Nothing was saved.")
+		}
+		if b.evmKey(keys, name) {
+			return refuse(http.StatusConflict, name+" holds an EVM key: the keyring generates EVM keys, so they are never replaced by an upload. Nothing was saved.")
 		}
 		for stored := range keys {
 			if base, part := store.SplitPart(stored); base == name && part != "" {

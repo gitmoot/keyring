@@ -380,10 +380,20 @@ func (b *Backend) grantProject(w http.ResponseWriter, r *http.Request, sid strin
 		if rl.Access == nil {
 			rl.Access = map[string]policy.Access{}
 		}
+		var granted []string
 		for _, sname := range services {
+			if access.Services[sname].Auth == policy.AuthEVM {
+				continue
+			}
+			granted = append(granted, sname)
 			changed = changed || !reflect.DeepEqual(rl.Access[sname], acc)
 			rl.Access[sname] = acc
 		}
+		if len(granted) == 0 {
+			b.renderProject(w, r, sid, http.StatusBadRequest, name, "EVM services are granted one agent at a time on the agent's page, not through a project grant.")
+			return
+		}
+		services = granted
 	}
 	access.Roles[role] = rl
 	if err := cfg.Validate(); err != nil {

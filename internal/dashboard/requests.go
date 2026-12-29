@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/gitmoot/keyring/internal/bitcoin"
+	"github.com/gitmoot/keyring/internal/evm"
 	"github.com/gitmoot/keyring/internal/policy"
 	"github.com/gitmoot/keyring/internal/requests"
 	"github.com/gitmoot/keyring/internal/seal"
@@ -60,6 +61,9 @@ func requestNotice(q url.Values) string {
 		return requestNotices[q.Get("done")]
 	}
 	var left []string
+	if q.Get("evm") == "skipped" {
+		left = append(left, "EVM wallet access was not granted. Set the agent's wallet permissions separately on this page.")
+	}
 	if q.Get("seal") == "skipped" {
 		left = append(left, "Seal services were not granted: a request never gives seal ops. Open the agent's grant for each seal service on this page and tick the ops it needs.")
 	}
@@ -97,7 +101,7 @@ func keyFits(access policy.AccessList, notifyToken string, keys map[string]strin
 		if r2KeyFormatProblem(value) != "" {
 			return false
 		}
-	} else if svc.Auth != policy.AuthQuery && !server.HeaderSafe(value) || bitcoin.IsKey(value) || seal.IsKey(value) {
+	} else if svc.Auth != policy.AuthQuery && !server.HeaderSafe(value) || bitcoin.IsKey(value) || seal.IsKey(value) || evm.HasPrefix(value) {
 		return false
 	}
 	return access.CheckKeySharing(svc.Name, svc.Service(name), notifyToken) == nil
@@ -456,11 +460,14 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 	// A mainnet Bitcoin service gets the sats limits posted for it, which
 	// its typed name and daily limit confirm (owner, 2026-11-26).
 	limits := map[string][2]int64{}
-	// A seal service is never granted by a request: its grant lists seal
-	// ops and caps only the owner picks, in the grant editor (#221).
-	var sealSkipped []string
+	// Only the owner can choose these permissions in the grant editor.
+	var sealSkipped, evmSkipped []string
 	for _, svc := range req.Services {
-		if next.Services[svc].Auth == policy.AuthAESGCMSeal {
+		switch next.Services[svc].Auth {
+		case policy.AuthEVM:
+			evmSkipped = append(evmSkipped, svc)
+			continue
+		case policy.AuthAESGCMSeal:
 			sealSkipped = append(sealSkipped, svc)
 			continue
 		}
@@ -699,11 +706,14 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 	if len(sealSkipped) > 0 {
 		fields["seal_not_granted"] = sealSkipped
 	}
+	if len(evmSkipped) > 0 {
+		fields["evm_not_granted"] = evmSkipped
+	}
 	b.Admin.Audit("request_approved", sid, fields)
 	// Access is already in force even if removing the card fails. Notify
-	// once per decision, never once per service or for an all-seal request.
-	if len(req.Services) > len(sealSkipped) || len(req.Projects) > 0 || req.NewService != nil {
-		b.Proxy.NotifyApproval(req.Role, req.ID, approvalMessage(req, sealSkipped, waiting))
+	// once per decision, never once per service or when all were skipped.
+	if len(req.Services) > len(sealSkipped)+len(evmSkipped) || len(req.Projects) > 0 || req.NewService != nil {
+		b.Proxy.NotifyApproval(req.Role, req.ID, approvalMessage(req, sealSkipped, evmSkipped, waiting))
 	}
 	if _, _, err := b.Requests.Take(id); err != nil {
 		b.fail(w, sid, fmt.Errorf("the access was granted, but the request could not be removed from the queue: %w", err))
@@ -713,6 +723,9 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 	if len(sealSkipped) > 0 {
 		done.Set("seal", "skipped")
 	}
+	if len(evmSkipped) > 0 {
+		done.Set("evm", "skipped")
+	}
 	if waiting {
 		done.Set("key", "waiting")
 	}
@@ -721,13 +734,13 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 
 // Only validated names and the keyring's own request ID go to the seat.
 // Never forward the note, the fingerprint, the URL or any key settings.
-func approvalMessage(req requests.Request, skipped []string, waiting bool) string {
+func approvalMessage(req requests.Request, sealSkipped, evmSkipped []string, waiting bool) string {
 	var grants []string
 	if s := req.NewService; s != nil {
 		grants = append(grants, s.Name)
 	}
 	for _, name := range req.Services {
-		if !slices.Contains(skipped, name) {
+		if !slices.Contains(sealSkipped, name) && !slices.Contains(evmSkipped, name) {
 			grants = append(grants, name)
 		}
 	}
@@ -744,8 +757,11 @@ func approvalMessage(req requests.Request, skipped []string, waiting bool) strin
 	if waiting {
 		msg += " The new service still needs its key."
 	}
-	if len(skipped) > 0 {
+	if len(sealSkipped) > 0 {
 		msg += " Seal permissions were not granted."
+	}
+	if len(evmSkipped) > 0 {
+		msg += " EVM wallet access was not granted."
 	}
 	return msg
 }

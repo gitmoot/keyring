@@ -32,6 +32,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/gitmoot/keyring/internal/evm"
 	"github.com/gitmoot/keyring/internal/policy"
 	"github.com/gitmoot/keyring/internal/seal"
 	"github.com/gitmoot/keyring/internal/workspace"
@@ -806,6 +807,10 @@ func (s *Server) linkSubmit(w http.ResponseWriter, r *http.Request, id string, p
 		// checked as typed, names included: a value read from them may no
 		// longer show the prefix (proxyValue encodes into a URL).
 		for field, typed := range r.PostForm {
+			if strings.Contains(field, evm.Prefix) || slices.ContainsFunc(typed, func(v string) bool { return strings.Contains(v, evm.Prefix) }) {
+				err = errors.New("an EVM key")
+				retry.Message = "Not saved: the keyring generates EVM keys; never paste one."
+			}
 			if strings.Contains(field, seal.Prefix) || slices.ContainsFunc(typed, func(v string) bool { return strings.Contains(v, seal.Prefix) }) {
 				err = errors.New("a seal key")
 				retry.Message = "Not saved: a seal key is never pasted; the keyring generates seal keys."

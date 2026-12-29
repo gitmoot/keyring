@@ -29,6 +29,7 @@ import (
 
 	"github.com/gitmoot/keyring/internal/admin"
 	"github.com/gitmoot/keyring/internal/bitcoin"
+	"github.com/gitmoot/keyring/internal/evm"
 	"github.com/gitmoot/keyring/internal/fileutil"
 	"github.com/gitmoot/keyring/internal/policy"
 	"github.com/gitmoot/keyring/internal/r2"
@@ -304,6 +305,7 @@ func Register(b *Backend) {
 	a.Handle("POST /keys/{name}/move-up", b.moveValueUp)
 	registerServices(b)
 	registerSeal(b)
+	registerEVM(b)
 	registerProjects(b)
 	registerActivity(b)
 	registerOAuthProviders(b)
@@ -429,7 +431,7 @@ func spark(week [7]int) []int {
 // gives: every method and path, no limit, no end.
 func isFull(a policy.Access) bool {
 	return sameSet(a.Methods, fullMethods) && len(a.Paths) == 1 && a.Paths[0] == "/" && a.DailyRequests == 0 && a.Expires == nil &&
-		a.BitcoinMaxSatsPerTx == 0 && a.BitcoinMaxSatsPerDay == 0
+		a.BitcoinMaxSatsPerTx == 0 && a.BitcoinMaxSatsPerDay == 0 && a.EVM == nil
 }
 
 // providerOf names the API a service calls, from the built-in presets.
@@ -448,6 +450,9 @@ func providerOf(svc policy.Service) string {
 	}
 	if svc.Auth == policy.AuthBitcoinPSBTSign {
 		return "Bitcoin PSBT (sign only)"
+	}
+	if svc.Auth == policy.AuthEVM {
+		return "EVM / Polymarket (sign only)"
 	}
 	if svc.Auth == policy.AuthR2TempCredentials {
 		return "Cloudflare R2 (temp credentials)"
@@ -1225,9 +1230,14 @@ func checkValue(raw string) (string, error) {
 			return "", errValueControl
 		case errors.Is(err, server.ErrKeyValueSeal):
 			return "", errSealPasted
+		case errors.Is(err, server.ErrKeyValueEVM):
+			return "", errEVMPasted
 		default:
 			return "", errors.New("paste the key value")
 		}
+	}
+	if evm.HasPrefix(v) {
+		return "", errEVMPasted
 	}
 	return v, nil
 }
@@ -1304,6 +1314,9 @@ func readRows(r *http.Request) ([]valueRow, string) {
 			}
 			if errors.Is(err, errSealPasted) {
 				return nil, keyEditErrors["seal-pasted"]
+			}
+			if errors.Is(err, errEVMPasted) {
+				return nil, keyEditErrors["evm-pasted"]
 			}
 			if errors.Is(err, errValueControl) {
 				return nil, "The" + strings.TrimPrefix(what, "the") + " has a line break or control character inside it. Paste only the key itself."
@@ -1828,15 +1841,23 @@ func (b *Backend) connectKey(w http.ResponseWriter, r *http.Request, sid string)
 		again(http.StatusBadRequest, "A seal service makes its own keys: create it under Add key, Seal service. Nothing was saved.")
 		return
 	}
+	if f.Auth == policy.AuthEVM {
+		again(http.StatusBadRequest, "An EVM service makes its own key: create it under Add key, EVM service. Nothing was saved.")
+		return
+	}
 	if f.Service == "" {
 		again(http.StatusBadRequest, "Name the service.")
 		return
 	}
 	b.Mu.Lock()
 	defer b.Mu.Unlock()
-	row, ok, err := b.row(name)
+	row, keys, ok, err := b.storedRow(name)
 	if err != nil || !ok {
 		b.unknownKey(w, r, sid, err)
+		return
+	}
+	if b.evmKey(keys, name) {
+		again(http.StatusBadRequest, "This key holds an EVM key and cannot be connected to another service. Nothing was saved.")
 		return
 	}
 	keyName := name
@@ -2007,12 +2028,15 @@ func (b *Backend) renderKey(w http.ResponseWriter, r *http.Request, sid string, 
 	if isSeal && row.baseStored && len(row.Parts) > 0 {
 		sealBare = name
 	}
+	isEVM := b.evmKey(values, name)
+	evmAddr, _ := evmKeyAddress(values, name)
 	b.render(w, status, "key", sid, map[string]any{
 		"Row": row, "Meta": meta[name], "Testable": b.testService(b.Proxy.Config(), name) != "",
 		"Notice": r.URL.Query().Get("done"), "NoticeFingerprint": noticeFP, "Error": r.URL.Query().Get("error"), "EditError": b.keyEditError(r.URL.Query()), "ConnectError": msg,
 		"Connect": f, "Presets": presetOptions(), "Bitcoin": info, "NeverShown": never, "NoticeToken": name == b.Proxy.Config().NotifyTokenKey(),
 		"BitcoinForm": btc, "BitcoinKeyPart": btcPart, "BitcoinReplace": btcReplace, "SealService": b.Proxy.Config().SealKeyOf(name),
 		"SealHeld": isSeal, "SealBare": sealBare,
+		"EVMHeld": isEVM, "EVMService": evmKeyOf(b.Proxy.Config().Services, name), "EVMAddress": evmAddr,
 	})
 }
 
@@ -2271,9 +2295,12 @@ func (b *Backend) replaceKey(w http.ResponseWriter, r *http.Request, sid string)
 			}
 			target = name + "." + part
 		}
-		// A seal key's values come from the keyring only, whatever names it.
+		// A seal or EVM key's values come from the keyring only, whatever names it.
 		if b.sealKey(keys, name) {
 			return refuse(url.Values{"error": {"seal-edit"}})
+		}
+		if b.evmKey(keys, name) {
+			return refuse(url.Values{"error": {"evm-edit"}})
 		}
 		existingInfo, isExistingBitcoin := bitcoin.Inspect(keys[target])
 		isTargetBitcoinSvc := false
@@ -2321,6 +2348,8 @@ func (b *Backend) replaceKey(w http.ResponseWriter, r *http.Request, sid string)
 					code = "value-control"
 				case errors.Is(err, errSealPasted):
 					code = "seal-pasted"
+				case errors.Is(err, errEVMPasted):
+					code = "evm-pasted"
 				}
 				return refuse(url.Values{"error": {code}})
 			}
@@ -2451,6 +2480,12 @@ func (b *Backend) deleteKey(w http.ResponseWriter, r *http.Request, sid string) 
 		http.Redirect(w, r, "/keys/"+name+"?error=seal-delete-confirm", http.StatusSeeOther)
 		return
 	}
+	isEVM := evmKeyOf(b.Proxy.Config().Services, name) != "" || evmHeld(keys, name)
+	confirmedEVM := r.PostFormValue("confirm_evm") == "yes"
+	if isEVM && !confirmedEVM {
+		http.Redirect(w, r, "/keys/"+name+"?error=evm-delete-confirm", http.StatusSeeOther)
+		return
+	}
 	ofKey := func(k string) bool { b, _ := store.SplitPart(k); return b == name }
 	var removed []string
 	var removedSeal []string
@@ -2497,8 +2532,14 @@ func (b *Backend) deleteKey(w http.ResponseWriter, r *http.Request, sid string) 
 		// Once the values are gone, no seal call still answers with them.
 		// One store write: if it fails, no value is deleted and the proxy
 		// keeps what the store still holds.
+		var deleteRefusal string
 		err := CommitStore(b.Proxy, b.StorePath, StoreChange{Edit: func(cfg *policy.Config, keys map[string]string) error {
 			if !confirmedSeal && (cfg.SealKeyOf(name) != "" || sealHeld(keys, name)) {
+				deleteRefusal = "seal-delete-confirm"
+				return errRefused
+			}
+			if !confirmedEVM && (evmKeyOf(cfg.Services, name) != "" || evmHeld(keys, name)) {
+				deleteRefusal = "evm-delete-confirm"
 				return errRefused
 			}
 			// The values deleted are the ones the confirmation was
@@ -2520,7 +2561,7 @@ func (b *Backend) deleteKey(w http.ResponseWriter, r *http.Request, sid string) 
 			return nil
 		}})
 		if errors.Is(err, errRefused) {
-			http.Redirect(w, r, "/keys/"+name+"?error=seal-delete-confirm", http.StatusSeeOther)
+			http.Redirect(w, r, "/keys/"+name+"?error="+deleteRefusal, http.StatusSeeOther)
 			return
 		}
 		if err != nil {

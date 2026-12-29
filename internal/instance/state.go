@@ -109,6 +109,9 @@ func (s *State) config(auditName string, container bool) (*policy.Config, error)
 		if svc.BitcoinMainnet() {
 			return nil, fmt.Errorf("service %s: mainnet Bitcoin signing is not available in instance mode (no owner notification channel)", name)
 		}
+		if svc.Auth == policy.AuthEVM {
+			return nil, fmt.Errorf("service %s: EVM keys are available only on the owner host", name)
+		}
 		if svc.Auth == policy.AuthAESGCMSeal {
 			return nil, fmt.Errorf("service %s: aes-gcm-seal services are not available in instance mode (host mode only)", name)
 		}

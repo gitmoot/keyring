@@ -53,6 +53,14 @@ var keyEditErrors = map[string]string{
 	"seal-edit":                 "This key holds seal keys: the keyring generates them, so its values are never added or replaced here. Use Rotate on its seal service's page for a new seal key. Nothing was saved.",
 	"seal-remove-confirm":       "Removing a seal value makes every ciphertext under it unreadable: rewrap them first, then tick the box to confirm. Nothing was removed.",
 	"seal-delete-confirm":       "This key holds seal keys: deleting it makes every ciphertext under them unreadable. Tick the box to confirm. Nothing was deleted.",
+	"evm-pasted":                "An EVM key is never typed or pasted: the keyring generates EVM keys (create an EVM service under Add key). Nothing was saved.",
+	"evm-rename":                "EVM keys keep their names and cannot be renamed or moved. Nothing was saved.",
+	"evm-edit":                  "This key holds an EVM key: the keyring generates EVM keys, so they are never added, replaced or edited here. Nothing was saved.",
+	"evm-remove-value":          "An EVM key cannot have values removed individually. Nothing was removed.",
+	"evm-delete-confirm":        "This key holds an unrecoverable EVM key with no backup: deleting it permanently loses access to any funds at its address. Tick the box to confirm. Nothing was deleted.",
+	"evm-key":                   "{service} would use {value}, which is an EVM key: only its EVM service uses it. Nothing was saved.",
+	"evm-notice":                "The signature notice token {value} would hold an EVM key. Nothing was saved.",
+	"not-evm-key":               "{service} is an EVM service: its key holds only the EVM key the keyring generated, and {value} would not be one. Nothing was saved.",
 }
 
 // bitcoinErrorCodes maps each sentinel error from internal/bitcoin to its
@@ -143,6 +151,14 @@ func refusedStoredKey(w http.ResponseWriter, r *http.Request, name string, err e
 		http.Redirect(w, r, "/keys/"+name+"?error=seal-edit", http.StatusSeeOther)
 		return true
 	}
+	if errors.Is(err, errEVMRename) {
+		http.Redirect(w, r, "/keys/"+name+"?error=evm-rename", http.StatusSeeOther)
+		return true
+	}
+	if errors.Is(err, errEVMEdit) {
+		http.Redirect(w, r, "/keys/"+name+"?error=evm-edit", http.StatusSeeOther)
+		return true
+	}
 	if refused := (moveRefused{}); errors.As(err, &refused) {
 		http.Redirect(w, r, "/keys/"+name+"?error="+refused.code, http.StatusSeeOther)
 		return true
@@ -153,6 +169,13 @@ func refusedStoredKey(w http.ResponseWriter, r *http.Request, name string, err e
 	}
 	code := "bitcoin-key"
 	switch refused.Kind {
+	case policy.KeyUseEVM:
+		code = "evm-key"
+		if refused.Notice {
+			code = "evm-notice"
+		}
+	case policy.KeyUseNotEVM:
+		code = "not-evm-key"
 	case policy.KeyUseSeal:
 		code = "seal-key"
 	case policy.KeyUseNotSeal:
@@ -282,10 +305,16 @@ func (b *Backend) moveValues(moves, add map[string]string, notes func(meta map[s
 			if sealHeld(keys, base) || cfg.SealKeyOf(base) != "" || next.SealKeyOf(from) != "" {
 				return errSealRename
 			}
+			if evmHeld(keys, base) || evmKeyOf(cfg.Services, base) != "" || evmKeyOf(next.Services, from) != "" {
+				return errEVMRename
+			}
 		}
 		for to, v := range add {
 			if base, _ := store.SplitPart(to); sealHeld(keys, base) || cfg.SealKeyOf(base) != "" {
 				return errSealEdit
+			}
+			if base, _ := store.SplitPart(to); evmHeld(keys, base) || evmKeyOf(cfg.Services, base) != "" {
+				return errEVMEdit
 			}
 			if r2KeyInvalidForServices(cfg.Services, to, v) {
 				return moveRefused{code: "r2-format"}
@@ -544,12 +573,19 @@ func (b *Backend) addValue(w http.ResponseWriter, r *http.Request, sid string) {
 		back("seal-edit")
 		return
 	}
+	if b.evmKey(keys, name) {
+		back("evm-edit")
+		return
+	}
 	switch {
 	case errors.Is(err, errValueControl):
 		back("value-control")
 		return
 	case errors.Is(err, errSealPasted):
 		back("seal-pasted")
+		return
+	case errors.Is(err, errEVMPasted):
+		back("evm-pasted")
 		return
 	case err != nil:
 		back("value")
@@ -797,6 +833,9 @@ func (b *Backend) removeValue(w http.ResponseWriter, r *http.Request, sid string
 	err := CommitStore(b.Proxy, b.StorePath, StoreChange{Edit: func(cfg *policy.Config, keys map[string]string) error {
 		var baseStored bool
 		parts, baseStored = keyParts(cfg, keys, name, meta[name])
+		if evmHeld(keys, name) || evmKeyOf(cfg.Services, name) != "" {
+			return refuse("evm-remove-value")
+		}
 		isSeal := sealHeld(keys, name) || cfg.SealKeyOf(name) != ""
 		// Under a seal key, "-" is its plain value: never a seal key
 		// (those are numbered), so removing it repairs a key that fails

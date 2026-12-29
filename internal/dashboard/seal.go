@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/gitmoot/keyring/internal/evm"
 	"github.com/gitmoot/keyring/internal/policy"
 	"github.com/gitmoot/keyring/internal/seal"
 	"github.com/gitmoot/keyring/internal/server"
@@ -187,6 +188,10 @@ func (b *Backend) addSeal(w http.ResponseWriter, r *http.Request, sid string) {
 	for _, v := range []string{f.Service, f.Key, f.Project, r.PostFormValue("pasted")} {
 		if strings.Contains(v, seal.Prefix) {
 			again(http.StatusBadRequest, "A seal key is never typed or pasted: the keyring generates the service's seal key. Nothing was saved.")
+			return
+		}
+		if evm.HasPrefix(v) || strings.Contains(v, evm.Prefix) {
+			again(http.StatusBadRequest, errEVMPasted.Error())
 			return
 		}
 	}

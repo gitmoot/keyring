@@ -108,6 +108,7 @@ func (s *snapshot) sendsRefusedKey(svc policy.Service, key string, pool []string
 	refused := func(value string) error {
 		if err := s.refusedValues[value]; err != nil {
 			if errors.Is(err, policy.ErrBitcoinKeyRefused) && svc.Auth == policy.AuthBitcoinPSBTSign ||
+				errors.Is(err, policy.ErrEVMKeyRefused) && svc.Auth == policy.AuthEVM ||
 				errors.Is(err, policy.ErrBitfinexKeyRefused) && svc.Auth == policy.AuthBitfinex {
 				return nil
 			}
@@ -436,7 +437,7 @@ func (h *Handler) serveBitcoin(w http.ResponseWriter, snap *snapshot, svc policy
 		// the reply is written, which a slow client may hold up.
 		if mainnet {
 			b := rec.Bitcoin
-			h.notifyBitcoin(snap.config, snap.keys, role, service, fmt.Sprintf("keyring: mainnet signature by %s on %s: txid %s, %d sats external, fee %d sats, %s sat/vB",
+			h.notifySignature(snap.config, snap.keys, role, service, "/"+bitcoinSignAction, fmt.Sprintf("keyring: mainnet signature by %s on %s: txid %s, %d sats external, fee %d sats, %s sat/vB",
 				role, service, b.Txid, b.ExternalSats, b.FeeSats, b.FeeRate()))
 		}
 	}

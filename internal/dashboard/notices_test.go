@@ -25,6 +25,7 @@ const noticeTokenKey = "KEYRING_NOTIFY_TOKEN"
 func TestApprovalNotifiesTheSeat(t *testing.T) {
 	e := newEnv(t)
 	e.newSeal()
+	e.newEVM("wallet", "", "")
 	const bearer = "approval-token-0123456789abcdef"
 	delivered := make(chan map[string]string, 8)
 	listener := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -48,7 +49,7 @@ func TestApprovalNotifiesTheSeat(t *testing.T) {
 	}
 	e.proxy.Swap(&cfg, keys)
 	e.backend.Requests = requests.Open(filepath.Join(t.TempDir(), "requests.json"))
-	req, err := e.backend.Requests.File(requests.Request{Role: "phobos", Services: []string{"names", "api"}, Note: "private-note",
+	req, err := e.backend.Requests.File(requests.Request{Role: "phobos", Services: []string{"names", "wallet", "api"}, Note: "private-note",
 		NewService: &requests.NewService{Name: "echo", Base: cfg.Services["api"].Base, Auth: policy.AuthBearer}},
 		cfg.AccessList, "100.64.0.20", time.Now())
 	if err != nil {
@@ -65,7 +66,8 @@ func TestApprovalNotifiesTheSeat(t *testing.T) {
 		msg := body["approval"]
 		if len(body) != 3 || body["seat"] != req.Role || body["request_id"] != req.ID ||
 			!strings.Contains(msg, req.ID) || !strings.Contains(msg, "echo") || !strings.Contains(msg, "api") ||
-			!strings.Contains(msg, "needs its key") || !strings.Contains(msg, "not granted") {
+			!strings.Contains(msg, "needs its key") || !strings.Contains(msg, "Seal permissions were not granted") ||
+			!strings.Contains(msg, "EVM wallet access was not granted") {
 			t.Fatalf("wrong recipient or grant summary: %v", body)
 		}
 		for _, private := range []string{"private-note", "ECHO_API_KEY", "names", cfg.Services["api"].Base, oldValue, bearer} {

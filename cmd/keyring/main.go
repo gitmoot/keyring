@@ -455,6 +455,9 @@ func serve(configPath, storePath string, stderr io.Writer) error {
 		// until the file is fixed; the file is never replaced.
 		fmt.Fprintf(stderr, "bitcoin daily totals unavailable: %v\n", err)
 	}
+	if err := handler.OpenEVMOrders(storePath); err != nil {
+		fmt.Fprintf(stderr, "EVM order tracking unavailable: %v\n", err)
+	}
 	if err := handler.OpenSeal(storePath); err != nil {
 		// Kept closed likewise: capped seal operations, reveals and
 		// ticketed calls are refused until the files are fixed.

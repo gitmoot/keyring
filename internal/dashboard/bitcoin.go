@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gitmoot/keyring/internal/bitcoin"
+	"github.com/gitmoot/keyring/internal/evm"
 	"github.com/gitmoot/keyring/internal/policy"
 	"github.com/gitmoot/keyring/internal/seal"
 	"github.com/gitmoot/keyring/internal/server"
@@ -30,7 +31,7 @@ import (
 func neverShown(cfg *policy.Config, row keyRow, keys map[string]string) (*bitcoin.Info, bool) {
 	never := row.Name == cfg.NotifyTokenKey()
 	for _, svc := range cfg.Services {
-		if base, _ := store.SplitPart(svc.Key); base == row.Name && (svc.Auth == policy.AuthBitcoinPSBTSign || svc.Auth == policy.AuthAESGCMSeal) {
+		if base, _ := store.SplitPart(svc.Key); base == row.Name && (svc.Auth == policy.AuthBitcoinPSBTSign || svc.Auth == policy.AuthAESGCMSeal || svc.Auth == policy.AuthEVM) {
 			never = true
 		}
 	}
@@ -38,7 +39,7 @@ func neverShown(cfg *policy.Config, row keyRow, keys map[string]string) (*bitcoi
 		if info, ok := bitcoin.Inspect(keys[full]); ok {
 			return &info, true
 		}
-		if seal.IsKey(keys[full]) {
+		if seal.IsKey(keys[full]) || evm.HasPrefix(keys[full]) {
 			never = true
 		}
 	}

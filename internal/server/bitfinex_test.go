@@ -1015,7 +1015,7 @@ func TestBitfinexKeyNotNoticeToken(t *testing.T) {
 	if err := SendNotice(context.Background(), h.TestView(stale), "keyring: test"); !errors.As(err, &refused) || !refused.Notice {
 		t.Fatalf("SendNotice with the live value as token after a rotation on disk = %v", err)
 	}
-	h.notifyBitcoin(cfg, keys, "phobos", "btc-main", "keyring: mainnet signature")
+	h.notifySignature(cfg, keys, "phobos", "btc-main", "/"+bitcoinSignAction, "keyring: mainnet signature")
 	for deadline := time.Now().Add(5 * time.Second); !strings.Contains(audit.String(), `"note":"signature notice not sent: `+why); {
 		if time.Now().After(deadline) {
 			t.Fatalf("the refused notice is not audited: %s", audit.String())

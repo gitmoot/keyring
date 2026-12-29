@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/gitmoot/keyring/internal/consent"
+	"github.com/gitmoot/keyring/internal/evm"
 	"github.com/gitmoot/keyring/internal/fileutil"
 	"github.com/gitmoot/keyring/internal/googlelogin"
 	"github.com/gitmoot/keyring/internal/policy"
@@ -558,6 +559,9 @@ func (k instanceKeys) DeleteAll(names []string) error {
 // refuseSealValue refuses a key value that carries a seal key anywhere in
 // it: seal services are host mode only, so an instance never holds one.
 func refuseSealValue(value string) error {
+	if strings.Contains(value, evm.Prefix) {
+		return badRequest("EVM signing keys are stored only on the owner host")
+	}
 	if strings.Contains(value, sealkey.Prefix) {
 		return badRequest("a seal key value is not stored in an instance: seal services are host mode only")
 	}
