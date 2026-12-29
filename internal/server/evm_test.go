@@ -1,12 +1,14 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -27,6 +29,7 @@ type orderTransport struct {
 	ledger                   string
 	lost                     bool
 	revoke                   func()
+	disconnect               context.CancelFunc
 	places, cancels, lookups int
 }
 
@@ -43,6 +46,12 @@ func (tr *orderTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		out = `{"apiKey":"synthetic-api","passphrase":"synthetic-passphrase","secret":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}`
 	case "POST /order":
 		tr.places++
+		if tr.disconnect != nil {
+			tr.disconnect()
+			if err := r.Context().Err(); err != nil {
+				return nil, err
+			}
+		}
 		raw, err := os.ReadFile(tr.ledger)
 		if err != nil || !strings.Contains(string(raw), `"amount":1000000`) {
 			tr.t.Error("attempt not reserved before POST")
@@ -200,6 +209,37 @@ func TestEVMOneShotRecovery(t *testing.T) {
 		if strings.Contains(result+f.audit.String()+string(raw), s) {
 			t.Fatal("secret disclosed")
 		}
+	}
+}
+
+func TestEVMDisconnectDuringPlacement(t *testing.T) {
+	f := evmTest(t)
+	f.grant(t, 10*time.Minute)
+	request := func(ctx context.Context) int {
+		r := httptest.NewRequestWithContext(ctx, http.MethodPost, evmTestPath+"order", strings.NewReader(f.body))
+		r.RemoteAddr = caller + ":51000"
+		r.Header.Set(TokenHeader, testToken)
+		w := httptest.NewRecorder()
+		f.h.ServeHTTP(w, r)
+		return w.Code
+	}
+	gone, disconnect := context.WithCancel(t.Context())
+	disconnect()
+	if request(gone) != http.StatusRequestTimeout || f.tr.places != 0 {
+		t.Fatal("started an order after the caller was already gone")
+	}
+	ctx, drop := context.WithCancel(t.Context())
+	defer drop()
+	f.tr.disconnect = drop
+	if request(ctx) != 200 || ctx.Err() == nil || f.tr.places != 1 || f.tr.cancels != 1 {
+		t.Fatal("disconnect discarded the accepted order instead of cancelling it")
+	}
+	if len(f.relay.notices(1)) != 1 {
+		t.Fatal("missing order notice")
+	}
+	f.restart(t)
+	if !strings.Contains(f.call(t, "GET", "order", "", 200), evmTestID) {
+		t.Fatal("lost order receipt after disconnect")
 	}
 }
 

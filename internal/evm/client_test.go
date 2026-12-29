@@ -723,6 +723,7 @@ func TestLookupSuccessAndStrictEnumAndIDMatch(t *testing.T) {
 		{"UNMATCHED", "unmatched"},
 		{"EXPIRED", "expired"},
 		{"CANCELED_MARKET_RESOLVED", "canceled_market_resolved"},
+		{"INVALID", "invalid"},
 	}
 
 	for _, sc := range statuses {

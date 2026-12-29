@@ -267,8 +267,13 @@ func TestEVMCustodyGuards(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if w := e.request("POST", "/requests/"+req.ID, url.Values{"answer": {"approve"}, "password": {password}}); w.Code != http.StatusSeeOther {
-		t.Fatalf("answer request: %d", w.Code)
+	approval := e.request("POST", "/requests/"+req.ID, url.Values{"answer": {"approve"}, "password": {password}})
+	if approval.Code != http.StatusSeeOther {
+		t.Fatalf("answer request: %d", approval.Code)
+	}
+	notice := e.request("GET", approval.Header().Get("Location"), nil).Body.String()
+	if !strings.Contains(notice, "EVM wallet access was not granted") || !strings.Contains(e.audit.String(), `"evm_not_granted":["polymarket"]`) {
+		t.Fatal("skipped wallet was not identified in owner notice and audit")
 	}
 	if _, granted := e.proxy.Config().Roles["phobos"].Access["polymarket"]; granted {
 		t.Fatal("access request unexpectedly granted polymarket")

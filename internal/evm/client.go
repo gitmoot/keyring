@@ -257,6 +257,8 @@ func normalizeOrderStatus(s string) (string, bool) {
 		return "live", true
 	case "matched":
 		return "matched", true
+	case "invalid":
+		return "invalid", true
 	case "canceled", "cancelled":
 		return "canceled", true
 	case "delayed":

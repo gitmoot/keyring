@@ -173,6 +173,10 @@ func (h *Handler) serveEVM(w http.ResponseWriter, r *http.Request, snap *snapsho
 			fail(503, "owner notification unavailable")
 			return
 		}
+		if r.Context().Err() != nil {
+			fail(http.StatusRequestTimeout, "caller disconnected before order reservation")
+			return
+		}
 		if status, note := h.evmOrders.reserve(ref, a, now); status != 0 {
 			fail(status, note)
 			return
@@ -232,6 +236,9 @@ func (t evmTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 func (h *Handler) placeAndCancel(parent context.Context, snap *snapshot, key string, g evm.Grant, ref string, now time.Time) evmResult {
+	// After reservation we own both legs. A caller disconnect must not
+	// discard an accepted order's receipt before we can cancel it.
+	parent = context.WithoutCancel(parent)
 	ctx, cancel := context.WithTimeout(parent, 8*time.Second)
 	defer cancel()
 	start := time.Now()
@@ -244,7 +251,7 @@ func (h *Handler) placeAndCancel(parent context.Context, snap *snapshot, key str
 	res.ReceiptUnsaved = h.evmOrders.acknowledge(ref, id) != nil
 	// Cancellation is part of the one-shot operation. Losing the caller
 	// connection or a failed receipt write must not leave the order live.
-	cleanup, stop := context.WithTimeout(context.WithoutCancel(parent), 8*time.Second)
+	cleanup, stop := context.WithTimeout(parent, 8*time.Second)
 	defer stop()
 	start = time.Now()
 	if err := evm.Cancel(cleanup, h.client.Transport, key, id, h.now()); err != nil {
