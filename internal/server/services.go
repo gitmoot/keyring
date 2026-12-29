@@ -158,6 +158,8 @@ func serviceCall(name string, s policy.Service) string {
 		return "POST " + minisignPrefix + name
 	case policy.AuthBitcoinPSBTSign:
 		return "POST " + bitcoinPrefix + name + "/" + bitcoinSignAction
+	case policy.AuthEVM:
+		return "GET " + evmPrefix + name + "/address"
 	case policy.AuthAESGCMSeal:
 		return "POST " + sealPrefix + name + "/<" + strings.Join(policy.SealOps, "|") + ">"
 	case policy.AuthR2TempCredentials:

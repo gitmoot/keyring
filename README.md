@@ -140,7 +140,7 @@ Next: [turn on the dashboard](docs/dashboard.md), [install on a Mac](deploy/mac/
 | [Consent links](docs/consent-links.md) | One-time links for a person to connect their account |
 | [Apple](docs/apple.md) | Apple Ads, App Store Connect, Sign in with Apple, APNs |
 | [Bitfinex](docs/bitfinex.md) | Signed REST v2 calls (`bitfinex-hmac`), nonce, withdrawal refusal |
-| [Signing](docs/signing.md) | Ed25519 and minisign |
+| [Signing](docs/signing.md) | Owner-generated EVM wallets, scoped Polygon orders, Ed25519 and minisign |
 | [Cloudflare R2](docs/r2.md) | Short-lived R2 temporary S3 credentials locked to one bucket and prefix |
 | [Bitcoin](docs/bitcoin.md) | PSBT signing with imported keys (test networks and mainnet) |
 | [Seal](docs/seal.md) | Sealed names: encrypt, match, reveal to the owner, rotate and rewrap |

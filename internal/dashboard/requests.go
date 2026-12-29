@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/gitmoot/keyring/internal/bitcoin"
+	"github.com/gitmoot/keyring/internal/evm"
 	"github.com/gitmoot/keyring/internal/policy"
 	"github.com/gitmoot/keyring/internal/requests"
 	"github.com/gitmoot/keyring/internal/seal"
@@ -97,7 +98,7 @@ func keyFits(access policy.AccessList, notifyToken string, keys map[string]strin
 		if r2KeyFormatProblem(value) != "" {
 			return false
 		}
-	} else if svc.Auth != policy.AuthQuery && !server.HeaderSafe(value) || bitcoin.IsKey(value) || seal.IsKey(value) {
+	} else if svc.Auth != policy.AuthQuery && !server.HeaderSafe(value) || bitcoin.IsKey(value) || seal.IsKey(value) || evm.HasPrefix(value) {
 		return false
 	}
 	return access.CheckKeySharing(svc.Name, svc.Service(name), notifyToken) == nil
@@ -460,7 +461,7 @@ func (b *Backend) answerRequest(w http.ResponseWriter, r *http.Request, sid stri
 	// ops and caps only the owner picks, in the grant editor (#221).
 	var sealSkipped []string
 	for _, svc := range req.Services {
-		if next.Services[svc].Auth == policy.AuthAESGCMSeal {
+		if next.Services[svc].Auth == policy.AuthAESGCMSeal || next.Services[svc].Auth == policy.AuthEVM {
 			sealSkipped = append(sealSkipped, svc)
 			continue
 		}

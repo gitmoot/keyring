@@ -1,4 +1,48 @@
-# Ed25519 and minisign signing
+# Signing
+
+## EVM wallet on the owner device
+
+On **New key**, create a new EVM signer with the dashboard password. This
+creates an unfunded account (EOA), not a Deposit Wallet, a CLOB account or a
+grant. The private key stays in the host store. There is no seed phrase,
+import, reveal, export or recovery through Keyring. **Losing the store loses
+the key.** Do not downgrade to a version without EVM key protections while
+the store holds an EVM key. Instances cannot hold these keys.
+
+In **Access**, grant a role `GET /address` on the service for public checks.
+There is no project inheritance. Through the relay, use the prefix
+`/<role>/_keyring/evm/<service>` before each path below.
+
+- `GET /address` with no body returns `{"address":"0x…"}` (checksummed EOA).
+- A separate, typed owner confirmation in Access allows **one** passive
+  Polymarket order attempt for 4–15 minutes. A notification channel and
+  existing derivable CLOB credentials are required. No operation creates
+  credentials, approves spending, transfers funds or returns a signature.
+  This grant can place a **real** order: do not enable it for address checks.
+- `POST /order` must confirm the complete grant. Send only these fields:
+  `chain_id` (137), `signer` (EOA), `deposit` (distinct checksummed Deposit
+  Wallet for POLY_1271, or literal `EOA` for direct signing), `exchange`
+  (`position` for version 3, `standard` or `neg-risk` for version 2),
+  `token_id` (decimal string), `side` (`BUY`), `maker_amount` and
+  `taker_amount` (integer millionths). The quantity is 5,000,000; collateral
+  must be a multiple of 500, at most 1,000,000. Confirm the market's current
+  tick and minimum first. Price and token are fixed by the owner.
+- Keyring uses Polygon only, posts a post-only GTD order expiring in 190
+  seconds, saves the acknowledged ID and immediately tries to cancel it.
+  `place_ms` and `cancel_ms` include authentication. `canceled` confirms
+  cancellation, **not** absence of fills. For `cancel_unconfirmed` check the
+  order. `receipt_unsaved` means that tracking may not survive a restart.
+- `GET /order` with no body checks the grant's recorded order only.
+  `DELETE /orders` with `{"order_id":"0x…"}` accepts only its acknowledged
+  ID. No bulk queries or cancellations. If the result is `unresolved`, check
+  the owner account directly; expiry alone does not establish the outcome.
+
+The attempt and UTC collateral budget are charged **before** authentication,
+even on failure, and never refunded by cancellation. Do not retry. The
+budget is shared across grants for the same signer, with a hard ceiling of
+one unit of collateral per UTC day. Keep the private `.evm-orders.json`
+file beside the store across upgrades. Missing or damaged tracking state
+blocks order use under a live grant. Never reset it to retry a submission.
 
 ## Ed25519 signing (not an API proxy)
 

@@ -341,6 +341,19 @@ func TestValueLinkIsSingleUseAndBoundToItsService(t *testing.T) {
 
 // A value holding a seal key anywhere is refused before the link is used:
 // the form comes back and the link still works.
+func TestEVMValueDoesNotConsumeLink(t *testing.T) {
+	e := newEnv(t)
+	path := e.link("proxy")
+	const tagged = "keyring-evm-v1:synthetic"
+	w := e.page("POST", path, url.Values{"value": {"embedded:" + tagged}}, fromPage)
+	if w.Code != 400 || strings.Contains(w.Body.String()+e.audit.String()+e.keys.get("PROXY_KEY"), tagged) {
+		t.Fatal("EVM value saved or exposed")
+	}
+	if w = e.page("POST", path, url.Values{"value": {"ordinary"}}, fromPage); w.Code != 200 || e.keys.get("PROXY_KEY") != "ordinary" {
+		t.Fatal("valid replacement refused")
+	}
+}
+
 func TestValueLinkRefusesSealKey(t *testing.T) {
 	e := newEnv(t)
 	path := e.link("proxy")

@@ -193,6 +193,9 @@ func (b *Backend) renderService(w http.ResponseWriter, sid string, status int, f
 	if svc.Auth == policy.AuthAESGCMSeal {
 		maps.Copy(data, b.sealPage(sid, f.Name, svc))
 	}
+	if svc.Auth == policy.AuthEVM {
+		maps.Copy(data, b.evmPage(f.Name, svc))
+	}
 	b.render(w, status, "service", sid, data)
 }
 
@@ -307,6 +310,10 @@ func (b *Backend) saveService(w http.ResponseWriter, r *http.Request, sid string
 	}
 	if f.Auth == policy.AuthAESGCMSeal {
 		again(http.StatusBadRequest, "A service does not become a seal service: a seal service makes its own keys. Create one under Add key, Seal service.")
+		return
+	}
+	if f.Auth == policy.AuthEVM {
+		again(http.StatusBadRequest, "A service does not become an EVM service: an EVM service makes its own key. Create one under Add key, EVM service.")
 		return
 	}
 	pool := cur.KeyPool

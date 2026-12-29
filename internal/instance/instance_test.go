@@ -452,6 +452,21 @@ func TestRefusedChangesLeaveTheStateAlone(t *testing.T) {
 	y.must("POST", "/unlock", map[string]any{"data_key": key})
 }
 
+func TestEVMHostOnly(t *testing.T) {
+	x := newInst(t, filepath.Join(t.TempDir(), "state.sealed"))
+	x.setUp("dana", newKey(t), upstreamEcho(t).URL, "ordinary")
+	before := stateBlob(t, x)
+	if code, _ := x.call("PUT", "/keys/OTHER", map[string]any{"value": "keyring-evm-v1:synthetic"}); code != 400 {
+		t.Fatalf("EVM value: %d", code)
+	}
+	if code, _ := x.call("PUT", "/services/wallet", map[string]any{"key": "WALLET", "auth": "evm-polymarket"}); code != 400 {
+		t.Fatalf("EVM service: %d", code)
+	}
+	if !bytes.Equal(stateBlob(t, x), before) {
+		t.Fatal("instance changed on refusal")
+	}
+}
+
 // Seal services are host mode only (#221): an instance refuses an
 // aes-gcm-seal service, and any key value carrying a seal key, whole or
 // inside a longer value.

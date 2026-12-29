@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/gitmoot/keyring/internal/bitcoin"
+	"github.com/gitmoot/keyring/internal/evm"
 	"github.com/gitmoot/keyring/internal/fileutil"
 	"github.com/gitmoot/keyring/internal/minisign"
 	"github.com/gitmoot/keyring/internal/plainhttp"
@@ -50,6 +51,8 @@ const (
 	// AuthBitcoinPSBTSign signs Bitcoin PSBTs with an imported key on the
 	// service's network and paths (#187); the key never leaves.
 	AuthBitcoinPSBTSign = "bitcoin-psbt-sign"
+	// AuthEVM keeps a generated EOA on the owner device. No raw signing.
+	AuthEVM = "evm-polymarket"
 	// AuthAESGCMSeal seals short texts (names) with AES-256-GCM keys the
 	// keyring generates, and compares or reveals them inside (#221); the
 	// key never leaves and a plaintext never goes back to a caller.
@@ -343,7 +346,7 @@ func (a AccessList) AccessFor(role Role, name string) (Access, bool) {
 	if acc, ok := role.Access[name]; ok {
 		return acc, true
 	}
-	if svc, ok := a.Services[name]; ok && svc.Project != "" && !svc.BitcoinMainnet() && svc.Auth != AuthAESGCMSeal {
+	if svc, ok := a.Services[name]; ok && svc.Project != "" && !svc.BitcoinMainnet() && svc.Auth != AuthAESGCMSeal && svc.Auth != AuthEVM {
 		acc, ok := role.Projects[svc.Project]
 		return acc, ok
 	}
@@ -667,6 +670,8 @@ func (a AccessList) BitcoinKeyOnOtherNetwork(name string, keys map[string]string
 // (RefuseStoredKeys).
 var ErrBitcoinKeyRefused = errors.New("bitcoin key refused")
 
+var ErrEVMKeyRefused = errors.New("EVM signing key refused")
+
 // ErrSealKeyRefused refuses to send a stored seal key anywhere
 // (RefuseStoredKeys).
 var ErrSealKeyRefused = errors.New("seal key refused")
@@ -740,6 +745,9 @@ func AddClientCredentialsOwner(values map[string][]*ClientCredentials, value str
 // one; this stops it.
 func RefuseStoredKeys(values ...string) error {
 	for _, v := range values {
+		if strings.Contains(v, evm.Prefix) {
+			return ErrEVMKeyRefused
+		}
 		if bitcoin.IsKey(v) {
 			return ErrBitcoinKeyRefused
 		}
@@ -754,7 +762,9 @@ func RefuseStoredKeys(values ...string) error {
 const (
 	// KeyUseSeal: a service other than the key's seal service would use a
 	// seal key.
-	KeyUseSeal = "seal"
+	KeyUseSeal   = "seal"
+	KeyUseEVM    = "evm"
+	KeyUseNotEVM = "not-evm"
 	// KeyUseNotSeal: a seal service's key holds a value that is not a seal
 	// key the keyring generated, or not under a number (KEY.1, KEY.2, ...).
 	KeyUseNotSeal = "not-seal"
@@ -785,6 +795,9 @@ type StoredKeyError struct {
 
 func (e *StoredKeyError) Error() string {
 	if e.Notice {
+		if e.Kind == KeyUseEVM {
+			return "notify: an EVM key cannot be a notice token"
+		}
 		if e.Kind == KeyUseClientCredentials {
 			return fmt.Sprintf("notify: the notice token %s holds the client secret of an oauth2-client-credentials service; a notice would send it", e.Key)
 		}
@@ -795,6 +808,10 @@ func (e *StoredKeyError) Error() string {
 		who = "Workspace account " + e.Account
 	}
 	switch e.Kind {
+	case KeyUseEVM:
+		return fmt.Sprintf("%s: %s is reserved for EVM signing", who, e.Key)
+	case KeyUseNotEVM:
+		return fmt.Sprintf("%s: %s must be a single owner-generated EVM key matching its grant", who, e.Key)
 	case KeyUseSeal:
 		return fmt.Sprintf("%s: %s is a seal key; it can only be used by its seal service", who, e.Key)
 	case KeyUseNotSeal:
@@ -859,7 +876,7 @@ func AddedStoredKeyUse(uses []StoredKeyError, keys map[string]string, kept []Sto
 // token notifyToken ("" without notify) when it holds such a Bitfinex
 // value (noticeTokenUse).
 func (a AccessList) StoredKeyUses(keys map[string]string, notifyToken string) []StoredKeyError {
-	var found, sealed, bitfinex, ccKeys []string
+	var found, sealed, evmKeys, bitfinex, ccKeys []string
 	bitfinexValues := a.BitfinexValues(keys)
 	ccValues := a.ClientCredentialsValues(keys)
 	for name, value := range keys {
@@ -868,6 +885,9 @@ func (a AccessList) StoredKeyUses(keys map[string]string, notifyToken string) []
 		}
 		if seal.IsKey(value) {
 			sealed = append(sealed, name)
+		}
+		if strings.Contains(value, evm.Prefix) {
+			evmKeys = append(evmKeys, name)
 		}
 		if bitfinexValues[value] {
 			bitfinex = append(bitfinex, name)
@@ -878,6 +898,7 @@ func (a AccessList) StoredKeyUses(keys map[string]string, notifyToken string) []
 	}
 	slices.Sort(found)
 	slices.Sort(sealed)
+	slices.Sort(evmKeys)
 	slices.Sort(bitfinex)
 	slices.Sort(ccKeys)
 	var uses []StoredKeyError
@@ -902,6 +923,14 @@ func (a AccessList) StoredKeyUses(keys map[string]string, notifyToken string) []
 			add(found, "")
 		}
 		add(sealed, KeyUseSeal)
+		if svc.Auth == AuthEVM {
+			addr, err := evm.Address(keys[svc.Key])
+			if err != nil || !a.evmSignerMatches(name, addr) {
+				uses = append(uses, StoredKeyError{Service: name, Key: svc.Key, Kind: KeyUseNotEVM})
+			}
+		} else {
+			add(evmKeys, KeyUseEVM)
+		}
 		if svc.Auth != AuthBitfinex {
 			add(bitfinex, KeyUseBitfinex)
 		}
@@ -917,6 +946,9 @@ func (a AccessList) StoredKeyUses(keys map[string]string, notifyToken string) []
 				uses = append(uses, StoredKeyError{Service: name, Key: key, Kind: KeyUseClientCredentials})
 			}
 		}
+	}
+	if notifyToken != "" && strings.Contains(keys[notifyToken], evm.Prefix) {
+		uses = append(uses, StoredKeyError{Notice: true, Key: notifyToken, Kind: KeyUseEVM})
 	}
 	if u := noticeTokenUse(bitfinexValues, keys, notifyToken); u != nil {
 		uses = append(uses, *u)
@@ -947,6 +979,9 @@ func noticeTokenUse(bitfinexValues map[string]bool, keys map[string]string, noti
 // nil otherwise. Changes may not add such a token (CheckAddedStoredKeys),
 // but settings and keys loaded as they are can hold one; this stops it.
 func (a AccessList) RefuseNoticeToken(keys map[string]string, notifyToken string, also map[string]bool) error {
+	if strings.Contains(keys[notifyToken], evm.Prefix) {
+		return ErrEVMKeyRefused
+	}
 	if u := noticeTokenUse(a.BitfinexValues(keys), keys, notifyToken); u != nil {
 		return u
 	}
@@ -1313,7 +1348,12 @@ var tunnelName = regexp.MustCompile(`^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9]
 
 // SignOnly services never send their private key to an upstream.
 func (s Service) SignOnly() bool {
-	return s.Auth == AuthAppleAdsSign || s.Auth == AuthAppStoreConnectSign || s.Auth == AuthEd25519Sign || s.Auth == AuthMinisignSign || s.Auth == AuthSignInWithAppleSign || s.Auth == AuthBitcoinPSBTSign || s.Auth == AuthAESGCMSeal || s.Auth == AuthR2TempCredentials
+	switch s.Auth {
+	case AuthAppleAdsSign, AuthAppStoreConnectSign, AuthSignInWithAppleSign,
+		AuthEd25519Sign, AuthMinisignSign, AuthBitcoinPSBTSign, AuthAESGCMSeal, AuthR2TempCredentials, AuthEVM:
+		return true
+	}
+	return false
 }
 
 type Role struct {
@@ -1351,6 +1391,8 @@ type Access struct {
 	// a mainnet grant sets both, CheckBitcoinMainnetGrant).
 	BitcoinMaxSatsPerTx  int64 `json:"bitcoin_max_sats_per_tx,omitempty"`
 	BitcoinMaxSatsPerDay int64 `json:"bitcoin_max_sats_per_day,omitempty"`
+	// An explicit EVM service grant without EVM is address-only.
+	EVM *evm.Grant `json:"evm,omitempty"`
 	// SealOps are the operations a grant on an aes-gcm-seal service allows
 	// (encrypt, match, reveal, rewrap; CheckSealGrant), with daily caps on
 	// encrypt (optional), match and reveal per UTC day, and optional
@@ -1666,6 +1708,11 @@ func (c *Config) Validate() error {
 			if (access.BitcoinMaxSatsPerTx != 0 || access.BitcoinMaxSatsPerDay != 0) && c.Services[svcName].Auth != AuthBitcoinPSBTSign {
 				return fmt.Errorf("role %s, service %s: bitcoin_max_sats_per_tx and bitcoin_max_sats_per_day apply only to bitcoin-psbt-sign services", name, svcName)
 			}
+			if access.EVM != nil {
+				if err := c.checkEVMGrant(svcName, access); err != nil {
+					return fmt.Errorf("role %s, service %s: %w", name, svcName, err)
+				}
+			}
 			if c.Services[svcName].BitcoinMainnet() {
 				if err := CheckBitcoinMainnetGrant(access); err != nil {
 					return fmt.Errorf("role %s, service %s: %w", name, svcName, err)
@@ -1688,6 +1735,9 @@ func (c *Config) Validate() error {
 			}
 			if access.DailyBytes != 0 {
 				return fmt.Errorf("role %s, project %s: daily_bytes applies only to a single egress-proxy service", name, project)
+			}
+			if access.EVM != nil {
+				return fmt.Errorf("role %s, project %s: EVM operations require a single service grant", name, project)
 			}
 			if access.BitcoinMaxSatsPerTx != 0 || access.BitcoinMaxSatsPerDay != 0 {
 				return fmt.Errorf("role %s, project %s: bitcoin limits apply only to a single bitcoin-psbt-sign service", name, project)
@@ -1948,9 +1998,15 @@ func (s *Service) validate() error {
 			if !minisign.ValidPrefix(s.Minisign.TrustedCommentPrefix) {
 				return errors.New("minisign trusted_comment_prefix must be 1-64 bytes of printable ASCII, not starting with a space")
 			}
-		case AuthAESGCMSeal:
+		case AuthAESGCMSeal, AuthEVM:
 			if s.AppleAds != nil || s.AppStoreConnect != nil || s.SignInWithApple != nil || s.Minisign != nil || s.Bitcoin != nil || s.APNs != nil || s.EgressProxy != nil || len(s.FixedHeaders) > 0 || len(s.ExtraHeaders) > 0 || s.KeyPool || s.Scheme != "" {
-				return errors.New("aes-gcm-seal takes no other settings")
+				return fmt.Errorf("%s takes no other settings", s.Auth)
+			}
+			if s.Auth == AuthEVM {
+				if _, part := store.SplitPart(s.Key); part != "" {
+					return errors.New("EVM requires a single unnumbered signing key")
+				}
+				break
 			}
 			if _, part := store.SplitPart(s.Key); part != "" {
 				return errors.New("aes-gcm-seal names a key, not one of its values: its values are the seal keys")
@@ -2398,7 +2454,7 @@ func checkKeySharing(services map[string]Service, notifyToken, googleSecret, mic
 			}
 			for _, key := range svc.KeyNames() {
 				// A seal service's key is all its values.
-				if base, _ := store.SplitPart(key); key == signer.Key || isSeal && base == signer.Key {
+				if base, _ := store.SplitPart(key); key == signer.Key || (isSeal || signer.Auth == AuthEVM) && base == signer.Key {
 					if isSeal {
 						return errors.New("a seal key cannot be shared with another service")
 					}

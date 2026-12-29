@@ -114,17 +114,17 @@ func postNotice(ctx context.Context, view TestView, fields map[string]string) er
 	return nil
 }
 
-// notifyBitcoin sends msg through the notice channel of cfg in the
+// notifySignature sends msg through the notice channel of cfg in the
 // background: the signature is already answered and never waits for it. A
 // notice that fails or gets no answer within NoticeTimeout is written to the
 // audit log.
-func (h *Handler) notifyBitcoin(cfg *policy.Config, keys map[string]string, role, service, msg string) {
+func (h *Handler) notifySignature(cfg *policy.Config, keys map[string]string, role, service, path, msg string) {
 	go func() {
 		err := SendNotice(context.Background(), TestView{config: cfg, keys: keys}, msg)
 		if err == nil {
 			return
 		}
 		h.writeAudit(auditRecord{Time: h.now().UTC().Format(time.RFC3339), Source: "keyring", Role: role, Service: service,
-			Method: "NOTIFY", Path: "/" + bitcoinSignAction, Note: "signature notice not sent: " + err.Error()})
+			Method: "NOTIFY", Path: path, Note: "signature notice not sent: " + err.Error()})
 	}()
 }

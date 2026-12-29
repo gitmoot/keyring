@@ -11,6 +11,34 @@ import (
 	"github.com/gitmoot/keyring/internal/store"
 )
 
+func TestEVMStoreGuard(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "keys.json")
+	const tagged = "keyring-evm-v1:synthetic"
+	if err := store.Set(path, "WALLET", tagged); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		op, name, input string
+		allowed         bool
+	}{
+		{"set", "OTHER", "ordinary", true},
+		{"set", "OTHER", "embedded:" + tagged, false},
+		{"set", "WALLET", "replacement", false},
+		{"set", "WALLET.2", "replacement", false},
+		{"delete", "WALLET", "", false},
+	} {
+		var out bytes.Buffer
+		code := run([]string{tc.op, "--store", path, tc.name}, strings.NewReader(tc.input+"\n"), &out, &out)
+		if (code == 0) != tc.allowed || strings.Contains(out.String(), tagged) {
+			t.Fatalf("%s %s: exit %d", tc.op, tc.name, code)
+		}
+	}
+	keys, err := store.Load(path)
+	if err != nil || keys["WALLET"] != tagged || keys["OTHER"] != "ordinary" {
+		t.Fatal("stored values changed")
+	}
+}
+
 // keyring set and set --file never store a seal key, wherever in the value
 // it is: the keyring generates them.
 func TestSetRefusesASealKey(t *testing.T) {

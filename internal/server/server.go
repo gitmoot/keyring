@@ -76,6 +76,7 @@ type Handler struct {
 	google        googleCache
 	googleHistory googleHistory
 	bitcoinSpend  bitcoinSpend
+	evmOrders     evmOrders
 	// bitfinexNonces serializes the Bitfinex calls of each API key and
 	// numbers them (sendBitfinex), saved in <store>.bitfinex-nonces.json.
 	bitfinexNonces bitfinexNonces
@@ -543,9 +544,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// sealOp is set once the path is a seal call: every refusal from then
 	// on is JSON {"error": ...}, as serveSeal's are.
 	var sealOp string
+	var evmMethod string
 	fail := func(status int, note string) {
 		rec.Status, rec.Note = status, note
-		if sealOp != "" {
+		if sealOp != "" || evmMethod != "" {
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("Cache-Control", "no-store")
 			w.WriteHeader(status)
@@ -620,6 +622,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		service, rest, ok = signService, "/"+action, true
 		signingAuth, bitcoinAction = policy.AuthBitcoinPSBTSign, action
 	}
+	if signService, op, method := evmRoute(r.URL.Path, r.Method); signService != "" && signingAuth == "" {
+		service, rest, ok = signService, op, true
+		signingAuth, evmMethod = policy.AuthEVM, method
+	}
 	if signService, op := sealRoute(r.URL.Path); signService != "" && signingAuth == "" {
 		// The operation is the path a grant may limit: "/encrypt", ...
 		service, rest, ok = signService, "/"+op, true
@@ -650,7 +656,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		minisignExport := signingAuth == policy.AuthMinisignSign && r.Method == http.MethodGet
-		if bitcoinAddresses {
+		if signingAuth == policy.AuthEVM {
+			if r.Method != evmMethod {
+				fail(http.StatusMethodNotAllowed, "method not allowed for this EVM operation")
+				return
+			}
+		} else if bitcoinAddresses {
 			if r.Method != http.MethodGet {
 				fail(http.StatusMethodNotAllowed, "bitcoin addresses requires GET")
 				return
@@ -690,8 +701,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				fail(http.StatusBadRequest, reqErr.Error())
 				return
 			}
-		} else if signingAuth == policy.AuthAESGCMSeal {
-			// serveSeal reads the body once the operation is known granted.
+		} else if signingAuth == policy.AuthAESGCMSeal || signingAuth == policy.AuthEVM {
+			// Read the body only after the operation is known granted.
 		} else if signingAuth == policy.AuthR2TempCredentials {
 			if reqErr := decodeR2CredentialsRequest(r.Body); reqErr != nil {
 				fail(http.StatusBadRequest, reqErr.Error())
@@ -797,6 +808,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if signingAuth == policy.AuthAESGCMSeal {
 		h.serveSeal(w, r, service, access, sealOp, &rec)
+		return
+	}
+	if signingAuth == policy.AuthEVM {
+		h.serveEVM(w, r, snap, access, &rec, fail)
 		return
 	}
 	var selected *workspace.Selection

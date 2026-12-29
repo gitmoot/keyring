@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gitmoot/keyring/internal/evm"
 	"github.com/gitmoot/keyring/internal/policy"
 	"github.com/gitmoot/keyring/internal/store"
 )
@@ -218,6 +219,9 @@ func (b *Backend) accessPage(w http.ResponseWriter, r *http.Request, sid string)
 				}
 				c.On, c.Ended = true, row.Ended || acc.Expired(now)
 				c.Label = methodsLabel(acc.Methods)
+				if cfg.Services[svc].Auth == policy.AuthEVM {
+					c.Label = evmGrantSummary(acc)
+				}
 				n := count[[2]string{role, svc}]
 				row.CallsToday += n
 				switch {
@@ -232,7 +236,7 @@ func (b *Backend) accessPage(w http.ResponseWriter, r *http.Request, sid string)
 				}
 			}
 			if c.On {
-				c.Full = isFull(grants[svc]) && !c.Ended
+				c.Full = isFull(grants[svc]) && !c.Ended && cfg.Services[svc].Auth != policy.AuthEVM
 				row.Cells = append(row.Cells, c)
 			}
 		}
@@ -343,6 +347,11 @@ type cellForm struct {
 	SealOps                             []string
 	MaxEncrypts, MaxMatches, MaxReveals string
 	RequireTicket                       bool
+	// EVM order grant fields (#325): when EVMOrder is false on an EVM service,
+	// acc.EVM stays nil and the grant gives public address only.
+	EVMOrder                                                                     bool
+	EVMDeposit, EVMExchange, EVMTokenID, EVMSide, EVMMakerAmount, EVMTakerAmount string
+	EVMMaxDaily, EVMTTLMinutes, EVMCurrentExpires                                string
 }
 
 func (f cellForm) Has(method string) bool { return slices.Contains(f.Methods, method) }
@@ -425,7 +434,19 @@ func formFromAccess(role, service string, acc policy.Access, on bool) cellForm {
 		f.MaxReveals = strconv.Itoa(acc.SealMaxRevealsPerDay)
 	}
 	f.RequireTicket = acc.SealRequireTicket
-	if acc.Expires != nil {
+	if acc.EVM != nil {
+		f.EVMOrder = true
+		f.EVMDeposit = acc.EVM.Deposit
+		f.EVMExchange = acc.EVM.Exchange
+		f.EVMTokenID = acc.EVM.TokenID
+		f.EVMSide = acc.EVM.Side
+		f.EVMMakerAmount = strconv.FormatInt(acc.EVM.MakerAmount, 10)
+		f.EVMTakerAmount = strconv.FormatInt(acc.EVM.TakerAmount, 10)
+		f.EVMMaxDaily = strconv.FormatInt(acc.EVM.MaxDaily, 10)
+		if acc.Expires != nil {
+			f.EVMCurrentExpires = acc.Expires.UTC().Format("2006-01-02 15:04:05 UTC")
+		}
+	} else if acc.Expires != nil {
 		f.Expires = acc.Expires.UTC().Format(time.DateOnly)
 	}
 	switch {
@@ -513,7 +534,27 @@ func (b *Backend) cellPage(w http.ResponseWriter, r *http.Request, sid string) {
 	// Access through a whole-project grant opens with that grant's limits, so
 	// saving the form unchanged keeps them rather than widening to full access.
 	acc, on := cfg.AccessFor(rl, service)
-	b.renderCell(w, sid, http.StatusOK, formFromAccess(role, service, acc, on), "")
+	f := formFromAccess(role, service, acc, on)
+	if cfg.Services[service].Auth == policy.AuthEVM {
+		if !on {
+			f.Mode = "custom"
+			f.Methods = slices.Clone(evmOrderMethods)
+			f.Paths = "/address\n/order\n/orders"
+		}
+		if f.EVMSide == "" {
+			f.EVMSide = "BUY"
+		}
+		if f.EVMExchange == "" {
+			f.EVMExchange = "position"
+		}
+		if f.EVMTakerAmount == "" {
+			f.EVMTakerAmount = strconv.FormatInt(evmExactTakerAmount, 10)
+		}
+		if f.EVMTTLMinutes == "" {
+			f.EVMTTLMinutes = "10"
+		}
+	}
+	b.renderCell(w, sid, http.StatusOK, f, "")
 }
 
 func (b *Backend) renderCell(w http.ResponseWriter, sid string, status int, f cellForm, msg string) {
@@ -527,10 +568,25 @@ func (b *Backend) renderCell(w http.ResponseWriter, sid string, status int, f ce
 			}
 		}
 	}
+	svc := cfg.Services[f.Service]
+	isEVM := svc.Auth == policy.AuthEVM
+	evmSigner, evmSignerErr := "", ""
+	if isEVM {
+		keys, err := store.Load(b.StorePath)
+		if err != nil {
+			evmSignerErr = "The key store could not be read."
+		} else {
+			evmSigner, evmSignerErr = evmAddressOf(keys, svc.Key)
+		}
+	}
 	b.render(w, status, "cell", sid, map[string]any{"Form": f, "Error": msg, "AllMethods": fullMethods, "Via": via,
-		"Bitcoin": cfg.Services[f.Service].Auth == policy.AuthBitcoinPSBTSign, "Mainnet": cfg.Services[f.Service].BitcoinMainnet(),
+		"Bitcoin": svc.Auth == policy.AuthBitcoinPSBTSign, "Mainnet": svc.BitcoinMainnet(),
 		"MainnetMaxTx": policy.BitcoinMainnetMaxSatsPerTx, "MainnetMaxDay": policy.BitcoinMainnetMaxSatsPerDay,
-		"Seal": cfg.Services[f.Service].Auth == policy.AuthAESGCMSeal, "SealOps": policy.SealOps, "SealMaxReveals": policy.SealMaxRevealsCeiling})
+		"Seal": svc.Auth == policy.AuthAESGCMSeal, "SealOps": policy.SealOps, "SealMaxReveals": policy.SealMaxRevealsCeiling,
+		"EVM": isEVM, "EVMExchanges": evmExchanges, "EVMOrderSeconds": int(evm.OrderLifetime / time.Second),
+		"EVMNotifyReady": cfg.Notify != nil, "EVMSigner": evmSigner, "EVMSignerError": evmSignerErr,
+		"EVMMaxMaker": evmMaxMakerAmount, "EVMMakerStep": evmMakerStep, "EVMExactTaker": evmExactTakerAmount,
+		"EVMMaxDaily": evmMaxDailyCap, "EVMMinTTL": evmMinTTLMinutes, "EVMMaxTTL": evmMaxTTLMinutes})
 }
 
 func (b *Backend) saveCell(w http.ResponseWriter, r *http.Request, sid string) {
@@ -541,6 +597,11 @@ func (b *Backend) saveCell(w http.ResponseWriter, r *http.Request, sid string) {
 		MaxSatsTx: r.PostFormValue("max_sats_tx"), MaxSatsDay: r.PostFormValue("max_sats_day"),
 		SealOps: r.PostForm["seal_op"], MaxEncrypts: r.PostFormValue("max_encrypts"), MaxMatches: r.PostFormValue("max_matches"), MaxReveals: r.PostFormValue("max_reveals"),
 		RequireTicket: r.PostFormValue("seal_require_ticket") == "yes",
+		EVMOrder:      r.PostFormValue("evm_order") == "yes",
+		EVMDeposit:    r.PostFormValue("evm_deposit"), EVMExchange: r.PostFormValue("evm_exchange"),
+		EVMTokenID: r.PostFormValue("evm_token_id"), EVMSide: r.PostFormValue("evm_side"),
+		EVMMakerAmount: r.PostFormValue("evm_maker_amount"), EVMTakerAmount: r.PostFormValue("evm_taker_amount"),
+		EVMMaxDaily: r.PostFormValue("evm_max_daily"), EVMTTLMinutes: r.PostFormValue("evm_ttl_minutes"),
 	}
 	if !b.Admin.Confirm(sid, r.PostFormValue("password")) {
 		b.renderCell(w, sid, http.StatusForbidden, f, "Enter your dashboard password to change access.")
@@ -548,6 +609,9 @@ func (b *Backend) saveCell(w http.ResponseWriter, r *http.Request, sid string) {
 	}
 	var acc policy.Access
 	if f.On {
+		if f.EVMOrder {
+			f.Expires = ""
+		}
 		var err error
 		if acc, err = f.access(b.Now()); err != nil {
 			b.renderCell(w, sid, http.StatusBadRequest, f, err.Error())
@@ -573,6 +637,24 @@ func (b *Backend) saveCell(w http.ResponseWriter, r *http.Request, sid string) {
 		if msg := f.sealAccess(&acc); msg != "" {
 			b.renderCell(w, sid, http.StatusBadRequest, f, msg)
 			return
+		}
+	}
+	if f.On && next.Services[f.Service].Auth == policy.AuthEVM {
+		if f.EVMOrder {
+			keys, err := store.Load(b.StorePath)
+			if err != nil {
+				b.fail(w, sid, err)
+				return
+			}
+			cfg := &policy.Config{Rules: b.rules(), AccessList: next}
+			g, msg := f.evmAccess(&acc, cfg, keys, next.Services[f.Service].Key, r.PostFormValue("confirm_service"), b.Now())
+			if msg != "" {
+				b.renderCell(w, sid, http.StatusBadRequest, f, msg)
+				return
+			}
+			acc.EVM = g
+		} else {
+			acc.EVM = nil
 		}
 	}
 	before, had := rl.Access[f.Service]
@@ -609,7 +691,20 @@ func (b *Backend) saveCell(w http.ResponseWriter, r *http.Request, sid string) {
 			fields["seal_ops"], fields["seal_max_encrypts_per_day"], fields["seal_max_matches_per_day"], fields["seal_max_reveals_per_day"], fields["seal_require_ticket"] =
 				acc.SealOps, acc.SealMaxEncryptsPerDay, acc.SealMaxMatchesPerDay, acc.SealMaxRevealsPerDay, acc.SealRequireTicket
 		}
-		if acc.Expires != nil {
+		if acc.EVM != nil {
+			fields["evm_order"] = true
+			fields["evm_signer"] = acc.EVM.Signer
+			fields["evm_deposit"] = acc.EVM.Deposit
+			fields["evm_exchange"] = acc.EVM.Exchange
+			fields["evm_token_id"] = acc.EVM.TokenID
+			fields["evm_side"] = acc.EVM.Side
+			fields["evm_maker_amount"] = acc.EVM.MakerAmount
+			fields["evm_taker_amount"] = acc.EVM.TakerAmount
+			fields["evm_max_daily"] = acc.EVM.MaxDaily
+			if acc.Expires != nil {
+				fields["expires"] = acc.Expires.UTC().Format(time.RFC3339)
+			}
+		} else if acc.Expires != nil {
 			fields["expires"] = acc.Expires.Format(time.DateOnly)
 		}
 	}
@@ -679,7 +774,16 @@ func (b *Backend) saveAndApplyChecked(next policy.AccessList, check func(next *p
 func (b *Backend) saveChecked(next policy.AccessList, name string) (string, error) {
 	var msg string
 	err := b.saveAndApplyChecked(next, func(_ *policy.AccessList, keys map[string]string) error {
-		switch svc := next.Services[name]; svc.Auth {
+		svc := next.Services[name]
+		if svc.Auth != policy.AuthEVM {
+			for _, k := range svc.KeyNames() {
+				if base, _ := store.SplitPart(k); evmHeld(keys, base) {
+					msg = k + " holds an EVM key: it can only be used by its EVM service. Nothing was saved."
+					return errRefused
+				}
+			}
+		}
+		switch svc.Auth {
 		case policy.AuthBitcoinPSBTSign:
 			if msg = bitcoinKeyProblem(next, name, keys); msg != "" {
 				return errRefused
@@ -791,7 +895,11 @@ func (b *Backend) agentPage(w http.ResponseWriter, r *http.Request, sid string) 
 	grants := cfg.Grants(rl)
 	var services []svcRow
 	for _, s := range sortedNames(grants) {
-		row := svcRow{Service: s, Label: methodsLabel(grants[s].Methods)}
+		label := methodsLabel(grants[s].Methods)
+		if cfg.Services[s].Auth == policy.AuthEVM {
+			label = evmGrantSummary(grants[s])
+		}
+		row := svcRow{Service: s, Label: label}
 		if _, own := rl.Access[s]; !own {
 			row.Via = cfg.Services[s].Project
 		}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/gitmoot/keyring/internal/evm"
 	"github.com/gitmoot/keyring/internal/seal"
 	"github.com/gitmoot/keyring/internal/store"
 )
@@ -20,6 +21,9 @@ import (
 func refuseSealName(keys map[string]string, name string) error {
 	base, _ := store.SplitPart(name)
 	for stored, value := range keys {
+		if b, _ := store.SplitPart(stored); b == base && evm.HasPrefix(value) {
+			return fmt.Errorf("%s: EVM keys change only on the dashboard", name)
+		}
 		if b, _ := store.SplitPart(stored); b == base && seal.HasPrefix(value) {
 			return fmt.Errorf("%s: seal keys change only on the dashboard", name)
 		}
@@ -35,6 +39,9 @@ func setKey(path, name, value string) error {
 	}
 	if value == "" {
 		return errors.New("empty value")
+	}
+	if strings.Contains(value, evm.Prefix) {
+		return errors.New("EVM keys are generated only on the dashboard")
 	}
 	if strings.Contains(value, seal.Prefix) {
 		return errors.New("a seal key is never typed or pasted; the keyring generates seal keys on the dashboard")

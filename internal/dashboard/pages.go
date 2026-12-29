@@ -87,7 +87,7 @@ First failure: {{.FirstFailure.UTC.Format "2006-01-02T15:04:05Z"}}; last failure
 
 {{define "newkey"}}{{template "top" .}}
 <div class="head"><h1>Add a key</h1></div>
-<p class="hint">Need a generated key for private text? <a href="#seal">Create a seal service</a> below.</p>
+<p class="hint">Generate a key here instead: <a href="#seal">seal private text</a> or <a href="#evm">create an EVM wallet</a>.</p>
 <div class="card">
 {{with .Error}}<p class="error">{{.}}</p>{{end}}
 <form method="post" action="/keys"><input type="hidden" name="csrf" value="{{.CSRF}}">
@@ -134,13 +134,23 @@ First failure: {{.FirstFailure.UTC.Format "2006-01-02T15:04:05Z"}}; last failure
 {{template "password" .}}
 <div class="actions"><button>Create seal service</button></div>
 </form></div>
+<div class="card" id="evm"><h2>Create an EVM service (Polymarket)</h2>
+<p class="hint">Create an unfunded signing wallet on this device. This does not create a Polymarket account or a Deposit Wallet. No agent gets access. The private key cannot be exported and has no backup in Keyring. If you lose or delete it, you lose access to any funds.</p>
+{{with .EVMError}}<p class="error">{{.}}</p>{{end}}
+<form method="post" action="/new/evm"><input type="hidden" name="csrf" value="{{.CSRF}}">
+<label>Service<input name="service" pattern="[a-z0-9][a-z0-9\-]*" placeholder="polymarket" autocapitalize="none" autocomplete="off" spellcheck="false"></label>
+<label>Key name <span class="mute">optional, from the service name</span><input name="key" pattern="[A-Za-z_][A-Za-z0-9_]*" placeholder="EVM_POLYMARKET" autocapitalize="characters" autocomplete="off" spellcheck="false"></label>
+<label>Project <span class="mute">optional</span><input name="project" pattern="[a-z0-9][a-z0-9\-]*" autocapitalize="none" autocomplete="off" spellcheck="false"></label>
+{{template "password" .}}
+<div class="actions"><button>Create EVM service</button></div>
+</form></div>
 {{template "bottom"}}{{end}}
 
 {{define "key"}}{{template "top" .}}
 {{if eq .Notice "uploaded"}}<p class="notice">Key file stored{{with .Meta.Kind}}: {{.}}{{end}}{{with .Meta.Fingerprint}}, fingerprint {{.}}{{end}}. Connect it to a service below.</p>{{else if eq .Notice "added"}}<p class="notice">Key added{{with .NoticeFingerprint}} · master key fingerprint <code>{{.}}</code> (compare with your wallet){{end}}.</p>{{else if eq .Notice "replaced"}}<p class="notice">Key replaced{{with .NoticeFingerprint}} · master key fingerprint <code>{{.}}</code> (compare with your wallet){{end}}.</p>{{else if eq .Notice "connected"}}<p class="notice">Connected. Give agents access under Agents.</p>{{else if eq .Notice "renamed"}}<p class="notice">Key renamed. Services that used it now use the new name.</p>{{else if eq .Notice "value-added"}}<p class="notice">Value added, last in the list.</p>{{else if eq .Notice "value-labelled"}}<p class="notice">Label saved.</p>{{else if eq .Notice "value-moved"}}<p class="notice">Order saved. A key pool tries the values in this order.</p>{{else if eq .Notice "value-renamed"}}<p class="notice">Value renamed. Services that used it now use the new name.</p>{{else if eq .Notice "value-removed"}}<p class="notice">Value removed.</p>{{else if eq .Notice "r2-tested"}}<p class="notice">Local mint succeeded: the stored key is well formed (Cloudflare was not contacted).</p>{{else if .Notice}}<p class="notice">Key {{.Notice}}.</p>{{end}}
 {{if eq .Error "password"}}<p class="error">Enter your dashboard password to do that.</p>{{else if eq .Error "part"}}<p class="error">Pick the value to replace.</p>{{else if eq .Error "value"}}<p class="error">Paste the new value, on one line.</p>{{else if eq .Error "value-control"}}<p class="error">The value has a line break or control character inside it, so it was not saved. Paste only the key itself.</p>{{else if eq .Error "r2-format"}}<p class="error">The value is not ACCESS_KEY_ID:SECRET_ACCESS_KEY (32 lowercase hex, ":", 64 lowercase hex), so it was not saved.</p>{{else if eq .Error "in-use"}}<p class="error">Agents still use this key. Tick the box to delete it anyway.</p>{{else if eq .Error "oauth-client"}}<p class="error">This key is the secret of an OAuth client. Change the client on /google or /microsoft (or edit access.json) before deleting it.</p>{{else if eq .Error "no-test"}}<p class="error">No service using this key has a test request.</p>{{else if eq .Error "no-value"}}<p class="error">This key has no stored value.</p>{{else if eq .Error "changed"}}<p class="error">The key's values or the service changed during the test, so its result was not kept. Run it again.</p>{{end}}
 {{with .EditError}}<p class="error">{{.}}</p>{{end}}
-{{if eq .Error "never-shown"}}<p class="error">{{if .NoticeToken}}The signature notice token is never shown, not even here. To change it, replace it here and in the relay's --notify-token-file.{{else}}A Bitcoin key is never shown, not even here. Keep your own backup of it.{{end}}</p>{{end}}
+{{if eq .Error "never-shown"}}<p class="error">{{if .NoticeToken}}The signature notice token is never shown, not even here. To change it, replace it here and in the relay's --notify-token-file.{{else if .EVMHeld}}An EVM key is never shown or exported, not even here. It is unrecoverable and has no backup.{{else if .SealHeld}}A seal key is never shown, not even here.{{else}}A Bitcoin key is never shown, not even here. Keep your own backup of it.{{end}}</p>{{end}}
 {{if eq .Error "notice-token"}}<p class="error">This key is used for signature notices (notify.token_key in the rules file); change the notice setting first. Here it can only be replaced.</p>{{end}}
 <div class="head"><a class="back" href="/keys">Keys</a><h1 class="mono">{{.Row.Name}}</h1>{{template "status" .Row}}</div>
 <div class="card"><dl>
@@ -149,6 +159,7 @@ First failure: {{.FirstFailure.UTC.Format "2006-01-02T15:04:05Z"}}; last failure
 {{with .Meta.AddedBy}}<dt>Stored by</dt><dd>agent <a class="chip" href="/agents/{{.}}">{{.}}</a>{{with $.Meta.UpdatedAt}} · {{.Format "2006-01-02 15:04"}} UTC{{end}} <span class="mute">(write-only: can store a key whenever it is empty, never read or replace it)</span></dd>{{end}}
 {{with .Meta.Kind}}<dt>File</dt><dd>{{.}}{{with $.Meta.Fingerprint}} · <code>{{.}}</code>{{end}}</dd>{{end}}
 {{with .Bitcoin}}<dt>Bitcoin key</dt><dd>{{.Kind}} · {{.Networks}}{{with .Fingerprint}} · fingerprint <code>{{.}}</code>{{end}} · <span class="mute">never shown</span></dd>{{end}}
+{{if .EVMHeld}}<dt>Public address (EOA)</dt><dd>{{with .EVMAddress}}<code>{{.}}</code>{{else}}<span class="pill warn">unavailable</span>{{end}}</dd>{{end}}
 <dt>Services</dt><dd>{{range .Row.Services}}<a class="chip" href="/services/{{.}}">{{.}}</a>{{else}}<span class="mute">not connected yet</span>{{end}}</dd>
 <dt>Agents</dt><dd>{{range .Row.UsedBy}}<a class="chip" href="/agents/{{.}}">{{.}}</a>{{else}}<span class="mute">none</span>{{end}}</dd>
 <dt>Last used</dt><dd>{{with .Row.LastUsed}}{{.}}{{else}}never{{end}} · {{.Row.CallsToday}} today</dd>
@@ -158,7 +169,7 @@ First failure: {{.FirstFailure.UTC.Format "2006-01-02T15:04:05Z"}}; last failure
 {{if .Testable}}<form method="post" action="/keys/{{.Row.Name}}/test" class="inline"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="ghost">Test now</button></form>{{end}}
 </div>
 
-<details class="card"{{if or (not .Row.Services) .ConnectError}} open{{end}}><summary>{{if .Row.Services}}Connect to another service{{else}}Connect to a service{{end}}</summary>
+{{if not .EVMHeld}}<details class="card"{{if or (not .Row.Services) .ConnectError}} open{{end}}><summary>{{if .Row.Services}}Connect to another service{{else}}Connect to a service{{end}}</summary>
 {{with .ConnectError}}<p class="error">{{.}}</p>{{end}}
 {{if .BitcoinForm}}<form method="post" action="/keys/{{.Row.Name}}/connect"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="auth" value="bitcoin-psbt-sign">{{with .BitcoinKeyPart}}<input type="hidden" name="key_part" value="{{.}}">{{end}}
 <p class="hint">A Bitcoin signing service: an agent sends a PSBT and gets it back with this key's inputs signed. The key never leaves keyring and is never shown.</p>
@@ -202,9 +213,11 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 </details>
 {{template "password" .}}
 <div class="actions"><button>Connect</button></div>
-</form>{{end}}</details>
+</form>{{end}}</details>{{end}}
 
-{{if .SealHeld}}<div class="card" id="add-value"><h2>Seal keys</h2>
+{{if .EVMHeld}}<div class="card" id="add-value"><h2>EVM key</h2>
+<p class="warnbox">The private key{{with .EVMService}} for <a href="/services/{{.}}">{{.}}</a>{{end}} stays on this device. It cannot be exported or replaced. If lost, it is unrecoverable.</p></div>
+{{else if .SealHeld}}<div class="card" id="add-value"><h2>Seal keys</h2>
 <p class="hint">This key holds seal keys: the keyring generates them, so they are never added, replaced or renamed here. Use Rotate on {{with .SealService}}<a href="/services/{{.}}">{{.}}</a>'s page{{else}}its seal service's page{{end}} for a new one.</p></div>
 {{else}}<div class="card" id="add-value"><h2>Add a value</h2>
 <p class="hint">It goes last in the list. Without a name it gets the next number{{if not .Row.Parts}}; this key's value becomes value 1 and services using {{.Row.Name}} change to {{.Row.Name}}.1{{end}}.</p>
@@ -228,7 +241,7 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 <p class="hint">A label is for you only: it is not secret and does not change which value is sent.</p>
 </details>{{end}}
 
-{{if not .SealHeld}}<div class="card"><h2>Replace {{if .Row.Parts}}a value{{else}}value{{end}}</h2><form method="post" action="/keys/{{.Row.Name}}/replace"><input type="hidden" name="csrf" value="{{.CSRF}}">
+{{if and (not .SealHeld) (not .EVMHeld)}}<div class="card"><h2>Replace {{if .Row.Parts}}a value{{else}}value{{end}}</h2><form method="post" action="/keys/{{.Row.Name}}/replace"><input type="hidden" name="csrf" value="{{.CSRF}}">
 {{if .Row.Parts}}<label>Which value<select name="part">{{range .Row.Parts}}<option value="{{.Name}}">{{.Name}}{{with .Label}} · {{.}}{{end}}</option>{{end}}</select></label>{{end}}
 <label>New value<input type="password" name="value" autocomplete="off" required></label>{{if .BitcoinReplace}}<details class="more"><summary>Bitcoin seed phrase options (network &amp; passphrase)</summary><div class="two"><label>Network<select name="bitcoin_network"><option value="" selected>Not a seed phrase (or use key's network)</option><option value="mainnet">mainnet (real bitcoin)</option><option value="regtest">regtest</option><option value="testnet">testnet</option><option value="signet">signet</option></select></label><label>BIP39 passphrase (optional, 25th word)<input type="password" name="bitcoin_passphrase" autocomplete="off" placeholder="empty if none"></label></div></details>{{end}}{{template "password" .}}<div class="actions"><button>Replace</button></div></form></div>
 
@@ -245,7 +258,7 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 
 <details class="card danger"><summary>Leaked or no longer needed</summary>
 <form method="post" action="/keys/{{.Row.Name}}/leaked"><input type="hidden" name="csrf" value="{{.CSRF}}"><p class="mute">Marking it leaked shows a warning until you replace it.</p>{{template "password" .}}<div class="actions"><button class="ghost">Mark as leaked</button></div></form>
-{{if or .Row.Parts .SealBare}}<hr>
+{{if and (not .EVMHeld) (or .Row.Parts .SealBare)}}<hr>
 <form method="post" action="/keys/{{.Row.Name}}/remove-value"><input type="hidden" name="csrf" value="{{.CSRF}}">
 <p>Remove one value. A value a service names (its key or an extra header) is kept; a key pool's values can go (the pool stops using them).</p>
 <label>Value<select name="part"{{if .SealHeld}} required{{end}}>{{if .SealHeld}}<option value="" selected disabled>Pick a value</option>{{with .SealBare}}<option value="-">{{.}} (not a seal key)</option>{{end}}{{end}}{{range .Row.Parts}}{{if .HasValue}}<option value="{{.Name}}">{{.Name}}{{with .Label}} · {{.}}{{end}}</option>{{end}}{{end}}</select></label>
@@ -259,6 +272,8 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 {{if .Row.UsedBy}}<label class="check"><input type="checkbox" name="confirm_in_use" value="yes"> Delete even though {{range $i, $r := .Row.UsedBy}}{{if $i}}, {{end}}{{$r}}{{end}} {{if eq (len .Row.UsedBy) 1}}uses{{else}}use{{end}} it</label>{{end}}
 {{if .SealHeld}}<p class="warnbox">This key holds seal keys: every ciphertext under them becomes unreadable for good.</p>
 <label class="check"><input type="checkbox" name="confirm_seal" value="yes"> Every ciphertext under this key is no longer needed</label>{{end}}
+{{if .EVMHeld}}<p class="warnbox">This key holds an unrecoverable EVM key with no backup: deleting it permanently loses access to any funds at its address.</p>
+<label class="check"><input type="checkbox" name="confirm_evm" value="yes"> This EVM key is unrecoverable and has no backup; delete it anyway</label>{{end}}
 {{template "password" .}}<div class="actions">{{if .Row.HasValue}}<button class="ghost">Delete value only</button>{{end}}<button class="danger" name="remove_services" value="yes">Remove completely</button></div></form>
 </details>
 {{template "bottom"}}{{end}}
@@ -353,7 +368,24 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 <label>Matches per day (UTC)<input name="max_matches" inputmode="numeric" value="{{.Form.MaxMatches}}" placeholder="needed with match"></label></div>
 <label>Reveals per day (UTC)<input name="max_reveals" inputmode="numeric" value="{{.Form.MaxReveals}}" placeholder="1 to {{.SealMaxReveals}}, needed with reveal"></label>
 <p class="hint">The agent gets only the ops ticked: encrypt and rewrap make ciphertexts, match checks a candidate against one, and reveal shows you its plaintext on the service's page (never to the agent). A limit applies only with its op. Requiring a ticket applies to encrypt, match and reveal (rewrap takes none). The methods and paths below still apply: each op is a POST to /{op}.</p>{{end}}
-<details{{if or .Mainnet (ne .Form.Mode "full") (ne .Form.Paths "/") .Form.Daily .Form.Expires .Form.MaxSatsTx .Form.MaxSatsDay}} open{{end}}><summary>{{if and (eq .Form.Mode "full") (eq .Form.Paths "/") (not .Form.Daily) (not .Form.Expires) (not .Form.MaxSatsTx) (not .Form.MaxSatsDay)}}Full access · Limit access{{else}}Limited access{{end}}</summary>
+{{if .EVM}}<p class="hint">By default this agent gets the <b>public address only</b>. Project access does not include wallets.</p>
+<p class="hint">Signing address (EOA): {{with .EVMSigner}}<code>{{.}}</code>{{else}}<span class="pill warn">{{.EVMSignerError}}</span>{{end}}</p>
+{{if not .EVMNotifyReady}}<p class="warnbox">Order grants require a notification channel (notify in the rules file). Configure notify before enabling order signing.</p>{{end}}
+<details{{if .Form.EVMOrder}} open{{end}}><summary>Optional: allow one real Polymarket order</summary>
+<p>Keyring tries to cancel immediately, but the order can still fill. The agent can buy 5 shares for up to $1 total. Each attempt counts against the daily limit, even if it fails.</p>
+<label class="check"><input type="checkbox" name="evm_order" value="yes"{{if .Form.EVMOrder}} checked{{end}}> Allow one buy on Polygon (chain 137, GTD {{.EVMOrderSeconds}}s post-only)</label>
+{{with .Form.EVMCurrentExpires}}<p class="hint">Current order grant expires: <code>{{.}}</code> (saving updates the expiry to a new {{$.EVMMinTTL}}–{{$.EVMMaxTTL}} min window).</p>{{end}}
+<div class="two"><label>Exchange<select name="evm_exchange">{{$ex := .Form.EVMExchange}}{{range .EVMExchanges}}<option value="{{.}}"{{if eq . $ex}} selected{{end}}>{{.}}</option>{{end}}</select></label>
+<label>Side<input name="evm_side" value="BUY" readonly></label></div>
+<label>Deposit Wallet address, or type EOA to use the signing address directly<input name="evm_deposit" value="{{.Form.EVMDeposit}}" placeholder="EOA or 0x..." autocomplete="off" spellcheck="false" autocapitalize="none"></label>
+<label>Token ID (decimal)<input name="evm_token_id" value="{{.Form.EVMTokenID}}" inputmode="numeric" autocomplete="off" spellcheck="false"></label>
+<div class="two"><label>Maker amount (1e-6 units, {{.EVMMakerStep}}–{{.EVMMaxMaker}}, step {{.EVMMakerStep}})<input name="evm_maker_amount" inputmode="numeric" value="{{.Form.EVMMakerAmount}}" placeholder="e.g. 500000"></label>
+<label>Quantity (5 shares, in millionths)<input name="evm_taker_amount" value="{{.EVMExactTaker}}" readonly></label></div>
+<div class="two"><label>Max daily collateral (1e-6 units, UTC, &ge; maker and &le; {{.EVMMaxDaily}})<input name="evm_max_daily" inputmode="numeric" value="{{.Form.EVMMaxDaily}}" placeholder="e.g. 1000000"></label>
+<label>Order grant lifetime (minutes, {{.EVMMinTTL}}–{{.EVMMaxTTL}})<input name="evm_ttl_minutes" inputmode="numeric" value="{{.Form.EVMTTLMinutes}}" placeholder="10"></label></div>
+<p class="hint">500000 means $0.50 total, or $0.10 per share. Check the market’s minimum and price step. Leave more than {{.EVMOrderSeconds}} seconds for placement. Keep GET, POST and DELETE enabled and leave the daily request limit blank so the agent can check and cancel the order.</p>
+<label>Type the service name to confirm order signing<input name="confirm_service" autocomplete="off" spellcheck="false" autocapitalize="none" placeholder="{{.Form.Service}}"></label></details>{{end}}
+<details{{if or .Mainnet .EVM (ne .Form.Mode "full") (ne .Form.Paths "/") .Form.Daily .Form.Expires .Form.MaxSatsTx .Form.MaxSatsDay}} open{{end}}><summary>{{if and (eq .Form.Mode "full") (eq .Form.Paths "/") (not .Form.Daily) (not .Form.Expires) (not .Form.MaxSatsTx) (not .Form.MaxSatsDay)}}Full access · Limit access{{else}}Limited access{{end}}</summary>
 <p class="lbl">Allowed</p>
 <div class="seg" role="radiogroup" aria-label="Allowed methods">
 <label><input type="radio" name="mode" value="read"{{if eq .Form.Mode "read"}} checked{{end}}><span>Read only</span></label>
@@ -435,8 +467,10 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 
 {{define "service"}}{{template "top" .}}
 {{if eq .Notice "saved"}}<p class="notice">Saved. Agents with their own grant for this service keep it.</p>{{end}}
-<div class="head"><a class="back" href="/keys/{{.F.Key}}">{{.F.Key}}</a><h1 class="mono">{{.Name}}</h1>{{with .Bitcoin}}<span class="pill{{if eq .Network "mainnet"}} warn{{end}}">{{.Network}}{{if eq .Network "mainnet"}} · real bitcoin{{end}}</span>{{end}}</div>
+{{if eq .Notice "evm-created"}}<p class="notice">Created, with a new EVM key. No agent has access yet; grant an agent access under Agents.</p>{{end}}
+<div class="head"><a class="back" href="/keys/{{.F.Key}}">{{.F.Key}}</a><h1 class="mono">{{.Name}}</h1>{{with .Bitcoin}}<span class="pill{{if eq .Network "mainnet"}} warn{{end}}">{{.Network}}{{if eq .Network "mainnet"}} · real bitcoin{{end}}</span>{{end}}{{if eq .Kind "evm-polymarket"}}<span class="pill">Polygon 137</span>{{end}}</div>
 {{if .Mainnet}}<p class="warnbox">This service signs real bitcoin on mainnet. Every grant has both sats limits (at most {{.MainnetMaxTx}} per PSBT and {{.MainnetMaxDay}} per day); a PSBT with a fee over {{.MainnetMaxFee}} sats or {{.MainnetMaxFeeRate}} sat/vB is refused; every signature is listed below and sent to you as a signature notice.</p>{{end}}
+{{if eq .Kind "evm-polymarket"}}<p class="warnbox">The private key stays on this device with no export and no backup. Losing it means losing access to any funds. This is the signing address, not a Deposit Wallet.</p>{{end}}
 <div class="card"><dl>
 <dt>Key</dt><dd><a class="chip" href="/keys/{{.F.Key}}">{{.F.Key}}</a></dd>
 {{with .SentAs}}<dt>Sent as</dt><dd class="mono">Authorization: {{.}} …</dd>{{end}}
@@ -460,6 +494,10 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 {{if eq .Kind "aes-gcm-seal"}}<dt>Current seal key</dt><dd class="mono">{{with .SealCurrent}}{{.}} <span class="mute">never shown</span>{{else}}<span class="pill warn">none</span>{{end}}</dd>
 <dt>Older seal keys</dt><dd class="mono">{{range .SealOlder}}{{.}}<br>{{else}}<span class="mute">none</span>{{end}}</dd>
 <dt>Calls</dt><dd class="mono">POST /_keyring/seal/{{$.Name}}/encrypt<br>POST /_keyring/seal/{{$.Name}}/match<br>POST /_keyring/seal/{{$.Name}}/reveal<br>POST /_keyring/seal/{{$.Name}}/rewrap</dd>{{end}}
+{{if eq .Kind "evm-polymarket"}}<dt>EVM address (EOA)</dt><dd class="mono">{{with .EVMAddress}}{{.}} <span class="mute">key never shown</span>{{else}}<span class="pill warn">unavailable</span> {{.EVMKeyError}}{{end}}</dd>
+<dt>Chain</dt><dd>Polygon (137)</dd>
+<dt>Notification channel</dt><dd>{{with .Notices}}{{.ChannelName}}{{else}}<span class="pill warn">none set</span> <span class="mute">(required for order grants)</span>{{end}}</dd>
+<dt>Calls</dt><dd class="mono">GET /_keyring/evm/{{.Name}}/address<br>POST /_keyring/evm/{{.Name}}/order<br>GET /_keyring/evm/{{.Name}}/order<br>DELETE /_keyring/evm/{{.Name}}/orders</dd>{{end}}
 {{with .R2}}<dt>Endpoint</dt><dd class="mono">{{.Endpoint}}</dd>
 <dt>Account ID</dt><dd class="mono">{{.AccountID}}</dd>
 <dt>Bucket</dt><dd class="mono">{{.Bucket}}</dd>
@@ -489,6 +527,12 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 <dt>Channels offered</dt><dd>{{range $i, $c := .NoticeChannels}}{{if $i}}, {{end}}{{$c}}{{end}}</dd></dl>
 {{if .Notices}}<form method="post" action="/services/{{.Name}}/test-notice"><input type="hidden" name="csrf" value="{{.CSRF}}">{{template "password" .}}<div class="actions"><button class="ghost">Send test notice</button></div></form>{{end}}
 <p class="hint">Every mainnet signature sends you a notice through this channel; a refusal or a test network sends none. The channel is picked in the rules file ("notify"), which root owns: change it there, then send the keyring SIGHUP. Gram is the only channel for now.</p></div>{{end}}
+{{if eq .Kind "evm-polymarket"}}<div class="card"><h2>Grants</h2>
+{{if .EVMGrants}}<div class="tablewrap"><table class="t"><thead><tr><th>Agent</th><th>Scope</th><th>Expires</th><th>Status</th></tr></thead><tbody>
+{{range .EVMGrants}}<tr><td><a class="chip" href="/access/{{.Role}}/{{$.Name}}">{{.Role}}</a></td><td>{{.Summary}}</td><td class="mono">{{with .Expires}}{{.}}{{else}}<span class="mute">none</span>{{end}}</td><td>{{if .Ended}}<span class="pill warn">ended</span>{{else if .Order}}<span class="pill">order</span>{{else}}<span class="pill ok">address only</span>{{end}}</td></tr>{{end}}
+</tbody></table></div>
+{{else}}<p class="mute">No agents have access yet. Grant an agent explicit access under Agents.</p>{{end}}
+<p class="hint">Each agent needs separate access. Sharing the public address does not allow orders.</p></div>{{end}}
 {{if eq .Kind "aes-gcm-seal"}}<div class="card"><h2>Seal keys</h2>
 {{if eq .Notice "seal-created"}}<p class="notice">Created, with a new seal key. Give agents the ops they need in their grant for this service.</p>{{end}}
 {{if eq .Notice "seal-rotated"}}<p class="notice">Rotated: encrypt and rewrap now use {{.SealCurrent}}. Ciphertexts under the older keys still open; rewrap them, then remove the old value on the key's page.</p>{{end}}
@@ -548,7 +592,7 @@ Sign in with Apple: <code>{"service":"NAME","auth":"sign-in-with-apple-sign","si
 {{template "password" .}}
 <div class="actions"><button>Save</button></div>
 </form></div>
-{{else}}<div class="card"><p class="mute">This is a {{.Kind}} service. It carries settings this form does not show, so it is changed in access.json, not here.</p></div>{{end}}
+{{else if ne .Kind "evm-polymarket"}}<div class="card"><p class="mute">This is a {{.Kind}} service. It carries settings this form does not show, so it is changed in access.json, not here.</p></div>{{end}}
 {{template "bottom"}}{{end}}
 
 {{define "activity"}}{{template "top" .}}
