@@ -40,24 +40,10 @@ func (e *env) newEVM(service, key, project string) string {
 	return addr
 }
 
-func (e *env) disableNotify() {
+func (e *env) setEVMNotify(notify *policy.Notify) {
 	e.t.Helper()
 	cfg := *e.proxy.Config()
-	cfg.Notify = nil
-	keys, err := store.Load(e.backend.StorePath)
-	if err != nil {
-		e.t.Fatal(err)
-	}
-	e.proxy.Swap(&cfg, keys)
-}
-
-func (e *env) enableNotify() {
-	e.t.Helper()
-	if err := store.Set(e.backend.StorePath, "KEYRING_NOTIFY_TOKEN", "notify-token-fixture-0123456789"); err != nil {
-		e.t.Fatal(err)
-	}
-	cfg := *e.proxy.Config()
-	cfg.Notify = &policy.Notify{Channel: policy.NotifyGram, URL: "http://127.0.0.1:9999/notify", TokenKey: "KEYRING_NOTIFY_TOKEN"}
+	cfg.Notify = notify
 	keys, err := store.Load(e.backend.StorePath)
 	if err != nil {
 		e.t.Fatal(err)
@@ -299,7 +285,8 @@ func TestEVMCustodyGuards(t *testing.T) {
 
 func TestEVMGrantsAddressOnlyAndOrder(t *testing.T) {
 	e := newEnv(t)
-	e.disableNotify()
+	notify := e.proxy.Config().Notify
+	e.setEVMNotify(nil)
 	addr := e.newEVM("polymarket", "", "")
 
 	// Opening the cell shows the owner-bound EOA, notify warning, and safety copy.
@@ -332,8 +319,9 @@ func TestEVMGrantsAddressOnlyAndOrder(t *testing.T) {
 		t.Fatalf("order grant without notify: %d %s", w.Code, w.Body.String())
 	}
 
-	// Configure notification channel.
-	e.enableNotify()
+	// Restore the fixture's own listener. The server tests exercise actual
+	// notice delivery; this test changes only the grant configuration.
+	e.setEVMNotify(notify)
 
 	// Create a distinct checksummed deposit wallet address (synthetic fixture).
 	otherKey, err := evm.Generate()
