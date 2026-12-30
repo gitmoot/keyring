@@ -145,7 +145,7 @@ func (c *SessionControl) monitor(parent context.Context, p *Polygon) error {
 				return
 			}
 			read, end := context.WithTimeout(ctx, readerTimeout)
-			proof := p.proof(read, c.id.Owner, walletProof{})
+			proof := p.proof(read, c.id.Owner, nil)
 			end()
 			if proof.Wallet != c.id.Wallet {
 				return

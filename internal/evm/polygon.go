@@ -80,11 +80,28 @@ func evidenceJSON(raw []byte, dst any) bool {
 
 const evidenceLimit = 1 << 20
 
-func (p *Polygon) call(ctx context.Context, method string, dst any, params ...any) bool {
+type polygonRead struct {
+	JSONRPC string `json:"jsonrpc"`
+	ID      int    `json:"id"`
+	Method  string `json:"method"`
+	Params  []any  `json:"params"`
+	dst     any
+}
+
+type proofBatch []polygonRead
+
+func (b *proofBatch) add(method string, dst any, params ...any) {
 	if params == nil {
 		params = []any{}
 	}
-	body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+	*b = append(*b, polygonRead{"2.0", len(*b) + 1, method, params, dst})
+}
+
+func (p *Polygon) exchange(ctx context.Context, request, dst any) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	body, err := json.Marshal(request)
 	if err != nil {
 		return false
 	}
@@ -102,12 +119,42 @@ func (p *Polygon) call(ctx context.Context, method string, dst any, params ...an
 		return false
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, evidenceLimit+1))
+	return err == nil && len(raw) <= evidenceLimit && evidenceJSON(raw, dst) && ctx.Err() == nil
+}
+
+// Settlement requests stay individual: a receipt determines the block to read.
+func (p *Polygon) call(ctx context.Context, method string, dst any, params ...any) bool {
 	var reply struct {
 		JSONRPC       string
 		ID            int
 		Result, Error json.RawMessage
 	}
-	return err == nil && len(raw) <= evidenceLimit && evidenceJSON(raw, &reply) && reply.JSONRPC == "2.0" && reply.ID == 1 && reply.Error == nil && !bytes.Equal(reply.Result, []byte("null")) && json.Unmarshal(reply.Result, dst) == nil
+	return p.exchange(ctx, polygonRead{"2.0", 1, method, params, nil}, &reply) &&
+		reply.JSONRPC == "2.0" && reply.ID == 1 && reply.Error == nil &&
+		!bytes.Equal(reply.Result, []byte("null")) && json.Unmarshal(reply.Result, dst) == nil
+}
+
+// Responses may be reordered. Accept exactly one successful result per ID;
+// never fall back to scalar reads or use a partially decoded batch.
+func (p *Polygon) batch(ctx context.Context, b proofBatch) bool {
+	var replies []map[string]json.RawMessage
+	if len(b) > 8 || !p.exchange(ctx, b, &replies) || len(replies) != len(b) {
+		return false
+	}
+	var seen uint16
+	for _, reply := range replies {
+		var id int
+		if len(reply) != 3 || string(reply["jsonrpc"]) != `"2.0"` ||
+			json.Unmarshal(reply["id"], &id) != nil || id < 1 || id > len(b) || seen&(1<<id) != 0 {
+			return false
+		}
+		seen |= 1 << id
+		raw := reply["result"]
+		if bytes.Equal(raw, []byte("null")) || json.Unmarshal(raw, b[id-1].dst) != nil {
+			return false
+		}
+	}
+	return true
 }
 
 func hexData(b []byte) string          { return "0x" + hex.EncodeToString(b) }
@@ -173,108 +220,149 @@ type walletProof struct {
 	Final, Latest   chainBlock
 }
 
-type walletIdentity struct{ Wallet, Runtime string }
-
-func (p *Polygon) ownerAt(ctx context.Context, owner [20]byte, candidates [2]walletProxy, block chainBlock) walletIdentity {
-	ref := map[string]any{"blockHash": block.Hash, "requireCanonical": true}
-	var found walletIdentity
-	for _, candidate := range candidates {
-		var code string
-		if !p.call(ctx, "eth_getCode", &code, candidate.address, ref) {
-			return walletIdentity{}
+// Only lag permits another trip. Reserve the last two trips for state
+// reads; a failed request or a conflicting block never gets retried.
+func (p *Polygon) proofHeads(ctx context.Context, remote *walletProof) (walletProof, bool) {
+	for attempt := 0; attempt < 2; attempt++ {
+		var heads walletProof
+		var chain string
+		var b proofBatch
+		b.add("eth_chainId", &chain)
+		b.add("eth_getBlockByNumber", &heads.Final, "finalized", false)
+		b.add("eth_getBlockByNumber", &heads.Latest, "latest", false)
+		if !p.batch(ctx, b) || chain != "0x89" || !heads.fresh() {
+			break
 		}
-		if code == "0x" {
-			continue
+		if remote == nil {
+			return heads, true
 		}
-		if found.Wallet != "" || code != candidate.runtime {
-			return walletIdentity{}
-		}
-		var slot, impl, actual string
-		if candidate.beacon {
-			beacon, _ := parseAddress(depositBeacon)
-			if !p.call(ctx, "eth_getStorageAt", &slot, candidate.address, beaconSlot, ref) || slot != addressWord(beacon) || !p.call(ctx, "eth_call", &impl, map[string]string{"to": depositBeacon, "data": "0x5c60da1b"}, ref) {
-				return walletIdentity{}
+		lag := false
+		for _, pair := range [2][2]chainBlock{{heads.Final, remote.Final}, {heads.Latest, remote.Latest}} {
+			local, peer := pair[0], pair[1]
+			m, _ := quantity(local.Number)
+			n, _ := quantity(peer.Number)
+			if m == n && local != peer {
+				return walletProof{}, false
 			}
-		} else if !p.call(ctx, "eth_getStorageAt", &impl, candidate.address, implementationSlot, ref) {
-			return walletIdentity{}
+			lag = lag || m < n
 		}
-		trusted := depositImplementation
-		if p.implementation != "" {
-			trusted = p.implementation
+		if !lag {
+			return heads, true
 		}
-		addr, err := parseAddress(trusted)
-		if err != nil || impl != addressWord(addr) || !p.call(ctx, "eth_getCode", &code, trusted, ref) || !strings.HasPrefix(code, "0x") {
-			return walletIdentity{}
+		if attempt == 1 || sleepContext(ctx, 100*time.Millisecond) != nil {
+			break
 		}
-		runtime, err := hex.DecodeString(code[2:])
-		hash := digestHex(runtime)
-		if err != nil || len(runtime) == 0 || (trusted != depositImplementation || p.codeHash != "") && hash != p.codeHash {
-			return walletIdentity{}
-		}
-		if !p.call(ctx, "eth_call", &actual, map[string]string{"to": candidate.address, "data": "0x8da5cb5b"}, ref) || actual != addressWord(owner) {
-			return walletIdentity{}
-		}
-		found = walletIdentity{candidate.address, hash}
 	}
-	return found
+	return walletProof{}, false
 }
 
 // Verify returns no candidate on missing, stale or conflicting evidence. The
 // caller supplies an independently verified public signer, never a secret.
 func (p *Polygon) Verify(ctx context.Context, signer string) string {
-	return p.proof(ctx, signer, walletProof{}).Wallet
+	return p.proof(ctx, signer, nil).Wallet
 }
 
-// Wait only for a valid but lagging head, under the original challenge
-// deadline. Never retry a failed read or a conflicting canonical block.
-func (p *Polygon) matchingHead(ctx context.Context, tag string, remote chainBlock) (chainBlock, bool) {
-	n, _ := quantity(remote.Number)
-	for {
-		local, ok := p.head(ctx, tag)
-		if !ok || n == 0 {
-			return local, ok
-		}
-		m, _ := quantity(local.Number)
-		if m == n {
-			return local, local == remote
-		}
-		if m > n {
-			canonical, ok := p.head(ctx, remote.Number)
-			return local, ok && canonical == remote
-		}
-		if sleepContext(ctx, 100*time.Millisecond) != nil {
-			return chainBlock{}, false
-		}
-	}
+type pinnedBlock struct {
+	Hash      string `json:"blockHash"`
+	Canonical bool   `json:"requireCanonical"`
 }
 
-func (p *Polygon) proof(ctx context.Context, signer string, remote walletProof) walletProof {
+func (p *Polygon) proof(ctx context.Context, signer string, remote *walletProof) walletProof {
 	owner, err := parseAddress(signer)
 	if p == nil || err != nil {
 		return walletProof{}
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	var chain string
-	if !p.call(ctx, "eth_chainId", &chain) || chain != "0x89" {
-		return walletProof{}
-	}
-	candidates := [2]walletProxy{depositProxy(owner, false), depositProxy(owner, true)}
-	var proof walletProof
-	var ok bool
-	proof.Final, ok = p.matchingHead(ctx, "finalized", remote.Final)
+	proof, ok := p.proofHeads(ctx, remote)
 	if !ok {
 		return walletProof{}
 	}
-	final := p.ownerAt(ctx, owner, candidates, proof.Final)
-	if final.Wallet == "" {
+
+	// A batch is not a snapshot. Pin every state read to its own head,
+	// and verify any older peer heads by height on our canonical chain.
+	refs := [2]pinnedBlock{{proof.Final.Hash, true}, {proof.Latest.Hash, true}}
+	candidates := [2]walletProxy{depositProxy(owner, false), depositProxy(owner, true)}
+	var codes [2][2]string
+	var canonical [2]chainBlock
+	b := make(proofBatch, 0, 8)
+	for i, ref := range refs {
+		for j, candidate := range candidates {
+			b.add("eth_getCode", &codes[i][j], candidate.address, ref)
+		}
+	}
+	if remote != nil {
+		canonical = [2]chainBlock{proof.Final, proof.Latest}
+		for i, peer := range [2]chainBlock{remote.Final, remote.Latest} {
+			if peer != canonical[i] {
+				canonical[i] = chainBlock{}
+				b.add("eth_getBlockByNumber", &canonical[i], peer.Number, false)
+			}
+		}
+	}
+	if !p.batch(ctx, b) || remote != nil && (canonical[0] != remote.Final || canonical[1] != remote.Latest) {
 		return walletProof{}
 	}
-	proof.Wallet, proof.Runtime = final.Wallet, final.Runtime
-	proof.Latest, ok = p.matchingHead(ctx, "latest", remote.Latest)
-	if !ok || !proof.fresh() || p.ownerAt(ctx, owner, candidates, proof.Latest) != final || ctx.Err() != nil {
+	if codes[0] != codes[1] {
 		return walletProof{}
 	}
+	var candidate walletProxy
+	switch codes[0] {
+	case [2]string{candidates[0].runtime, "0x"}:
+		candidate = candidates[0]
+	case [2]string{"0x", candidates[1].runtime}:
+		candidate = candidates[1]
+	default:
+		return walletProof{}
+	}
+
+	// Read only the proven proxy and trusted implementation, never an
+	// address selected by an untrusted slot or beacon response.
+	trusted := depositImplementation
+	if p.implementation != "" {
+		trusted = p.implementation
+	}
+	addr, err := parseAddress(trusted)
+	if err != nil {
+		return walletProof{}
+	}
+	var impl, beacon, actual, code [2]string
+	b = b[:0]
+	for i, ref := range refs {
+		if candidate.beacon {
+			b.add("eth_getStorageAt", &beacon[i], candidate.address, beaconSlot, ref)
+			b.add("eth_call", &impl[i], map[string]string{"to": depositBeacon, "data": "0x5c60da1b"}, ref)
+		} else {
+			b.add("eth_getStorageAt", &impl[i], candidate.address, implementationSlot, ref)
+		}
+		b.add("eth_getCode", &code[i], trusted, ref)
+		b.add("eth_call", &actual[i], map[string]string{"to": candidate.address, "data": "0x8da5cb5b"}, ref)
+	}
+	if !p.batch(ctx, b) {
+		return walletProof{}
+	}
+	if candidate.beacon {
+		expected, _ := parseAddress(depositBeacon)
+		if beacon[0] != beacon[1] || beacon[0] != addressWord(expected) {
+			return walletProof{}
+		}
+	}
+	if impl[0] != impl[1] || impl[0] != addressWord(addr) || actual[0] != actual[1] || actual[0] != addressWord(owner) ||
+		code[0] != code[1] || !strings.HasPrefix(code[0], "0x") {
+		return walletProof{}
+	}
+	runtime, err := hex.DecodeString(code[0][2:])
+	if err != nil || len(runtime) == 0 {
+		return walletProof{}
+	}
+	proof.Runtime = digestHex(runtime)
+	if (trusted != depositImplementation || p.codeHash != "") && proof.Runtime != p.codeHash {
+		return walletProof{}
+	}
+	if !proof.fresh() || ctx.Err() != nil {
+		return walletProof{}
+	}
+	proof.Wallet = candidate.address
 	return proof
 }
 
@@ -291,6 +379,6 @@ func (p *Polygon) agrees(ctx context.Context, id SessionIdentity, remote walletP
 	if remote.Wallet != id.Wallet || !remote.fresh() {
 		return false
 	}
-	local := p.proof(ctx, id.Owner, remote)
+	local := p.proof(ctx, id.Owner, &remote)
 	return local.Wallet == id.Wallet && local.Runtime == remote.Runtime && local.fresh() && remote.fresh() && ctx.Err() == nil
 }
