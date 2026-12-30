@@ -96,15 +96,34 @@ execution, including for latency tests.
   may be created for the owner and session; neither is sent to the maker.
 - Keep the owner process and tunnel running. The Mac signs only the fixed
   Deposit Wallet call and checks the confirmed transaction and the owner's
-  authenticated signer list. Each successful check permits local submissions
-  for at most 15 seconds, never past expiry. A stale connection stops new
-  orders, **not** resting orders or the exchange delegation. Failure after
-  submission is indeterminate: check the exchange before doing anything else.
+  authenticated signer list. Use matching versions on both hosts. A lease
+  lasts at most 15 seconds, never past expiry. Both readers must independently
+  verify the wallet, runtime and canonical finalized and latest blocks at
+  each renewal, before and after each submission and at acknowledgement.
+  Each challenge has at most five seconds within the original lease. Blocks
+  over five minutes old or over ten seconds ahead fail verification. Losing
+  the monitor, a failed check or a lapse permanently stops new orders,
+  **not** resting orders or the exchange delegation. Do not reconnect or
+  retry a write. Revoke and reconcile first.
 - To revoke, use the same owner command with `--action revoke` and omit the
   six market flags. Include `--control SOCKET` to stop local submissions first;
   if unavailable, stop the worker separately. Remote revocation still works
   without the local key. Do not assume revocation until relayer confirmation
   and removal from the owner's list. Check open orders and fills separately.
+
+If the worker, tunnel or reader fails, use the owner's private terminal and
+the same owner, wallet and independently checked session address. Use
+`session-owner --action inspect` with `--config`, `--store`, `--service`,
+`--wallet` and `--signer` only. This uses the owner's existing nonce-zero
+CLOB credentials without creating any. It shows authenticated open session
+orders and their matched quantities, **not** closed orders, final fills
+or fees. For one resting order use `--action withdraw` instead. Check the
+display, then type `withdraw` and the full exact listed ID. Never select by
+price or time. The owner command rechecks the order, targets that ID once,
+then reads again even if the answer was lost. It exits with unresolved
+status after an attempt: even disappearance is not proof of settlement.
+Do not repeat it or release exposure. Reconcile all fills and fees against
+verified exchange and finalized chain evidence when available.
 
 Maker protocol: Unix HTTP `POST /v1/order`, `Content-Type: application/json`,
 no query. Exact fields: `session_id` and fresh `request_id` (32 lowercase hex
@@ -119,7 +138,8 @@ hex with `0x`), and `elapsed_us`. Save the receipt durably, then acknowledge
 exactly `session_id`, `request_id`, `order_id` at `POST /v1/ack` (204 empty).
 No next placement until acknowledgement. `403` means `refused` locally or
 definitively rejected by the exchange; no order was placed by this attempt.
-`502` means `uncertain`, including a replayed request ID. Both
+`502` means `uncertain`, including a replayed request ID or a reader fence
+(even on later placement attempts after the readers return). Both
 contain only `status` and `elapsed_us`. Stop on uncertainty, lost response,
 failed storage or failed acknowledgement. Never replay. An ambiguous exchange
 result locks the worker. After 65,536 attempts a fresh session is required.
@@ -153,7 +173,7 @@ Recovery on the same maker socket (JSON POSTs, no query):
   original intent and receipts durably on the client. Never restart trading
   as part of recovery.
 
-Offline contract tests: `go test ./internal/evm -run 'TestDublinMakerInterop|TestRestrictedRecovery|TestDepositIdentity'`.
+Offline contract tests: `go test ./internal/evm -run 'TestDublin|TestRestrictedRecovery|TestDepositIdentity|TestRestingReaderLoss|TestOwnerExactWithdrawal'`.
 It uses temporary Unix sockets, synthetic accounts and no external network.
 
 ## Ed25519 signing (not an API proxy)

@@ -15,6 +15,7 @@ import (
 type SessionControl struct {
 	client *http.Client
 	id     SessionIdentity
+	done   chan struct{}
 }
 
 func ConnectSession(ctx context.Context, socket string, owner *SessionOwner) (*SessionControl, error) {
@@ -34,7 +35,7 @@ func ConnectSession(ctx context.Context, socket string, owner *SessionOwner) (*S
 	if decodeSingleJSONObject(data, &id) != nil || !validReference(id.ID) || id.Owner != owner.ownerAddr || id.Wallet != owner.walletAddr || id.Signer != owner.signerAddr {
 		return nil, errors.New("session identity mismatch")
 	}
-	return &SessionControl{client, id}, nil
+	return &SessionControl{client: client, id: id}, nil
 }
 
 // Stop permanently fences this signer locally. It is not proof of revocation
@@ -59,7 +60,7 @@ func (c *SessionControl) refresh(ctx context.Context, o *SessionOwner, p Session
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, "POST", "http://session/lease", bytes.NewReader(data))
+	req, err := http.NewRequestWithContext(ctx, "POST", "http://session/v2/lease", bytes.NewReader(data))
 	if err != nil {
 		return err
 	}
@@ -67,21 +68,29 @@ func (c *SessionControl) refresh(ctx context.Context, o *SessionOwner, p Session
 	return err
 }
 
-// Only a fresh positive listing can extend the lease. A failed read consumes
-// the previous lease's remaining time; no automatic recovery after a lapse.
-func (c *SessionControl) Maintain(ctx context.Context, o *SessionOwner, p SessionPolicy, expiry int64) (err error) {
+// Both readers and a fresh positive listing are required for every lease.
+func (c *SessionControl) Maintain(ctx context.Context, o *SessionOwner, p SessionPolicy, expiry int64, polygon *Polygon) (err error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	defer func() {
 		if c.Stop() != nil {
 			err = errors.Join(err, errors.New("local stop unconfirmed; last lease may remain usable for up to 15 seconds"))
 		}
 	}()
+	if err := c.monitor(ctx, polygon); err != nil {
+		return err
+	}
 	for {
 		start := time.Now()
 		if err := c.refresh(ctx, o, p, expiry); err != nil {
 			return err
 		}
-		if err := sleepContext(ctx, time.Until(start.Add(refreshInterval))); err != nil {
-			return err
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-c.done:
+			return errReader
+		case <-time.After(time.Until(start.Add(refreshInterval))):
 		}
 	}
 }

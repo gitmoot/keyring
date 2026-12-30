@@ -38,12 +38,31 @@ type offlineSession struct {
 	lease           sessionLease
 	orders, creates atomic.Int32
 	fail, revoked   atomic.Bool
+	readers         [2]atomic.Pointer[string]
+	ownerReader     *Polygon
 }
 
 func syntheticSession(t *testing.T) *offlineSession {
 	t.Helper()
 	f := new(offlineSession)
-	key, addr, wallet, _ := testSessionOwnerIdentities(t)
+	key, addr, _, _ := testSessionOwnerIdentities(t)
+	a, _ := parseAddress(addr)
+	proxy := depositProxy(a, false)
+	wallet := proxy.address
+	ts := time.Now().Unix()
+	reader := func(i int) *Polygon {
+		return &Polygon{client: newHTTPClient(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			v := inventedVenue{t: t, wallet: proxy, owner: a, timestamp: ts}
+			if fault := f.readers[i].Load(); fault != nil {
+				if *fault == "offline" {
+					return nil, errors.New("reader offline")
+				}
+				v.fault = *fault
+			}
+			return v.rpc(r)
+		}))}
+	}
+	f.ownerReader = reader(0)
 	expiry := time.Now().Add(24 * time.Hour).Unix()
 	tr := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Scheme != "https" || r.URL.Host != "clob.polymarket.com" {
@@ -86,7 +105,7 @@ func syntheticSession(t *testing.T) *offlineSession {
 		return nil, errors.New("unexpected synthetic request")
 	})
 	var err error
-	f.worker, err = NewSessionWorker(tr, addr, wallet)
+	f.worker, err = NewRecoveryWorker(tr, addr, wallet, reader(1))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,6 +124,9 @@ func syntheticSession(t *testing.T) *offlineSession {
 
 func (f *offlineSession) enable(t *testing.T) {
 	t.Helper()
+	if err := f.control.monitor(t.Context(), f.ownerReader); err != nil {
+		t.Fatal(err)
+	}
 	if err := f.control.refresh(t.Context(), f.owner, f.lease.Policy, f.lease.Expiry); err != nil {
 		t.Fatal(err)
 	}
@@ -118,12 +140,14 @@ func TestDublinMakerInterop(t *testing.T) {
 	t.Run("recovery permanently fences even without chain proof", func(t *testing.T) {
 		f := syntheticSession(t)
 		f.enable(t)
+		fault := "offline"
+		f.readers[1].Store(&fault)
 		r := httptest.NewRequest("POST", "/v1/recovery", strings.NewReader(fmt.Sprintf(`{"session_id":%q}`, f.worker.id.ID)))
 		r.Header.Set("Content-Type", "application/json")
 		out := httptest.NewRecorder()
 		f.worker.ServeHTTP(out, r)
 		code, _ := f.worker.place(t.Context(), strings.NewReader(f.body(1)))
-		if out.Code != 502 || code != 403 || f.orders.Load() != 0 {
+		if out.Code != 502 || code != 502 || f.orders.Load() != 0 {
 			t.Fatalf("recovery=%d, placement=%d, submissions=%d", out.Code, code, f.orders.Load())
 		}
 	})
@@ -266,10 +290,14 @@ func TestDublinReadRecovery(t *testing.T) {
 func TestDublinStopWarning(t *testing.T) {
 	f := syntheticSession(t)
 	f.revoked.Store(true)
-	f.control.client.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
-		return jsonResponse(503, `{}`), nil
+	tr := f.control.client.Transport
+	f.control.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Method == "DELETE" {
+			return jsonResponse(503, `{}`), nil
+		}
+		return tr.RoundTrip(r)
 	})
-	err := f.control.Maintain(t.Context(), f.owner, f.lease.Policy, f.lease.Expiry)
+	err := f.control.Maintain(t.Context(), f.owner, f.lease.Policy, f.lease.Expiry, f.ownerReader)
 	if !errors.Is(err, errSessionSignerAbsent) || !strings.Contains(err.Error(), "local stop unconfirmed") {
 		t.Fatalf("lost monitor failure or warning: %v", err)
 	}
@@ -291,13 +319,12 @@ func TestDublinAuthorityBoundaries(t *testing.T) {
 	if f.creates.Load() != 0 {
 		t.Fatal("invalid lease enrolled a signer")
 	}
-	f.enable(t)
 	f.revoked.Store(true)
-	if err := f.control.Maintain(t.Context(), f.owner, f.lease.Policy, f.lease.Expiry); !errors.Is(err, errSessionSignerAbsent) {
+	if err := f.control.Maintain(t.Context(), f.owner, f.lease.Policy, f.lease.Expiry, f.ownerReader); !errors.Is(err, errSessionSignerAbsent) {
 		t.Fatalf("revocation not observed: %v", err)
 	}
 	f.revoked.Store(false)
-	if code, _ := f.worker.place(t.Context(), strings.NewReader(f.body(2))); code != 403 || f.orders.Load() != 0 {
+	if code, _ := f.worker.place(t.Context(), strings.NewReader(f.body(2))); code != 502 || f.orders.Load() != 0 {
 		t.Fatal("revoked signer still active")
 	}
 	if f.worker.renew(t.Context(), f.lease) {
@@ -313,7 +340,7 @@ func TestDublinExpiredLease(t *testing.T) {
 	f.worker.lease.Checked -= 16
 	f.worker.mu.Unlock()
 	code, _ := f.worker.place(t.Context(), strings.NewReader(f.body(1)))
-	if code != 403 || f.orders.Load() != 0 {
+	if code != 502 || f.orders.Load() != 0 {
 		t.Fatal("stale controller could place")
 	}
 	f.lease.Checked = time.Now().Unix()
