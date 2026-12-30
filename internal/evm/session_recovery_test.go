@@ -106,6 +106,12 @@ func (v *inventedVenue) rpc(r *http.Request) (*http.Response, error) {
 		wallet, _ := parseAddress(v.wallet.address)
 		data := fmt.Sprintf("0x%064x%064x%064x%064x%064x%064x%064x", 0, 23, 820000, 2000000, 10000, 0, 0)
 		switch v.fault {
+		case "spent", "spent but cancelled":
+			quote, shares := 1000000, 2439024
+			if strings.HasSuffix(q.Params[0].(string), "2") {
+				quote, shares = 1152500, 2810975
+			}
+			data = fmt.Sprintf("0x%064x%064x%064x%064x%064x%064x%064x", 0, 23, quote, shares, 10000, 0, 0)
 		case "rounded buy":
 			data = fmt.Sprintf("0x%064x%064x%064x%064x%064x%064x%064x", 0, 23, 1000000, 2439024, 10000, 0, 0)
 		case "rounded sell":
@@ -158,6 +164,12 @@ func (v *inventedVenue) clob(r *http.Request) (*http.Response, error) {
 	status, matched, ids := "LIVE", "2.0", `["one"]`
 	if v.terminal {
 		status, matched, ids = "CANCELED", "4", `["one","two"]`
+		if v.fault == "spent" || v.fault == "spent but cancelled" {
+			matched = "5.249999"
+		}
+		if v.fault == "spent" || v.fault == "partial matched" {
+			status = "MATCHED"
+		}
 	}
 	if v.fault == "inconsistent" {
 		matched = "1"
@@ -221,6 +233,10 @@ func (v *inventedVenue) clob(r *http.Request) (*http.Response, error) {
 		}
 		if v.terminal {
 			rows += "," + trade("two", 2)
+			if v.fault == "spent" || v.fault == "spent but cancelled" {
+				rows = strings.ReplaceAll(trade("one", 1), `"matched_amount":"2"`, `"matched_amount":"2.439024"`) + "," +
+					strings.ReplaceAll(trade("two", 2), `"matched_amount":"2"`, `"matched_amount":"2.810975"`)
+			}
 		}
 		return jsonResponse(200, `{"data":[`+rows+`],"next_cursor":"LTE="}`), nil
 	case "DELETE /order":
@@ -362,6 +378,33 @@ func TestPublishedRecoveryEvidence(t *testing.T) {
 			if out.Code != 200 || json.Unmarshal(out.Body.Bytes(), &snap) != nil || len(snap.Orders) != 1 || snap.Orders[0].Status != want || len(snap.Orders[0].Fills) != count || snap.Orders[0].Matched != int64(count)*2000000 {
 				t.Fatalf("wrong recovery %d %s", out.Code, out.Body)
 			}
+		})
+	}
+}
+
+func TestRoundedBuyCompletion(t *testing.T) {
+	for _, fault := range []string{"spent", "spent but cancelled", "partial matched"} {
+		t.Run(fault, func(t *testing.T) {
+			v := &inventedVenue{t: t, fault: fault, terminal: true}
+			w := v.worker()
+			if code, _ := w.place(t.Context(), strings.NewReader(requestBody)); code != 200 {
+				t.Fatal("synthetic acceptance failed")
+			}
+			r := httptest.NewRequest("POST", "/v1/recovery", strings.NewReader(fenceBody))
+			r.Header.Set("Content-Type", "application/json")
+			out := httptest.NewRecorder()
+			w.ServeHTTP(out, r)
+			if fault != "spent" {
+				if out.Code != 502 {
+					t.Fatal("contradictory terminal status cleared")
+				}
+				return
+			}
+			var snap recoverySnapshot
+			if out.Code != 200 || json.Unmarshal(out.Body.Bytes(), &snap) != nil || len(snap.Orders) != 1 || snap.Orders[0].Status != "filled" || snap.Orders[0].Matched != 5249999 || len(snap.Orders[0].Fills) != 2 || snap.Orders[0].Fills[0].Quote+snap.Orders[0].Fills[1].Quote != 2152500 {
+				t.Fatalf("wrong rounded fill %d %s", out.Code, out.Body)
+			}
+			t.Logf("rounded recovery %d %s %s", out.Code, fenceBody, out.Body)
 		})
 	}
 }

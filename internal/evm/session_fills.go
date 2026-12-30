@@ -81,6 +81,9 @@ func (s *SessionWorker) reconcile(ctx context.Context, e *orderEvidence, trades 
 	// associate_trades is deprecated and may be empty even after a fill.
 	// Use every authenticated maker match keyed by our accepted order ID.
 	seen := make(map[string]finalFill)
+	// A BUY can exhaust its signed quote before receiving the last
+	// microshare, because each fill is rounded independently.
+	remaining := units(e.Terms.Price, 4) * units(e.Terms.Size, 2)
 	var sum int64
 	for _, m := range trades {
 		if m.shares > e.Matched-sum {
@@ -89,6 +92,12 @@ func (s *SessionWorker) reconcile(ctx context.Context, e *orderEvidence, trades 
 		f, ok := s.polygon.settlement(ctx, s.id.Wallet, e, m)
 		if !ok || seen[f.ID].Final {
 			return false
+		}
+		if e.Terms.Side == "BUY" {
+			if f.Quote > remaining {
+				return false
+			}
+			remaining -= f.Quote
 		}
 		seen[f.ID] = f
 		e.Fills = append(e.Fills, f)
@@ -102,7 +111,8 @@ func (s *SessionWorker) reconcile(ctx context.Context, e *orderEvidence, trades 
 		}
 	}
 	sort.Slice(e.Fills, func(i, j int) bool { return e.Fills[i].ID < e.Fills[j].ID })
-	return sum == e.Matched
+	complete := sum == micros(e.Terms.Size) || e.Terms.Side == "BUY" && remaining == 0
+	return sum == e.Matched && complete == (e.Status == "filled")
 }
 
 // Polymarket/ctf-exchange-v2 ccc05960 Events.sol and polymarket-v2-external

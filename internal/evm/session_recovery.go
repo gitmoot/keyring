@@ -242,9 +242,8 @@ func (s *SessionWorker) evidence(o clobOrder, a *acceptedOrder) (orderEvidence, 
 			status = "open"
 		}
 	case "matched":
-		if n == size {
-			status = "filled"
-		}
+		// Reconciliation checks aggregate delivery or exhausted BUY quote.
+		status = "filled"
 	case "canceled", "canceled_market_resolved", "invalid":
 		if n < size {
 			status = "cancelled"
