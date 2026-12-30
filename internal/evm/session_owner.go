@@ -174,6 +174,14 @@ func (o *SessionOwner) Verify(ctx context.Context, expiry int64) error {
 	return o.checkAuthorized(resp, expiry, o.currentTime().Unix())
 }
 
+// ValidateRelayerKey checks the header format locally, not venue acceptance.
+func ValidateRelayerKey(key string) error {
+	if !validHeaderToken(key, maxSecretValue) {
+		return errors.New("evm: invalid relayer API key")
+	}
+	return nil
+}
+
 // Change authorizes (revoke=false) or revokes (revoke=true) the session signer
 // through the fixed Polymarket Relayer API using a Relayer API key and a typed
 // EIP-712 DepositWallet Batch signature, then polls until the matching relayer
@@ -185,8 +193,8 @@ func (o *SessionOwner) Change(ctx context.Context, relayerKey string, revoke boo
 	if ctx == nil {
 		return errors.New("evm: context required")
 	}
-	if !validHeaderToken(relayerKey, maxSecretValue) {
-		return errors.New("evm: invalid relayer API key")
+	if err := ValidateRelayerKey(relayerKey); err != nil {
+		return err
 	}
 
 	now := o.currentTime()

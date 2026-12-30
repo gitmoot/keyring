@@ -62,8 +62,13 @@ func (c *SessionControl) PrepareBindings(parent string) error {
 		return errBinding
 	}
 	base, err := privateBindingDir(parent)
+	if err != nil {
+		return err
+	}
 	dir := filepath.Join(parent, c.id.ID)
-	if err != nil || os.Mkdir(dir, 0700) != nil || syncBindingDir(parent, base) != nil {
+	if err := os.Mkdir(dir, 0700); errors.Is(err, os.ErrExist) {
+		return errors.New("session directory already exists; preserve it, reconcile authorization and orders, then start a fresh worker")
+	} else if err != nil || syncBindingDir(parent, base) != nil {
 		return errBinding
 	}
 	created, err := privateBindingDir(dir)

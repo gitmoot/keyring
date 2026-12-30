@@ -81,10 +81,7 @@ func signedSessionOrder(key string, order Grant, now time.Time, bind func(string
 }
 
 func signedSessionOrderWithSalt(priv *btcec.PrivateKey, eoa [20]byte, order Grant, now time.Time, salt int64, bind func(string) bool) (json.RawMessage, error) {
-	if bind == nil {
-		return nil, errors.New("missing session order binding")
-	}
-	return buildSignedOrder(priv, eoa, order, now, salt, "0", bind)
+	return buildSignedOrder(priv, eoa, order, now, salt, "0", true, bind)
 }
 
 var errDefiniteRefusal = errors.New("evm: session order refused")
@@ -191,7 +188,9 @@ func submitSession(ctx context.Context, client *http.Client, key string, auth se
 		return "", errors.New("evm: failed to encode order request")
 	}
 
-	ts := strconv.FormatInt(now.Unix(), 10)
+	// The order timestamp is committed to its hash. L2 authentication
+	// instead dates the request after the monitor and durable write.
+	ts := strconv.FormatInt(time.Now().Unix(), 10)
 	l2Sig := computeL2HMAC(auth.secret, ts, http.MethodPost, orderPath, bodyBytes)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, clobOrigin+orderPath, bytes.NewReader(bodyBytes))

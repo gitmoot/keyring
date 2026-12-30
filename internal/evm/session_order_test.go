@@ -243,6 +243,7 @@ func TestSubmitSessionWireFormatBuySellAndHMAC(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls int
 			var orderID string
+			var boundAt int64
 			tr := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				calls++
 				if r.Method != http.MethodPost || r.URL.Scheme != "https" || r.URL.Host != "clob.polymarket.com" || r.URL.Path != "/order" || r.URL.RawQuery != "" {
@@ -255,7 +256,12 @@ func TestSubmitSessionWireFormatBuySellAndHMAC(t *testing.T) {
 
 				// Verify L2 HMAC headers under session EOA.
 				mac := hmac.New(sha256.New, secretRaw)
-				mac.Write([]byte("1700000123POST/order"))
+				ts := r.Header.Get("POLY_TIMESTAMP")
+				seconds, err := strconv.ParseInt(ts, 10, 64)
+				if err != nil || boundAt == 0 || seconds < boundAt || seconds > time.Now().Unix() {
+					t.Fatalf("authentication timestamp %q not current after binding", ts)
+				}
+				mac.Write([]byte(ts + "POST/order"))
 				mac.Write(body)
 				wantHMAC := base64.URLEncoding.EncodeToString(mac.Sum(nil))
 				if got := r.Header.Get("POLY_SIGNATURE"); got != wantHMAC {
@@ -264,8 +270,7 @@ func TestSubmitSessionWireFormatBuySellAndHMAC(t *testing.T) {
 				if r.Header.Get("POLY_ADDRESS") != sessionAddr {
 					t.Errorf("POLY_ADDRESS = %q, want session %q", r.Header.Get("POLY_ADDRESS"), sessionAddr)
 				}
-				if r.Header.Get("POLY_TIMESTAMP") != "1700000123" ||
-					r.Header.Get("POLY_API_KEY") != auth.creds.APIKey ||
+				if r.Header.Get("POLY_API_KEY") != auth.creds.APIKey ||
 					r.Header.Get("POLY_PASSPHRASE") != auth.creds.Passphrase {
 					t.Errorf("unexpected L2 headers: %+v", r.Header)
 				}
@@ -346,7 +351,10 @@ func TestSubmitSessionWireFormatBuySellAndHMAC(t *testing.T) {
 				TakerAmount: tc.takerAmount,
 			}
 			// Pass plain http.Client without CheckRedirect to ensure submitSession enforces newHTTPClient.
-			gotID, err := submitSession(context.Background(), &http.Client{Transport: tr}, key, auth, order, now, ValidOrderID)
+			gotID, err := submitSession(context.Background(), &http.Client{Transport: tr}, key, auth, order, now, func(id string) bool {
+				boundAt = time.Now().Unix()
+				return ValidOrderID(id)
+			})
 			if err != nil {
 				t.Fatalf("submitSession failed: %v", err)
 			}

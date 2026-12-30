@@ -190,6 +190,9 @@ func ownerSession(ctx context.Context, fs *flag.FlagSet, args []string, stdin io
 	var expiry int64
 	var reader *evm.Polygon
 	if !revoke {
+		if err := evm.ValidateRelayerKey(relayerKey); err != nil {
+			return err
+		}
 		reader, err = polygon()
 		if err != nil || reader.Verify(ctx, address) != *wallet {
 			return errors.New("Deposit Wallet ownership unknown; authorization refused")

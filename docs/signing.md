@@ -97,6 +97,8 @@ execution, including for latency tests.
   Use an absolute, owner-only (0700) directory on durable local storage,
   not a temporary socket directory. Authorization creates a new directory
   named for the session and refuses to reuse it, even after a crash.
+  If authorization fails after that directory is created, keep it even if
+  empty. Check the delegation and reconcile before starting a fresh worker.
   Addresses must be checksummed. Check the actual outcome, exchange and tick
   independently. Limit is a maximum bid or minimum ask; size is per order.
   Enter the dashboard password, check the exact policy and type the requested
