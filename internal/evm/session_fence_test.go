@@ -1,8 +1,10 @@
 package evm
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -143,6 +145,88 @@ func TestDublinReaderFence(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+func TestDublinTipCatchup(t *testing.T) {
+	v := &inventedVenue{t: t}
+	w := v.worker()
+	tr := w.polygon.client.Transport
+	lag := true
+	w.polygon.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if lag {
+			body, _ := io.ReadAll(r.Body)
+			if bytes.Contains(body, []byte(`"latest"`)) {
+				lag = false
+				body = bytes.Replace(body, []byte(`"latest"`), []byte(`"finalized"`), 1)
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
+		}
+		return tr.RoundTrip(r)
+	})
+	if code, id := w.place(t.Context(), strings.NewReader(requestBody)); code != 200 || id != acceptedID || v.posts != 1 || lag {
+		t.Fatalf("brief tip lag blocked healthy order: %d posts=%d", code, v.posts)
+	}
+}
+
+func TestDublinDelayedReceipt(t *testing.T) {
+	v := &inventedVenue{t: t}
+	w := v.worker()
+	tr := w.client.Transport
+	w.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		resp, err := tr.RoundTrip(r)
+		if r.URL.Path == "/order" && r.Method == "POST" {
+			w.stop()
+			if r.Context().Err() != nil {
+				resp.Body.Close()
+				return nil, r.Context().Err()
+			}
+		}
+		return resp, err
+	})
+	if code, _ := w.place(t.Context(), strings.NewReader(requestBody)); code != 502 || v.posts != 1 {
+		t.Fatal("monitor loss did not fence the order")
+	}
+	for _, q := range []struct{ path, body, want string }{{"recovery", fenceBody, `"status":"open"`}, {"receipt", proofBody, acceptedID}} {
+		r := httptest.NewRequest("POST", "/v1/"+q.path, strings.NewReader(q.body))
+		r.Header.Set("Content-Type", "application/json")
+		out := httptest.NewRecorder()
+		w.ServeHTTP(out, r)
+		if out.Code != 200 || !strings.Contains(out.Body.String(), q.want) {
+			t.Fatalf("lost delayed %s: %d %s", q.path, out.Code, out.Body.String())
+		}
+	}
+}
+
+func TestDublinRecoveryBeforeDispatch(t *testing.T) {
+	v := &inventedVenue{t: t}
+	w := v.worker()
+	if code, _ := w.place(t.Context(), strings.NewReader(requestBody)); code != 200 || !w.ack(t.Context(), strings.NewReader(cancelBody)) {
+		t.Fatal("initial order")
+	}
+	recoverNow := func() *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", "/v1/recovery", strings.NewReader(fenceBody))
+		r.Header.Set("Content-Type", "application/json")
+		out := httptest.NewRecorder()
+		w.ServeHTTP(out, r)
+		return out
+	}
+	tr := w.polygon.client.Transport
+	fenced := false
+	w.polygon.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if !fenced {
+			fenced = true
+			if recoverNow().Code != 502 {
+				t.Fatal("premature recovery")
+			}
+		}
+		return tr.RoundTrip(r)
+	})
+	if code, _ := w.place(t.Context(), strings.NewReader(strings.Replace(requestBody, requestRef, strings.Repeat("2", 32), 1))); code != 502 || v.posts != 1 {
+		t.Fatal("order not fenced")
+	}
+	if out := recoverNow(); out.Code != 200 || !strings.Contains(out.Body.String(), acceptedID) {
+		t.Fatalf("unsent order hid known receipt: %d %s", out.Code, out.Body.String())
 	}
 }
 

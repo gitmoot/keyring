@@ -12,6 +12,8 @@ import (
 	"time"
 )
 
+const readerTimeout = 5 * time.Second
+
 // One response stream per worker lifetime. A nonce names exactly one waiting
 // operation, not a time window or a reusable grant. No maker data crosses it.
 type readerCheck struct {
@@ -49,7 +51,7 @@ func (s *SessionWorker) watch(w http.ResponseWriter, r *http.Request) {
 			var id [16]byte
 			rand.Read(id[:])
 			nonce := hex.EncodeToString(id[:])
-			if rc.SetWriteDeadline(time.Now().Add(refreshInterval)) != nil || json.NewEncoder(w).Encode(nonce) != nil || rc.Flush() != nil || rc.SetWriteDeadline(time.Time{}) != nil {
+			if rc.SetWriteDeadline(time.Now().Add(readerTimeout)) != nil || json.NewEncoder(w).Encode(nonce) != nil || rc.Flush() != nil || rc.SetWriteDeadline(time.Time{}) != nil {
 				return
 			}
 			select {
@@ -79,7 +81,7 @@ func (s *SessionWorker) confirm(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-s.done:
 		case <-r.Context().Done():
-		case <-time.After(refreshInterval):
+		case <-time.After(readerTimeout):
 		}
 	}
 	s.stop()
@@ -87,7 +89,7 @@ func (s *SessionWorker) confirm(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *SessionWorker) readers(ctx context.Context) bool {
-	ctx, cancel := context.WithTimeout(ctx, refreshInterval)
+	ctx, cancel := context.WithTimeout(ctx, readerTimeout)
 	defer cancel()
 	check := readerCheck{ctx, make(chan walletProof, 1)}
 	select {
@@ -119,7 +121,7 @@ func (c *SessionControl) monitor(parent context.Context, p *Polygon) error {
 	req, _ := http.NewRequestWithContext(ctx, "GET", "http://session/watch/"+c.id.ID, nil)
 	stream := *c.client
 	stream.Timeout = 0
-	timer := time.AfterFunc(refreshInterval, cancel)
+	timer := time.AfterFunc(readerTimeout, cancel)
 	resp, err := stream.Do(req)
 	timer.Stop()
 	if err != nil {
@@ -142,8 +144,8 @@ func (c *SessionControl) monitor(parent context.Context, p *Polygon) error {
 			if d.Decode(&nonce) != nil || !validReference(nonce) {
 				return
 			}
-			read, end := context.WithTimeout(ctx, refreshInterval)
-			proof := p.proof(read, c.id.Owner)
+			read, end := context.WithTimeout(ctx, readerTimeout)
+			proof := p.proof(read, c.id.Owner, walletProof{})
 			end()
 			if proof.Wallet != c.id.Wallet {
 				return

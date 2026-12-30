@@ -335,7 +335,7 @@ func TestSubmitSessionWireFormatBuySellAndHMAC(t *testing.T) {
 				TakerAmount: tc.takerAmount,
 			}
 			// Pass plain http.Client without CheckRedirect to ensure submitSession enforces newHTTPClient.
-			gotID, err := submitSession(context.Background(), &http.Client{Transport: tr}, key, auth, order, now, func() bool { return true })
+			gotID, err := submitSession(context.Background(), &http.Client{Transport: tr}, key, auth, order, now)
 			if err != nil {
 				t.Fatalf("submitSession failed: %v", err)
 			}
@@ -391,7 +391,7 @@ func TestSubmitSessionRefusalsRedirectsAndNoSecretEcho(t *testing.T) {
 
 		checkFail := func(name string, ctx context.Context, c *http.Client, k string, a sessionCredentials, o Grant, ts time.Time) {
 			t.Helper()
-			if id, err := submitSession(ctx, c, k, a, o, ts, func() bool { return true }); err == nil || id != "" {
+			if id, err := submitSession(ctx, c, k, a, o, ts); err == nil || id != "" {
 				t.Errorf("%s: got (%q, %v), want error and empty orderID", name, id, err)
 			}
 		}
@@ -436,7 +436,7 @@ func TestSubmitSessionRefusalsRedirectsAndNoSecretEcho(t *testing.T) {
 			calls++
 			return redirectResponse(http.StatusTemporaryRedirect, "https://evil.example/session-order"), nil
 		})}
-		id, err := submitSession(context.Background(), client, key1, baseAuth, validOrder, now, func() bool { return true })
+		id, err := submitSession(context.Background(), client, key1, baseAuth, validOrder, now)
 		if err == nil || id != "" {
 			t.Fatalf("got (%q, %v), want redirect refusal", id, err)
 		}
@@ -454,7 +454,7 @@ func TestSubmitSessionRefusalsRedirectsAndNoSecretEcho(t *testing.T) {
 			calls++
 			return jsonResponse(http.StatusOK, `{"success":false,"errorMsg":"RAW_SESSION_UPSTREAM_ERR","orderID":"0x3333333333333333333333333333333333333333333333333333333333333333"}`), nil
 		})}
-		id, err := submitSession(context.Background(), client, key1, baseAuth, validOrder, now, func() bool { return true })
+		id, err := submitSession(context.Background(), client, key1, baseAuth, validOrder, now)
 		if err == nil || id != "" {
 			t.Fatalf("got (%q, %v), want rejection error", id, err)
 		}
@@ -551,7 +551,7 @@ func TestSubmitSessionRefusalsRedirectsAndNoSecretEcho(t *testing.T) {
 					return jsonResponse(http.StatusOK, `{"success":true,"orderID":"`+reflected+`"}`), nil
 				})}
 
-				id, err := submitSession(context.Background(), client, key1, tc.auth, validOrder, now, func() bool { return true })
+				id, err := submitSession(context.Background(), client, key1, tc.auth, validOrder, now)
 				if err == nil || id != "" {
 					t.Fatalf("submitSession accepted reflected/raw orderID %q (err=%v)", id, err)
 				}

@@ -43,28 +43,29 @@ type receipt struct {
 // One process, one ephemeral key and one immutable authorization. A worker
 // restart invalidates every old reference and requires a new owner decision.
 type SessionWorker struct {
-	id        SessionIdentity
-	key       string
-	client    *http.Client
-	mu        sync.Mutex
-	watching  bool
-	checks    chan readerCheck
-	answers   chan readerAnswer
-	done      chan struct{}
-	renewing  sync.Mutex
-	lease     sessionLease
-	deadline  time.Time
-	auth      sessionCredentials
-	seen      map[string]bool
-	polygon   *Polygon
-	recovery  sync.Mutex
-	accepted  map[string]*acceptedOrder
-	byID      map[string]*acceptedOrder
-	fenced    bool
-	pending   receipt
-	stopped   bool
-	uncertain bool
-	cancel    context.CancelFunc
+	id         SessionIdentity
+	key        string
+	client     *http.Client
+	mu         sync.Mutex
+	watching   bool
+	checks     chan readerCheck
+	answers    chan readerAnswer
+	done       chan struct{}
+	renewing   sync.Mutex
+	lease      sessionLease
+	deadline   time.Time
+	auth       sessionCredentials
+	seen       map[string]bool
+	polygon    *Polygon
+	recovery   sync.Mutex
+	accepted   map[string]*acceptedOrder
+	byID       map[string]*acceptedOrder
+	fenced     bool
+	pending    receipt
+	stopped    bool
+	uncertain  bool
+	cancel     context.CancelFunc
+	dispatched bool
 }
 
 func NewSessionWorker(tr http.RoundTripper, owner, wallet string) (*SessionWorker, error) {
@@ -104,7 +105,9 @@ func (s *SessionWorker) stop() {
 	default:
 		close(s.done)
 	}
-	if s.cancel != nil {
+	// A dispatched POST may still deliver the only exact receipt. Let it
+	// finish within its original deadline, but interrupt preflight now.
+	if s.cancel != nil && !s.dispatched {
 		s.cancel()
 	}
 }
@@ -293,12 +296,18 @@ func (s *SessionWorker) place(ctx context.Context, body io.Reader) (int, string)
 		s.mu.Unlock()
 		return 502, ""
 	}
-	id, err := submitSession(out, s.client, s.key, auth, order, time.Now(), s.dispatchAllowed)
+	client := newHTTPClient(orderTransport{s})
+	id, err := submitSession(out, client, s.key, auth, order, time.Now())
 	// Keep definitive receipts even if monitoring failed during the POST.
 	verified := (err == nil || errors.Is(err, errDefiniteRefusal)) && s.readers(out)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.cancel = nil
+	if !s.dispatched {
+		s.stopped = true
+		return 502, ""
+	}
+	s.dispatched = false
 	if !verified || !s.active(time.Now()) || out.Err() != nil {
 		s.stopped = true
 	}
@@ -331,8 +340,19 @@ func (s *SessionWorker) place(ctx context.Context, body io.Reader) (int, string)
 	return 200, id
 }
 
-func (s *SessionWorker) dispatchAllowed() bool {
+// Linearize dispatch against Stop and recovery after signing, without
+// holding the worker lock during any network operation.
+type orderTransport struct{ worker *SessionWorker }
+
+func (t orderTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	s := t.worker
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.active(time.Now())
+	if req.Context().Err() != nil || !s.active(time.Now()) {
+		s.mu.Unlock()
+		req.Body.Close()
+		return nil, errors.New("session authority expired before dispatch")
+	}
+	s.dispatched = true
+	s.mu.Unlock()
+	return s.client.Transport.RoundTrip(req)
 }
