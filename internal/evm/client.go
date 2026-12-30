@@ -297,6 +297,10 @@ func newHTTPClient(tr http.RoundTripper) *http.Client {
 }
 
 func deriveCredentials(ctx context.Context, client *http.Client, key, addr string, now time.Time) (apiCreds, []byte, string, error) {
+	return credentials(ctx, client, key, addr, now, false)
+}
+
+func credentials(ctx context.Context, client *http.Client, key, addr string, now time.Time, allowCreate bool) (apiCreds, []byte, string, error) {
 	sig, err := authSignature(key, now)
 	if err != nil {
 		return apiCreds{}, nil, "", errors.New("evm: failed to sign auth request")
@@ -313,7 +317,12 @@ func deriveCredentials(ctx context.Context, client *http.Client, key, addr strin
 	req.Header.Set("POLY_NONCE", "0")
 	req.Header.Set("POLY_SIGNATURE", sig)
 
-	respBody, err := doRequest(ctx, client, req, "derive api key", http.StatusOK)
+	var respBody []byte
+	if allowCreate {
+		respBody, err = provisionResponse(ctx, client, req)
+	} else {
+		respBody, err = doRequest(ctx, client, req, "derive api key", http.StatusOK)
+	}
 	if err != nil {
 		return apiCreds{}, nil, "", err
 	}

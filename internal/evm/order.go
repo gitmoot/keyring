@@ -157,6 +157,17 @@ func signedOrder(key string, grant Grant, now time.Time) (json.RawMessage, error
 }
 
 func signedOrderWithSalt(priv *btcec.PrivateKey, eoa [20]byte, grant Grant, now time.Time, salt int64) (json.RawMessage, error) {
+	if now.IsZero() || now.Unix() <= 0 {
+		return nil, errInvalidTime
+	}
+	expSec := now.Add(OrderLifetime).Unix()
+	if expSec <= 0 {
+		return nil, errInvalidTime
+	}
+	return buildSignedOrder(priv, eoa, grant, now, salt, strconv.FormatInt(expSec, 10), false)
+}
+
+func buildSignedOrder(priv *btcec.PrivateKey, eoa [20]byte, grant Grant, now time.Time, salt int64, expiration string, sessionEnvelope bool) (json.RawMessage, error) {
 	if salt <= 0 || salt > maxSafeSalt {
 		return nil, errors.New("salt must be a positive safe JSON integer")
 	}
@@ -175,6 +186,9 @@ func signedOrderWithSalt(priv *btcec.PrivateKey, eoa [20]byte, grant Grant, now 
 		orderAddrCS string
 	)
 	if grant.Deposit == "EOA" {
+		if sessionEnvelope {
+			return nil, errors.New("session orders require a distinct checksummed deposit wallet")
+		}
 		sigType = sigTypeEOA
 		orderAddr = eoa
 		orderAddrCS = checksumAddress(eoa)
@@ -202,16 +216,19 @@ func signedOrderWithSalt(priv *btcec.PrivateKey, eoa [20]byte, grant Grant, now 
 	if err != nil {
 		return nil, err
 	}
-	if grant.MakerAmount < 0 || grant.TakerAmount < 0 {
+	if sessionEnvelope {
+		if grant.MakerAmount <= 0 || grant.TakerAmount <= 0 {
+			return nil, errors.New("order amounts must be positive")
+		}
+	} else if grant.MakerAmount < 0 || grant.TakerAmount < 0 {
 		return nil, errors.New("order amounts must be non-negative")
 	}
 
-	tsMs := now.UnixMilli()
-	if tsMs <= 0 {
+	if now.IsZero() || now.Unix() <= 0 {
 		return nil, errInvalidTime
 	}
-	expSec := now.Add(OrderLifetime).Unix()
-	if expSec <= 0 {
+	tsMs := now.UnixMilli()
+	if tsMs <= 0 {
 		return nil, errInvalidTime
 	}
 
@@ -242,6 +259,9 @@ func signedOrderWithSalt(priv *btcec.PrivateKey, eoa [20]byte, grant Grant, now 
 		wrapped := make([]byte, 0, len(rawSig)+len(suffix))
 		wrapped = append(wrapped, rawSig[:]...)
 		wrapped = append(wrapped, suffix...)
+		if sessionEnvelope {
+			wrapped = wrapSessionSignature(eoa, wrapped)
+		}
 		finalSigHex = "0x" + hex.EncodeToString(wrapped)
 	} else {
 		finalSigHex = "0x" + hex.EncodeToString(rawSig[:])
@@ -257,7 +277,7 @@ func signedOrderWithSalt(priv *btcec.PrivateKey, eoa [20]byte, grant Grant, now 
 		Side:          grant.Side,
 		SignatureType: sigType,
 		Timestamp:     strconv.FormatInt(tsMs, 10),
-		Expiration:    strconv.FormatInt(expSec, 10),
+		Expiration:    expiration,
 		Metadata:      bytes32ZeroHex,
 		Builder:       bytes32ZeroHex,
 		Signature:     finalSigHex,

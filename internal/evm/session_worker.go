@@ -1,0 +1,232 @@
+package evm
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"sync"
+	"time"
+)
+
+const (
+	// The Studio checks the owner-authenticated signer listing outside the
+	// trading path. A disconnected controller cannot keep trading enabled.
+	leaseLife   = 15 * time.Second
+	maxRequests = 65536 // refuse instead of evicting any replay record
+)
+
+type SessionIdentity struct {
+	ID     string `json:"session_id"`
+	Owner  string `json:"owner"`
+	Wallet string `json:"wallet"`
+	Signer string `json:"signer"`
+}
+
+type sessionLease struct {
+	SessionIdentity
+	Policy  SessionPolicy `json:"policy"`
+	Scope   string        `json:"scope"`
+	Expiry  int64         `json:"expiry"`
+	Checked int64         `json:"checked"`
+}
+
+type receipt struct {
+	request string
+	order   string
+}
+
+// One process, one ephemeral key and one immutable authorization. A worker
+// restart invalidates every old reference and requires a new owner decision.
+type SessionWorker struct {
+	id        SessionIdentity
+	key       string
+	client    *http.Client
+	mu        sync.Mutex
+	lease     sessionLease
+	deadline  time.Time
+	auth      sessionCredentials
+	seen      map[string]bool
+	pending   receipt
+	stopped   bool
+	uncertain bool
+	cancel    context.CancelFunc
+}
+
+func NewSessionWorker(tr http.RoundTripper, owner, wallet string) (*SessionWorker, error) {
+	if tr == nil || !ValidAddress(owner) || !ValidAddress(wallet) || owner == wallet {
+		return nil, errors.New("invalid session owner or wallet")
+	}
+	key, err := Generate()
+	if err != nil {
+		return nil, err
+	}
+	signer, err := Address(key)
+	if err != nil || signer == owner || signer == wallet {
+		return nil, errInvalidKey
+	}
+	var id [16]byte
+	rand.Read(id[:])
+	return &SessionWorker{id: SessionIdentity{hex.EncodeToString(id[:]), owner, wallet, signer}, key: key, client: newHTTPClient(tr), seen: make(map[string]bool)}, nil
+}
+
+func (s *SessionWorker) Identity() SessionIdentity { return s.id }
+
+func (s *SessionWorker) stop() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stopped = true
+	if s.cancel != nil {
+		s.cancel()
+	}
+}
+
+// Only reachable on the owner-only control socket. Bind the first lease to
+// the exact keypair, venue, expiry and order policy; never expand it in place.
+func (s *SessionWorker) renew(ctx context.Context, l sessionLease) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	until := time.Unix(l.Checked, 0).Add(leaseLife)
+	if s.stopped || s.uncertain || l.SessionIdentity != s.id || l.Scope != "CLOB" || !l.Policy.Valid() ||
+		l.Checked <= s.lease.Checked || l.Checked > now.Unix() || !now.Before(until) || l.Expiry <= now.Unix() || l.Expiry > now.Add(SessionDuration).Unix() {
+		return false
+	}
+	if s.lease.Checked != 0 && (l.Policy != s.lease.Policy || l.Expiry != s.lease.Expiry) {
+		return false
+	}
+	if len(s.auth.secret) == 0 {
+		// No signer enrollment on startup, discovery or an invalid lease.
+		ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+		defer cancel()
+		auth, err := provision(ctx, s.client, s.key, s.id.Signer, now)
+		if err != nil {
+			return false
+		}
+		s.auth = auth
+	}
+	if expiry := time.Unix(l.Expiry, 0); expiry.Before(until) {
+		until = expiry
+	}
+	s.lease = l
+	// Retain a monotonic deadline as well as the wall-clock expiry.
+	s.deadline = now.Add(until.Sub(now))
+	return s.active(time.Now())
+}
+
+func (s *SessionWorker) active(now time.Time) bool {
+	return !s.stopped && !s.uncertain && now.Before(s.deadline) && now.Unix() >= s.lease.Checked && now.Unix() < s.lease.Expiry && now.Unix() < s.lease.Checked+int64(leaseLife/time.Second)
+}
+
+// Control is served on a different, private socket, never on the maker listener.
+func (s *SessionWorker) Control(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	switch {
+	case r.Method == "GET" && r.RequestURI == "/identity":
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(s.id)
+		return
+	case r.Method == "POST" && r.RequestURI == "/lease":
+		var l sessionLease
+		d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048))
+		d.DisallowUnknownFields()
+		if d.Decode(&l) == nil && d.Decode(new(any)) == io.EOF && s.renew(r.Context(), l) {
+			w.WriteHeader(204)
+			return
+		}
+	case r.Method == "DELETE" && r.RequestURI == "/lease/"+s.id.ID:
+		s.stop()
+		w.WriteHeader(204)
+		return
+	}
+	w.WriteHeader(403)
+}
+
+type makerResult struct {
+	Status  string `json:"status"`
+	OrderID string `json:"order_id,omitempty"`
+	Elapsed int64  `json:"elapsed_us"`
+}
+
+func (s *SessionWorker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	code, id := 403, ""
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method == "POST" && r.Header.Get("Content-Type") == "application/json" && r.Header.Get("Content-Encoding") == "" {
+		switch r.RequestURI {
+		case "/v1/order":
+			code, id = s.place(r.Context(), r.Body)
+		case "/v1/ack":
+			if s.ack(r.Body) {
+				w.WriteHeader(204)
+				return
+			}
+		}
+	}
+	status := "refused"
+	if code == 200 {
+		status = "accepted"
+	} else if code == 502 {
+		status = "uncertain"
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(makerResult{status, id, time.Since(start).Microseconds()})
+}
+
+func (s *SessionWorker) ack(body io.Reader) bool {
+	var id string
+	var got receipt
+	if !makerFields(body, map[string]*string{"session_id": &id, "request_id": &got.request, "order_id": &got.order}) || id != s.id.ID || !ValidOrderID(got.order) {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if got != s.pending || s.uncertain || s.stopped {
+		return false
+	}
+	s.pending = receipt{}
+	return true
+}
+
+func (s *SessionWorker) place(ctx context.Context, body io.Reader) (int, string) {
+	var session, request, exchange, token, side, tick, price, size string
+	if !makerFields(body, map[string]*string{"session_id": &session, "request_id": &request, "exchange": &exchange, "token_id": &token, "side": &side, "tick": &tick, "price": &price, "size": &size, "post_only": nil}) || session != s.id.ID || !validReference(request) {
+		return 403, ""
+	}
+	s.mu.Lock()
+	if s.uncertain || s.seen[request] {
+		s.mu.Unlock()
+		return 502, ""
+	}
+	p := s.lease.Policy
+	maker, taker, ok := p.amounts(price, size)
+	now := time.Now()
+	if ctx.Err() != nil || !s.active(now) || !ok || p.Exchange != exchange || p.TokenID != token || p.Tick != tick || p.Side != side || len(s.seen) >= maxRequests || s.pending.request != "" {
+		s.mu.Unlock()
+		return 403, ""
+	}
+	// Reserve before any exchange I/O. Only a separate, exact receipt ack can
+	// unlock another submission, even when the maker loses the HTTP reply.
+	s.seen[request] = true
+	s.pending = receipt{request: request}
+	out, cancel := context.WithDeadline(ctx, s.deadline)
+	s.cancel = cancel
+	auth := s.auth
+	s.mu.Unlock()
+	defer cancel()
+	order := Grant{Signer: s.id.Signer, Deposit: s.id.Wallet, Exchange: exchange, TokenID: token, Side: side, MakerAmount: maker, TakerAmount: taker}
+	id, err := submitSession(out, s.client, s.key, auth, order, now)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cancel = nil
+	if err != nil {
+		s.uncertain = true
+		return 502, ""
+	}
+	s.pending.order = id
+	return 200, id
+}
