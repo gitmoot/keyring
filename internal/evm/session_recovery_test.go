@@ -105,6 +105,14 @@ func (v *inventedVenue) rpc(r *http.Request) (*http.Response, error) {
 	case "eth_getTransactionReceipt":
 		wallet, _ := parseAddress(v.wallet.address)
 		data := fmt.Sprintf("0x%064x%064x%064x%064x%064x%064x%064x", 0, 23, 820000, 2000000, 10000, 0, 0)
+		switch v.fault {
+		case "rounded buy":
+			data = fmt.Sprintf("0x%064x%064x%064x%064x%064x%064x%064x", 0, 23, 1000000, 2439024, 10000, 0, 0)
+		case "rounded sell":
+			data = fmt.Sprintf("0x%064x%064x%064x%064x%064x%064x%064x", 1, 23, 2421300, 999996, 10000, 0, 0)
+		case "rounded up":
+			data = fmt.Sprintf("0x%064x%064x%064x%064x%064x%064x%064x", 1, 23, 2421300, 999997, 10000, 0, 0)
+		}
 		if v.fault == "fee missing" {
 			data = data[:258]
 		}
@@ -162,6 +170,14 @@ func (v *inventedVenue) clob(r *http.Request) (*http.Response, error) {
 	if v.fault == "different terms" {
 		order = strings.Replace(order, "0.410", "0.420", 1)
 	}
+	switch v.fault {
+	case "deprecated omitted":
+		order = strings.Split(order, `,"associate_trades"`)[0] + "}"
+	case "deprecated empty":
+		order = strings.Replace(order, ids, `[]`, 1)
+	case "invalid":
+		order = strings.Replace(order, `"CANCELED"`, `"INVALID"`, 1)
+	}
 	trade := func(id string, tx int) string {
 		return fmt.Sprintf(`{"id":%q,"trader_side":"MAKER","status":"CONFIRMED","transaction_hash":"0x%064x","maker_orders":[{"order_id":%q,"maker_address":%q,"owner":"invented","asset_id":"23","side":"BUY","price":"0.41","matched_amount":"2"}]}`, id, tx, acceptedID, wallet)
 	}
@@ -188,6 +204,18 @@ func (v *inventedVenue) clob(r *http.Request) (*http.Response, error) {
 		return jsonResponse(200, `{"data":[`+order+`],"next_cursor":"LTE="}`), nil
 	case "GET /data/trades":
 		rows := trade("one", 1) + "," + trade("one", 1)
+		switch v.fault {
+		case "prefixed":
+			rows = strings.ReplaceAll(rows, `"CONFIRMED"`, `"TRADE_STATUS_CONFIRMED"`)
+		case "pending":
+			rows = strings.ReplaceAll(rows, `"CONFIRMED"`, `"TRADE_STATUS_MINED"`)
+		case "failed", "conflicting status":
+			id := "failed"
+			if v.fault == "conflicting status" {
+				id = "one"
+			}
+			rows += "," + strings.Replace(trade(id, 3), `"CONFIRMED"`, `"TRADE_STATUS_FAILED"`, 1)
+		}
 		if v.fault == "conflict" {
 			rows += "," + trade("one", 2)
 		}
@@ -303,6 +331,57 @@ func TestRestrictedRecovery(t *testing.T) {
 				}
 			} else if !strings.Contains(after, `"status":"cancelled"`) || strings.Count(after, `"sharesMicros":2000000`) != 2 || !strings.Contains(after, `"matchedMicros":4000000`) {
 				t.Fatal("late fill lost")
+			}
+		})
+	}
+}
+
+func TestPublishedRecoveryEvidence(t *testing.T) {
+	for _, fault := range []string{"prefixed", "deprecated omitted", "deprecated empty", "failed", "invalid", "pending", "conflicting status"} {
+		t.Run(fault, func(t *testing.T) {
+			v := &inventedVenue{t: t, fault: fault, terminal: fault == "invalid"}
+			w := v.worker()
+			if code, _ := w.place(t.Context(), strings.NewReader(requestBody)); code != 200 {
+				t.Fatal("synthetic acceptance failed")
+			}
+			r := httptest.NewRequest("POST", "/v1/recovery", strings.NewReader(fenceBody))
+			r.Header.Set("Content-Type", "application/json")
+			out := httptest.NewRecorder()
+			w.ServeHTTP(out, r)
+			if fault == "pending" || fault == "conflicting status" {
+				if out.Code != 502 {
+					t.Fatal("unsettled trade reported as final")
+				}
+				return
+			}
+			want, count := "open", 1
+			if v.terminal {
+				want, count = "cancelled", 2
+			}
+			var snap recoverySnapshot
+			if out.Code != 200 || json.Unmarshal(out.Body.Bytes(), &snap) != nil || len(snap.Orders) != 1 || snap.Orders[0].Status != want || len(snap.Orders[0].Fills) != count || snap.Orders[0].Matched != int64(count)*2000000 {
+				t.Fatalf("wrong recovery %d %s", out.Code, out.Body)
+			}
+		})
+	}
+}
+
+func TestSettlementRounding(t *testing.T) {
+	for _, tc := range []struct {
+		name, side, price string
+		shares, quote     int64
+	}{
+		{"rounded buy", "BUY", "0.41", 2439024, 1000000},
+		{"rounded sell", "SELL", "0.413", 2421300, 999996},
+		{"rounded up", "SELL", "0.413", 2421300, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := &inventedVenue{t: t, fault: tc.name}
+			w := v.worker()
+			e := orderEvidence{ID: acceptedID, Terms: passiveTerms{"position", "23", tc.side, tc.price, "5.25", "0.001", true}}
+			f, ok := w.polygon.settlement(t.Context(), w.id.Wallet, &e, match{unrelatedID, tc.shares})
+			if ok != (tc.quote != 0) || f.Quote != tc.quote || ok && (f.Shares != tc.shares || f.Fee != 10000) {
+				t.Fatalf("wrong rounded settlement %+v, accepted=%v", f, ok)
 			}
 		})
 	}

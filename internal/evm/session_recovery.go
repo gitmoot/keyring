@@ -216,12 +216,11 @@ func micros(v string) int64 {
 
 type clobOrder struct {
 	ID, Owner, Side, Price, Status string
-	Token                          string   `json:"asset_id"`
-	Wallet                         string   `json:"maker_address"`
-	Size                           string   `json:"original_size"`
-	Matched                        string   `json:"size_matched"`
-	Kind                           string   `json:"order_type"`
-	Trades                         []string `json:"associate_trades"`
+	Token                          string `json:"asset_id"`
+	Wallet                         string `json:"maker_address"`
+	Size                           string `json:"original_size"`
+	Matched                        string `json:"size_matched"`
+	Kind                           string `json:"order_type"`
 }
 
 func (s *SessionWorker) bound(wallet, owner string) bool {
@@ -236,16 +235,17 @@ func (s *SessionWorker) evidence(o clobOrder, a *acceptedOrder) (orderEvidence, 
 		return orderEvidence{}, false
 	}
 	status := ""
-	switch strings.ToUpper(o.Status) {
-	case "LIVE":
+	venue, _ := normalizeOrderStatus(o.Status)
+	switch venue {
+	case "live":
 		if n < size {
 			status = "open"
 		}
-	case "MATCHED":
+	case "matched":
 		if n == size {
 			status = "filled"
 		}
-	case "CANCELED", "CANCELLED", "CANCELED_MARKET_RESOLVED", "CANCELLED_MARKET_RESOLVED":
+	case "canceled", "canceled_market_resolved", "invalid":
 		if n < size {
 			status = "cancelled"
 		}
@@ -287,13 +287,9 @@ func (s *SessionWorker) snapshot(ctx context.Context) (recoverySnapshot, bool) {
 	}
 	out := recoverySnapshot{s.id.ID, true, true, true, make([]orderEvidence, 0, len(s.byID))}
 	for id, a := range s.byID {
-		var o clobOrder
-		if !s.authenticated(ctx, "GET", orderLookupBase+id, "", nil, &o) {
-			return unknown, false
-		}
-		e, ok := s.evidence(o, a)
+		e, ok := s.lookup(ctx, a)
 		n, live := open[id]
-		if !ok || live != (e.Status == "open") || live && n != e.Matched || !s.reconcile(ctx, &e, o.Trades, trades[id], a.previous) {
+		if !ok || live != (e.Status == "open") || live && n != e.Matched || !s.reconcile(ctx, &e, trades[id], a.previous) {
 			return unknown, false
 		}
 		out.Orders = append(out.Orders, e)

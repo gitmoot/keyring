@@ -32,6 +32,7 @@ type orderTrades map[string]match
 
 func (s *SessionWorker) trades(ctx context.Context) (map[string]orderTrades, bool) {
 	out := make(map[string]orderTrades)
+	states := make(map[string]string)
 	ok := pages(ctx, s, "/data/trades", func(t clobTrade) bool {
 		if s.byID[t.Taker] != nil || t.ID == "" || len(t.ID) > 256 || len(t.Makers) == 0 {
 			return false
@@ -44,7 +45,20 @@ func (s *SessionWorker) trades(ctx context.Context) (map[string]orderTrades, boo
 				}
 				continue
 			}
-			if t.Status != "CONFIRMED" || t.Role != "MAKER" || !ValidOrderID(t.Tx) || !s.bound(m.Wallet, m.Owner) || m.Token != a.terms.Token || m.Side != a.terms.Side || micros(m.Price) != micros(a.terms.Price) {
+			if t.Role != "MAKER" || !s.bound(m.Wallet, m.Owner) || m.Token != a.terms.Token || m.Side != a.terms.Side || micros(m.Price) != micros(a.terms.Price) {
+				return false
+			}
+			status := strings.TrimPrefix(t.Status, "TRADE_STATUS_")
+			if prior, seen := states[t.ID]; seen && prior != status {
+				return false
+			}
+			states[t.ID] = status
+			// A terminal failure did not settle. The confirmed fills alone
+			// must still account for every matched microshare.
+			if status == "FAILED" {
+				continue
+			}
+			if status != "CONFIRMED" || !ValidOrderID(t.Tx) {
 				return false
 			}
 			v := match{t.Tx, micros(m.Shares)}
@@ -63,18 +77,15 @@ func (s *SessionWorker) trades(ctx context.Context) (map[string]orderTrades, boo
 
 // A fee rate is not evidence of an amount. Match each authenticated trade
 // to one canonical, finalized exchange event. Never infer zero fees.
-func (s *SessionWorker) reconcile(ctx context.Context, e *orderEvidence, ids []string, trades orderTrades, previous *orderEvidence) bool {
-	if len(ids) != len(trades) {
-		return false
-	}
+func (s *SessionWorker) reconcile(ctx context.Context, e *orderEvidence, trades orderTrades, previous *orderEvidence) bool {
+	// associate_trades is deprecated and may be empty even after a fill.
+	// Use every authenticated maker match keyed by our accepted order ID.
 	seen := make(map[string]finalFill)
 	var sum int64
-	for _, id := range ids {
-		m, ok := trades[id]
-		if !ok || m.shares > e.Matched-sum {
+	for _, m := range trades {
+		if m.shares > e.Matched-sum {
 			return false
 		}
-		delete(trades, id)
 		f, ok := s.polygon.settlement(ctx, s.id.Wallet, e, m)
 		if !ok || seen[f.ID].Final {
 			return false
@@ -149,8 +160,14 @@ func (p *Polygon) settlement(ctx context.Context, wallet string, e *orderEvidenc
 		if word(0).Cmp(big.NewInt(side)) != 0 || word(1).Cmp(token) != 0 || shares.Cmp(big.NewInt(m.shares)) != 0 || quote.Sign() <= 0 || quote.BitLen() > 53 || fee.BitLen() > 53 {
 			return unknown, false
 		}
-		// Check the exact ratio without overflowing the safe integer range.
-		if new(big.Int).Mul(shares, big.NewInt(micros(e.Terms.Price))).Cmp(new(big.Int).Mul(quote, big.NewInt(1000000))) != 0 {
+		// Exchange._calculateTakingAmount floors the taker amount per fill.
+		// The signed ratio is price/1e6 on SELL and its inverse on BUY.
+		numerator, denominator := micros(e.Terms.Price), int64(1_000_000)
+		if side == 0 {
+			numerator, denominator = denominator, numerator
+		}
+		taking := new(big.Int).Mul(word(2), big.NewInt(numerator))
+		if denominator <= 0 || taking.Quo(taking, big.NewInt(denominator)).Cmp(word(3)) != 0 {
 			return unknown, false
 		}
 		result = finalFill{digestHex([]byte(e.ID + m.tx)), m.shares, quote.Int64(), fee.Int64(), true}

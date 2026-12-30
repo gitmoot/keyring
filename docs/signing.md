@@ -142,7 +142,11 @@ Recovery on the same maker socket (JSON POSTs, no query):
   rechecked open order, once, even when another placement is unresolved.
   A 200 is a refreshed snapshot, **not** proof the order was cancelled.
   Re-read `/v1/recovery` until terminal and reconcile all final fills.
-  Never repeat a withdrawal on uncertainty. A fenced 502 returns
+  Never repeat a withdrawal on uncertainty. Even a rejected withdrawal uses
+  the worker's single attempt. If the order remains open, the worker is
+  unavailable, or chain verification fails, the owner must independently
+  check the exact order at the venue and use its targeted order controls.
+  Do not cancel the whole wallet. A fenced 502 returns
   `{"status":"uncertain","placementsFenced":true}`. A 403 is not a fence.
   Keep unresolved exposure reserved, including after disconnection, expiry
   or worker restart: the worker's receipt history is memory-only. Save the
