@@ -115,6 +115,18 @@ func (f *offlineSession) body(id int) string {
 }
 
 func TestDublinMakerInterop(t *testing.T) {
+	t.Run("recovery permanently fences even without chain proof", func(t *testing.T) {
+		f := syntheticSession(t)
+		f.enable(t)
+		r := httptest.NewRequest("POST", "/v1/recovery", strings.NewReader(fmt.Sprintf(`{"session_id":%q}`, f.worker.id.ID)))
+		r.Header.Set("Content-Type", "application/json")
+		out := httptest.NewRecorder()
+		f.worker.ServeHTTP(out, r)
+		code, _ := f.worker.place(t.Context(), strings.NewReader(f.body(1)))
+		if out.Code != 502 || code != 403 || f.orders.Load() != 0 {
+			t.Fatalf("recovery=%d, placement=%d, submissions=%d", out.Code, code, f.orders.Load())
+		}
+	})
 	f := syntheticSession(t)
 	socket := sessionSocket(t, "orders.sock", f.worker)
 	client := newHTTPClient(&http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {

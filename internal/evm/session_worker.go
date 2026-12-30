@@ -51,6 +51,11 @@ type SessionWorker struct {
 	deadline  time.Time
 	auth      sessionCredentials
 	seen      map[string]bool
+	polygon   *Polygon
+	recovery  sync.Mutex
+	accepted  map[string]*acceptedOrder
+	byID      map[string]*acceptedOrder
+	fenced    bool
 	pending   receipt
 	stopped   bool
 	uncertain bool
@@ -72,6 +77,15 @@ func NewSessionWorker(tr http.RoundTripper, owner, wallet string) (*SessionWorke
 	var id [16]byte
 	rand.Read(id[:])
 	return &SessionWorker{id: SessionIdentity{hex.EncodeToString(id[:]), owner, wallet, signer}, key: key, client: newHTTPClient(tr), seen: make(map[string]bool)}, nil
+}
+
+func NewRecoveryWorker(tr http.RoundTripper, owner, wallet string, polygon *Polygon) (*SessionWorker, error) {
+	s, err := NewSessionWorker(tr, owner, wallet)
+	if err != nil {
+		return nil, err
+	}
+	s.polygon = polygon
+	return s, nil
 }
 
 func (s *SessionWorker) Identity() SessionIdentity { return s.id }
@@ -158,6 +172,9 @@ func (s *SessionWorker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if r.Method == "POST" && r.Header.Get("Content-Type") == "application/json" && r.Header.Get("Content-Encoding") == "" {
 		switch r.RequestURI {
+		case "/v1/recovery", "/v1/receipt", "/v1/cancel":
+			s.recoverSession(w, r)
+			return
 		case "/v1/order":
 			code, id = s.place(r.Context(), r.Body)
 		case "/v1/ack":
@@ -233,6 +250,16 @@ func (s *SessionWorker) place(ctx context.Context, body io.Reader) (int, string)
 		s.uncertain = true
 		return 502, ""
 	}
+	if s.byID[id] != nil {
+		s.uncertain = true
+		return 502, ""
+	}
+	if s.accepted == nil {
+		s.accepted = make(map[string]*acceptedOrder)
+		s.byID = make(map[string]*acceptedOrder)
+	}
+	a := &acceptedOrder{id: id, terms: passiveTerms{exchange, token, side, price, size, tick, true}}
+	s.accepted[request], s.byID[id] = a, a
 	s.pending.order = id
 	return 200, id
 }
