@@ -15,8 +15,9 @@ import (
 const (
 	// The Studio checks the owner-authenticated signer listing outside the
 	// trading path. A disconnected controller cannot keep trading enabled.
-	leaseLife   = 15 * time.Second
-	maxRequests = 65536 // refuse instead of evicting any replay record
+	leaseLife       = 15 * time.Second
+	refreshInterval = leaseLife / 3
+	maxRequests     = 65536 // refuse instead of evicting any replay record
 )
 
 type SessionIdentity struct {
@@ -91,11 +92,11 @@ func (s *SessionWorker) renew(ctx context.Context, l sessionLease) bool {
 	defer s.mu.Unlock()
 	now := time.Now()
 	until := time.Unix(l.Checked, 0).Add(leaseLife)
-	if s.stopped || s.uncertain || l.SessionIdentity != s.id || l.Scope != "CLOB" || !l.Policy.Valid() ||
+	if s.stopped || s.uncertain || l.SessionIdentity != s.id || l.Scope != sessionScopeCLOB || !l.Policy.Valid() ||
 		l.Checked <= s.lease.Checked || l.Checked > now.Unix() || !now.Before(until) || l.Expiry <= now.Unix() || l.Expiry > now.Add(SessionDuration).Unix() {
 		return false
 	}
-	if s.lease.Checked != 0 && (l.Policy != s.lease.Policy || l.Expiry != s.lease.Expiry) {
+	if s.lease.Checked != 0 && (!s.active(now) || l.Policy != s.lease.Policy || l.Expiry != s.lease.Expiry) {
 		return false
 	}
 	if len(s.auth.secret) == 0 {
@@ -209,8 +210,8 @@ func (s *SessionWorker) place(ctx context.Context, body io.Reader) (int, string)
 		s.mu.Unlock()
 		return 403, ""
 	}
-	// Reserve before any exchange I/O. Only a separate, exact receipt ack can
-	// unlock another submission, even when the maker loses the HTTP reply.
+	// Consume the request ID before I/O. Only a definite refusal or a separate
+	// acknowledgement of the exact accepted receipt unlocks another order.
 	s.seen[request] = true
 	s.pending = receipt{request: request}
 	out, cancel := context.WithDeadline(ctx, s.deadline)
@@ -223,6 +224,11 @@ func (s *SessionWorker) place(ctx context.Context, body io.Reader) (int, string)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.cancel = nil
+	if errors.Is(err, errDefiniteRefusal) {
+		// The exchange positively refused this order. The request ID stays spent.
+		s.pending = receipt{}
+		return 403, ""
+	}
 	if err != nil {
 		s.uncertain = true
 		return 502, ""

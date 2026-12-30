@@ -175,6 +175,94 @@ func TestDublinMakerInterop(t *testing.T) {
 	}
 }
 
+func TestDublinRefusals(t *testing.T) {
+	const cross = `{"error":"invalid post-only order: order crosses book"}`
+	const balance = `{"success":false,"errorMsg":"not enough balance / allowance"}`
+	for _, tc := range []struct {
+		status   int
+		body     string
+		definite bool
+	}{
+		{400, cross, true}, {200, balance, true},
+		{502, cross, false}, {200, cross, false},
+		{400, `{"error":"could not process order"}`, false},
+		{400, `{"error":"order 123 is invalid. Duplicated."}`, false},
+		{400, cross + `{}`, false}, {200, balance[:len(balance)-1], false},
+		{200, `{"success":true,"success":false,"errorMsg":"not enough balance / allowance"}`, false},
+		{200, `{"success":false,"success":true,"orderID":"` + syntheticOrderID + `"}`, false},
+		{200, `{"success":false,"errorMsg":"not enough balance / allowance","orderID":"` + syntheticOrderID + `"}`, false},
+		{400, `{"error":"invalid post-only order: order crosses book","status":"matched"}`, false},
+		{400, `{"error":"invalid post-only order: order crosses book","takingAmount":"5"}`, false},
+	} {
+		f := syntheticSession(t)
+		f.enable(t)
+		tr := f.worker.client.Transport
+		calls := 0
+		f.worker.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls++
+			if calls == 1 {
+				return jsonResponse(tc.status, tc.body), nil
+			}
+			return tr.RoundTrip(r)
+		})
+		first, next, attempts := 502, 502, 1
+		if tc.definite {
+			first, next, attempts = 403, 200, 2
+		}
+		for i, want := range []int{first, 502, next} {
+			code, id := f.worker.place(t.Context(), strings.NewReader(f.body(1+i/2)))
+			if code != want || code != 200 && id != "" {
+				t.Fatalf("%d %s: attempt %d got %d want %d", tc.status, tc.body, i, code, want)
+			}
+		}
+		if calls != attempts {
+			t.Fatalf("submitted %d times, want %d", calls, attempts)
+		}
+	}
+}
+
+func TestDublinReadRecovery(t *testing.T) {
+	f := syntheticSession(t)
+	f.owner.pollInterval = time.Millisecond
+	tr := f.owner.client.Transport
+	reads := 0
+	f.owner.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/v1/user/session-signers" {
+			reads++
+			switch reads {
+			case 1:
+				return nil, errors.New("interrupted")
+			case 2:
+				return jsonResponse(429, `{}`), nil
+			case 3:
+				return jsonResponse(502, `{}`), nil
+			case 5:
+				return jsonResponse(403, `{}`), nil
+			}
+		}
+		return tr.RoundTrip(r)
+	})
+	f.enable(t)
+	if code, _ := f.worker.place(t.Context(), strings.NewReader(f.body(1))); code != 200 || reads != 4 {
+		t.Fatalf("after transient failures: status %d reads %d", code, reads)
+	}
+	if err := f.control.refresh(t.Context(), f.owner, f.lease.Policy, f.lease.Expiry); err == nil || reads != 5 {
+		t.Fatal("retried or accepted permanent denial")
+	}
+}
+
+func TestDublinStopWarning(t *testing.T) {
+	f := syntheticSession(t)
+	f.revoked.Store(true)
+	f.control.client.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return jsonResponse(503, `{}`), nil
+	})
+	err := f.control.Maintain(t.Context(), f.owner, f.lease.Policy, f.lease.Expiry)
+	if !errors.Is(err, errSessionSignerAbsent) || !strings.Contains(err.Error(), "local stop unconfirmed") {
+		t.Fatalf("lost monitor failure or warning: %v", err)
+	}
+}
+
 func TestDublinAuthorityBoundaries(t *testing.T) {
 	f := syntheticSession(t)
 	for _, change := range []func(*sessionLease){
@@ -210,10 +298,15 @@ func TestDublinExpiredLease(t *testing.T) {
 	f.enable(t)
 	f.worker.mu.Lock()
 	f.worker.deadline = time.Now().Add(-time.Second)
+	f.worker.lease.Checked -= 16
 	f.worker.mu.Unlock()
 	code, _ := f.worker.place(t.Context(), strings.NewReader(f.body(1)))
 	if code != 403 || f.orders.Load() != 0 {
 		t.Fatal("stale controller could place")
+	}
+	f.lease.Checked = time.Now().Unix()
+	if f.worker.renew(t.Context(), f.lease) {
+		t.Fatal("lapsed lease reactivated")
 	}
 }
 

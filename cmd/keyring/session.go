@@ -48,7 +48,9 @@ func runSession(cmd string, args []string, stdin io.Reader, stdout, stderr io.Wr
 // Fixed HTTPS origins only. Neither host may inherit a debugging proxy, debug
 // HTTP/2 header dumps or credentials from the maker's environment.
 func sessionTransport() *http.Transport {
-	return &http.Transport{ResponseHeaderTimeout: 8 * time.Second, MaxResponseHeaderBytes: 32768, IdleConnTimeout: 60 * time.Second}
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	return &http.Transport{Protocols: protocols, ResponseHeaderTimeout: 8 * time.Second, MaxResponseHeaderBytes: 32768, IdleConnTimeout: 60 * time.Second}
 }
 
 func ownerSession(ctx context.Context, fs *flag.FlagSet, args []string, stdin io.Reader, stdout, stderr io.Writer) error {

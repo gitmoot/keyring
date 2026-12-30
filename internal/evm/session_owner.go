@@ -282,21 +282,7 @@ func (o *SessionOwner) fetchSessionSigners(ctx context.Context, enroll bool) (se
 		return sessionSignersResponse{}, err
 	}
 
-	now := o.currentTime()
-	if now.Unix() <= 0 {
-		return sessionSignersResponse{}, errors.New("evm: timestamp required")
-	}
-	ts := strconv.FormatInt(now.Unix(), 10)
-	l2Sig := computeL2HMAC(sc.secret, ts, http.MethodGet, sessionSignersPath, nil)
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, clobOrigin+sessionSignersPath, nil)
-	if err != nil {
-		return sessionSignersResponse{}, errors.New("evm: failed to build session signers request")
-	}
-	req.Header.Set("Accept", "application/json")
-	setL2Headers(req.Header, o.ownerAddr, ts, l2Sig, sc.creds)
-
-	respBody, err := doRequest(ctx, o.client, req, "list session signers", http.StatusOK)
+	respBody, err := o.statusGET(ctx, clobOrigin+sessionSignersPath, &sc)
 	if err != nil {
 		return sessionSignersResponse{}, err
 	}
@@ -473,6 +459,42 @@ func (o *SessionOwner) submitRelayerChange(
 	return parsed.TransactionID, nil
 }
 
+// Only confirmation GETs are replayable. Refresh L2 authentication on each
+// read. A malformed reply, wrong identity, or permanent failure never retries.
+func (o *SessionOwner) statusGET(ctx context.Context, url string, auth *sessionCredentials) ([]byte, error) {
+	for {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return nil, errors.New("evm: invalid status request")
+		}
+		req.Header.Set("Accept", "application/json")
+		if auth != nil {
+			ts := strconv.FormatInt(o.currentTime().Unix(), 10)
+			sig := computeL2HMAC(auth.secret, ts, http.MethodGet, req.URL.Path, nil)
+			setL2Headers(req.Header, o.ownerAddr, ts, sig, auth.creds)
+		}
+		resp, err := o.client.Do(req)
+		if err == nil {
+			if resp.StatusCode == http.StatusOK {
+				defer resp.Body.Close()
+				return readBoundedBody(resp.Body)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode < 500 {
+				return nil, errors.New("evm: status lookup refused")
+			}
+		}
+		// A caller without a deadline requests a single read, not an
+		// unbounded retry loop. CLI confirmation and renewal are bounded.
+		if _, bounded := ctx.Deadline(); !bounded {
+			return nil, errors.New("evm: status unavailable")
+		}
+		if err := sleepContext(ctx, o.pollInterval); err != nil {
+			return nil, err
+		}
+	}
+}
+
 func (o *SessionOwner) waitRelayerConfirmed(ctx context.Context, txID string) error {
 	urlStr := relayerOrigin + relayerTransactionBase + txID
 	for {
@@ -480,13 +502,7 @@ func (o *SessionOwner) waitRelayerConfirmed(ctx context.Context, txID string) er
 			return fmt.Errorf("evm: relayer transaction confirmation: %w", err)
 		}
 
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, urlStr, nil)
-		if err != nil {
-			return errors.New("evm: failed to build relayer transaction request")
-		}
-		req.Header.Set("Accept", "application/json")
-
-		respBody, err := doRequest(ctx, o.client, req, "relayer transaction status", http.StatusOK)
+		respBody, err := o.statusGET(ctx, urlStr, nil)
 		if err != nil {
 			return err
 		}

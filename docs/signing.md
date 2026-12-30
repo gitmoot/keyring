@@ -102,8 +102,9 @@ at most two fractional digits. Orders are post-only GTC, never auto-canceled.
 `200` returns `status: accepted`, `order_id` (nonzero 32-byte lowercase
 hex with `0x`), and `elapsed_us`. Save the receipt durably, then acknowledge
 exactly `session_id`, `request_id`, `order_id` at `POST /v1/ack` (204 empty).
-No next placement until acknowledgement. `403` means `refused` before
-submission; `502` means `uncertain`, including a replayed request ID. Both
+No next placement until acknowledgement. `403` means `refused` locally or
+definitively rejected by the exchange; no order was placed by this attempt.
+`502` means `uncertain`, including a replayed request ID. Both
 contain only `status` and `elapsed_us`. Stop on uncertainty, lost response,
 failed storage or failed acknowledgement. Never replay. An ambiguous exchange
 result locks the worker. After 65,536 attempts a fresh session is required.

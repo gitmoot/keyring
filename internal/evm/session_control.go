@@ -50,7 +50,7 @@ func (c *SessionControl) refresh(ctx context.Context, o *SessionOwner, p Session
 		return errors.New("invalid session policy or identity")
 	}
 	lease := sessionLease{c.id, p, sessionScopeCLOB, expiry, time.Now().Unix()}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, leaseLife-refreshInterval)
 	defer cancel()
 	if err := o.Verify(ctx, expiry); err != nil {
 		return err
@@ -67,15 +67,20 @@ func (c *SessionControl) refresh(ctx context.Context, o *SessionOwner, p Session
 	return err
 }
 
-// Maintain fails closed on any loss of owner verification, without automatic
-// reactivation or retry. A broken SSH connection also expires at the worker.
-func (c *SessionControl) Maintain(ctx context.Context, o *SessionOwner, p SessionPolicy, expiry int64) error {
-	defer c.Stop()
+// Only a fresh positive listing can extend the lease. A failed read consumes
+// the previous lease's remaining time; no automatic recovery after a lapse.
+func (c *SessionControl) Maintain(ctx context.Context, o *SessionOwner, p SessionPolicy, expiry int64) (err error) {
+	defer func() {
+		if c.Stop() != nil {
+			err = errors.Join(err, errors.New("local stop unconfirmed; last lease may remain usable for up to 15 seconds"))
+		}
+	}()
 	for {
+		start := time.Now()
 		if err := c.refresh(ctx, o, p, expiry); err != nil {
 			return err
 		}
-		if err := sleepContext(ctx, 5*time.Second); err != nil {
+		if err := sleepContext(ctx, time.Until(start.Add(refreshInterval))); err != nil {
 			return err
 		}
 	}

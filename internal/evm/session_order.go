@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -83,6 +84,68 @@ func signedSessionOrderWithSalt(priv *btcec.PrivateKey, eoa [20]byte, order Gran
 	return buildSignedOrder(priv, eoa, order, now, salt, "0", true)
 }
 
+var errDefiniteRefusal = errors.New("evm: session order refused")
+
+// A refusal unlocks the next order, so only accept an exact negative
+// envelope and a known no-placement reason. Extra fields (even an empty
+// order ID), duplicate keys and unknown errors require reconciliation.
+func sessionOrderResult(status int, body []byte) (placeOrderResponse, error) {
+	var result placeOrderResponse
+	unknown := errors.New("evm: unconfirmed session order")
+	if status != http.StatusOK && status != http.StatusCreated && status != http.StatusBadRequest {
+		return result, unknown
+	}
+	d := json.NewDecoder(bytes.NewReader(body))
+	if tok, err := d.Token(); err != nil || tok != json.Delim('{') {
+		return result, unknown
+	}
+	seen := make(map[string]bool)
+	for d.More() {
+		tok, err := d.Token()
+		name, ok := tok.(string)
+		if err != nil || !ok || seen[name] {
+			return result, unknown
+		}
+		seen[name] = true
+		switch name {
+		case "success":
+			err = d.Decode(&result.Success)
+		case "error", "errorMsg":
+			if seen["error"] && seen["errorMsg"] {
+				return result, unknown
+			}
+			err = d.Decode(&result.ErrorMsg)
+		case "orderID":
+			err = d.Decode(&result.OrderID)
+		default:
+			if strings.EqualFold(name, "success") || strings.EqualFold(name, "error") || strings.EqualFold(name, "errorMsg") || strings.EqualFold(name, "orderID") {
+				return result, unknown
+			}
+			var extra json.RawMessage
+			err = d.Decode(&extra)
+		}
+		if err != nil {
+			return result, unknown
+		}
+	}
+	if tok, err := d.Token(); err != nil || tok != json.Delim('}') || d.Decode(new(any)) != io.EOF {
+		return result, unknown
+	}
+	if status != http.StatusBadRequest && result.Success != nil && *result.Success && result.ErrorMsg == "" && !seen["error"] {
+		return result, nil
+	}
+	if status == http.StatusBadRequest && len(seen) == 1 && seen["error"] ||
+		status == http.StatusOK && len(seen) == 2 && seen["errorMsg"] && result.Success != nil && !*result.Success {
+		switch result.ErrorMsg {
+		case "invalid post-only order: order crosses book", "not enough balance / allowance",
+			"account is frozen", "account is paused", "account is not registered",
+			"open order limit reached", "invalid expiration":
+			return result, errDefiniteRefusal
+		}
+	}
+	return result, unknown
+}
+
 // submitSession signs order under the session EOA key with a Deposit Wallet
 // POLY_1271 + ERC-6492 session envelope, submits POST /order as a fixed
 // post-only GTC order (deferExec=false, expiration="0") authenticated with
@@ -135,17 +198,18 @@ func submitSession(ctx context.Context, client *http.Client, key string, auth se
 	httpClient := newHTTPClient(client.Transport)
 	httpClient.Timeout = client.Timeout
 
-	respBody, err := doRequest(ctx, httpClient, req, "place order", http.StatusOK, http.StatusCreated)
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return "", errors.New("evm: session order unconfirmed")
+	}
+	defer resp.Body.Close()
+	respBody, err := readBoundedBody(resp.Body)
 	if err != nil {
 		return "", err
 	}
-
-	var parsed placeOrderResponse
-	if err := decodeSingleJSONObject(respBody, &parsed); err != nil {
-		return "", errors.New("evm: invalid order response")
-	}
-	if parsed.Success == nil || !*parsed.Success || parsed.ErrorMsg != "" {
-		return "", errors.New("evm: order rejected")
+	parsed, err := sessionOrderResult(resp.StatusCode, respBody)
+	if err != nil {
+		return "", err
 	}
 	if !ValidOrderID(parsed.OrderID) {
 		return "", errors.New("evm: invalid order ID in response")

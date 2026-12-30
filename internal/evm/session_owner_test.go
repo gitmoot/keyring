@@ -470,6 +470,9 @@ func TestSessionOwnerChangeAuthorizeWireAndSignature(t *testing.T) {
 			case r.Method == http.MethodGet && r.URL.Path == "/v1/account/transactions/"+txID:
 				txPollCalls++
 				if txPollCalls == 1 {
+					return jsonResponse(http.StatusBadGateway, `{}`), nil
+				}
+				if txPollCalls == 2 {
 					return jsonResponse(http.StatusOK, fmt.Sprintf(`{"transaction_id":%q,"transaction_hash":"0xabc","state":"STATE_MINED","error_msg":null}`, txID)), nil
 				}
 				return jsonResponse(http.StatusOK, fmt.Sprintf(`{"transaction_id":%q,"transaction_hash":"0xabc","state":"STATE_CONFIRMED","error_msg":null}`, txID)), nil
@@ -491,11 +494,13 @@ func TestSessionOwnerChangeAuthorizeWireAndSignature(t *testing.T) {
 	owner.now = func() time.Time { return baseTime }
 	owner.pollInterval = time.Millisecond
 
-	if err := owner.Change(context.Background(), relayerKey, false, expiry); err != nil {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if err := owner.Change(ctx, relayerKey, false, expiry); err != nil {
 		t.Fatalf("Change(authorize) failed: %v", err)
 	}
-	if deriveCalls != 1 || paramsCalls != 1 || postCalls != 1 || txPollCalls != 2 || listCalls != 3 {
-		t.Fatalf("call counts derive=%d params=%d post=%d txPoll=%d list=%d, want 1,1,1,2,3",
+	if deriveCalls != 1 || paramsCalls != 1 || postCalls != 1 || txPollCalls != 3 || listCalls != 3 {
+		t.Fatalf("call counts derive=%d params=%d post=%d txPoll=%d list=%d, want 1,1,1,3,3",
 			deriveCalls, paramsCalls, postCalls, txPollCalls, listCalls)
 	}
 }
@@ -728,10 +733,13 @@ func TestSessionOwnerChangeRevokeFlowAndFailClosed(t *testing.T) {
 				case "/v1/user/session-signers":
 					listCalls++
 					if listCalls == 1 {
-						// Still visible on first poll -> keep polling.
+						return jsonResponse(http.StatusTooManyRequests, `{}`), nil
+					}
+					if listCalls == 2 {
+						// Still visible after recovery -> keep polling.
 						return jsonResponse(http.StatusOK, fmt.Sprintf(`{"wallet":%q,"signers":[{"address":%q,"scopes":["CLOB"],"valid_until":%d}]}`, walletAddr, signerAddr, baseTime.Unix()+1000)), nil
 					}
-					// Absent on second poll (explicit empty array).
+					// Absent on final poll (explicit empty array).
 					return jsonResponse(http.StatusOK, fmt.Sprintf(`{"wallet":%q,"signers":[]}`, walletAddr)), nil
 				default:
 					t.Fatalf("unexpected CLOB path: %s", r.URL.Path)
@@ -804,11 +812,13 @@ func TestSessionOwnerChangeRevokeFlowAndFailClosed(t *testing.T) {
 		owner.now = func() time.Time { return baseTime }
 		owner.pollInterval = time.Millisecond
 
-		if err := owner.Change(context.Background(), relayerKey, true, 0); err != nil {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		if err := owner.Change(ctx, relayerKey, true, 0); err != nil {
 			t.Fatalf("Change(revoke) failed: %v", err)
 		}
-		if deriveCalls != 1 || listCalls != 2 || txPollCalls != 2 {
-			t.Fatalf("counts derive=%d list=%d txPoll=%d, want 1,2,2", deriveCalls, listCalls, txPollCalls)
+		if deriveCalls != 1 || listCalls != 3 || txPollCalls != 2 {
+			t.Fatalf("counts derive=%d list=%d txPoll=%d, want 1,3,2", deriveCalls, listCalls, txPollCalls)
 		}
 	})
 
