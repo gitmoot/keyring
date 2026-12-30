@@ -123,7 +123,11 @@ func TestSessionOrderEnvelopeAllThreeExchangesAgainstFixtures(t *testing.T) {
 				MakerAmount: 1_000_000,
 				TakerAmount: 5_000_000,
 			}
-			raw, err := signedSessionOrderWithSalt(priv, eoa, order, now, 12345)
+			var candidate string
+			raw, err := signedSessionOrderWithSalt(priv, eoa, order, now, 12345, func(id string) bool {
+				candidate = id
+				return true
+			})
 			if err != nil {
 				t.Fatalf("signedSessionOrderWithSalt: %v", err)
 			}
@@ -149,6 +153,12 @@ func TestSessionOrderEnvelopeAllThreeExchangesAgainstFixtures(t *testing.T) {
 			}
 			if len(innerDepositSig) != 65+len(wantSuffixBytes) {
 				t.Fatalf("inner Deposit Wallet sig len = %d, want %d", len(innerDepositSig), 65+len(wantSuffixBytes))
+			}
+			// Exchange.hashOrder: EIP-191 prefix, exchange domain and
+			// unwrapped Order struct hash from the independent SDK vector.
+			wantID := digestHex(append([]byte{0x19, 1}, wantSuffixBytes[:64]...))
+			if candidate != wantID || candidate == tc.wantDigest {
+				t.Fatalf("exchange hash %q, want %q", candidate, wantID)
 			}
 			if !bytes.Equal(innerDepositSig[65:], wantSuffixBytes) {
 				t.Fatalf("wrapperSuffix = %x, want %x", innerDepositSig[65:], wantSuffixBytes)
@@ -182,7 +192,6 @@ func TestSubmitSessionWireFormatBuySellAndHMAC(t *testing.T) {
 	const (
 		deposit  = "0x2222222222222222222222222222222222222222"
 		tokenStr = "1234567890123456789012345678901234567890123456789012345678901234567"
-		orderID  = "0x4444444444444444444444444444444444444444444444444444444444444444"
 	)
 	now := time.Unix(1700000123, 456_000_000).UTC()
 	secretRaw := make([]byte, 32)
@@ -233,6 +242,7 @@ func TestSubmitSessionWireFormatBuySellAndHMAC(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls int
+			var orderID string
 			tr := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				calls++
 				if r.Method != http.MethodPost || r.URL.Scheme != "https" || r.URL.Host != "clob.polymarket.com" || r.URL.Path != "/order" || r.URL.RawQuery != "" {
@@ -322,6 +332,7 @@ func TestSubmitSessionWireFormatBuySellAndHMAC(t *testing.T) {
 					t.Fatalf("recovered %s, want %s", recovered, sessionAddr)
 				}
 
+				orderID = digestHex(append([]byte{0x19, 1}, innerDepositSig[65:129]...))
 				return jsonResponse(http.StatusOK, `{"success":true,"errorMsg":"","orderID":"`+orderID+`"}`), nil
 			})
 
@@ -335,7 +346,7 @@ func TestSubmitSessionWireFormatBuySellAndHMAC(t *testing.T) {
 				TakerAmount: tc.takerAmount,
 			}
 			// Pass plain http.Client without CheckRedirect to ensure submitSession enforces newHTTPClient.
-			gotID, err := submitSession(context.Background(), &http.Client{Transport: tr}, key, auth, order, now)
+			gotID, err := submitSession(context.Background(), &http.Client{Transport: tr}, key, auth, order, now, ValidOrderID)
 			if err != nil {
 				t.Fatalf("submitSession failed: %v", err)
 			}
@@ -391,7 +402,7 @@ func TestSubmitSessionRefusalsRedirectsAndNoSecretEcho(t *testing.T) {
 
 		checkFail := func(name string, ctx context.Context, c *http.Client, k string, a sessionCredentials, o Grant, ts time.Time) {
 			t.Helper()
-			if id, err := submitSession(ctx, c, k, a, o, ts); err == nil || id != "" {
+			if id, err := submitSession(ctx, c, k, a, o, ts, ValidOrderID); err == nil || id != "" {
 				t.Errorf("%s: got (%q, %v), want error and empty orderID", name, id, err)
 			}
 		}
@@ -436,7 +447,7 @@ func TestSubmitSessionRefusalsRedirectsAndNoSecretEcho(t *testing.T) {
 			calls++
 			return redirectResponse(http.StatusTemporaryRedirect, "https://evil.example/session-order"), nil
 		})}
-		id, err := submitSession(context.Background(), client, key1, baseAuth, validOrder, now)
+		id, err := submitSession(context.Background(), client, key1, baseAuth, validOrder, now, ValidOrderID)
 		if err == nil || id != "" {
 			t.Fatalf("got (%q, %v), want redirect refusal", id, err)
 		}
@@ -454,7 +465,7 @@ func TestSubmitSessionRefusalsRedirectsAndNoSecretEcho(t *testing.T) {
 			calls++
 			return jsonResponse(http.StatusOK, `{"success":false,"errorMsg":"RAW_SESSION_UPSTREAM_ERR","orderID":"0x3333333333333333333333333333333333333333333333333333333333333333"}`), nil
 		})}
-		id, err := submitSession(context.Background(), client, key1, baseAuth, validOrder, now)
+		id, err := submitSession(context.Background(), client, key1, baseAuth, validOrder, now, ValidOrderID)
 		if err == nil || id != "" {
 			t.Fatalf("got (%q, %v), want rejection error", id, err)
 		}
@@ -551,7 +562,7 @@ func TestSubmitSessionRefusalsRedirectsAndNoSecretEcho(t *testing.T) {
 					return jsonResponse(http.StatusOK, `{"success":true,"orderID":"`+reflected+`"}`), nil
 				})}
 
-				id, err := submitSession(context.Background(), client, key1, tc.auth, validOrder, now)
+				id, err := submitSession(context.Background(), client, key1, tc.auth, validOrder, now, ValidOrderID)
 				if err == nil || id != "" {
 					t.Fatalf("submitSession accepted reflected/raw orderID %q (err=%v)", id, err)
 				}

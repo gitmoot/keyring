@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -32,6 +33,8 @@ func sessionSocket(t *testing.T, name string, h http.Handler) string {
 }
 
 type offlineSession struct {
+	bindings        string
+	orderID         atomic.Pointer[string]
 	worker          *SessionWorker
 	owner           *SessionOwner
 	control         *SessionControl
@@ -40,6 +43,25 @@ type offlineSession struct {
 	fail, revoked   atomic.Bool
 	readers         [2]atomic.Pointer[string]
 	ownerReader     *Polygon
+}
+
+func fixtureBindings(t *testing.T, c *SessionControl) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.PrepareBindings(dir); err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Join(dir, c.id.ID)
+}
+
+func fixtureOrderID(t *testing.T, signer string, o wireOrder) string {
+	t.Helper()
+	addr, _ := parseAddress(signer)
+	inner := unwrapSessionEnvelope(t, o.Signature, addr)
+	return digestHex(append([]byte{0x19, 1}, inner[65:129]...))
 }
 
 func syntheticSession(t *testing.T) *offlineSession {
@@ -100,7 +122,9 @@ func syntheticSession(t *testing.T) *offlineSession {
 			if json.NewDecoder(r.Body).Decode(&payload) != nil || a != f.worker.id.Signer || payload.Owner != "session" || payload.Order.Maker != wallet || payload.Order.MakerAmount != "1000000" || payload.Order.TakerAmount != "5000000" {
 				break
 			}
-			return jsonResponse(200, `{"success":true,"orderID":"`+syntheticOrderID+`"}`), nil
+			id := fixtureOrderID(t, a, payload.Order)
+			f.orderID.Store(&id)
+			return jsonResponse(200, `{"success":true,"orderID":"`+id+`"}`), nil
 		}
 		return nil, errors.New("unexpected synthetic request")
 	})
@@ -119,12 +143,13 @@ func syntheticSession(t *testing.T) *offlineSession {
 	if err != nil {
 		t.Fatal(err)
 	}
+	f.bindings = fixtureBindings(t, f.control)
 	return f
 }
 
 func (f *offlineSession) enable(t *testing.T) {
 	t.Helper()
-	if err := f.control.monitor(t.Context(), f.ownerReader); err != nil {
+	if err := f.control.monitor(t.Context(), f.ownerReader, f.lease.Policy); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.control.refresh(t.Context(), f.owner, f.lease.Policy, f.lease.Expiry); err != nil {
@@ -134,6 +159,103 @@ func (f *offlineSession) enable(t *testing.T) {
 
 func (f *offlineSession) body(id int) string {
 	return fmt.Sprintf(`{"session_id":%q,"request_id":"%032x","exchange":"position","token_id":"123","side":"BUY","post_only":true,"size":"5","price":"0.2","tick":"0.01"}`, f.worker.id.ID, id)
+}
+
+func TestDublinDurableIntent(t *testing.T) {
+	f := syntheticSession(t)
+	f.enable(t)
+	tr := f.worker.client.Transport
+	path := filepath.Join(f.bindings, "00000000000000000000000000000001.json")
+	var stored []byte
+	f.worker.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		// The exchange can receive and lose the reply to this order.
+		// Open by name before accepting even one byte of the request.
+		var err error
+		stored, err = os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := tr.RoundTrip(r)
+		if err != nil {
+			return nil, err
+		}
+		resp.Body.Close()
+		return nil, errors.New("lost after acceptance")
+	})
+	for _, n := range []int{1, 1, 2} {
+		if code, id := f.worker.place(t.Context(), strings.NewReader(f.body(n))); code != 502 || id != "" {
+			t.Fatalf("unknown result became refundable or accepted: %d %q", code, id)
+		}
+	}
+	f.worker.stop()
+	if f.orders.Load() != 1 {
+		t.Fatal("resubmitted after lost response")
+	}
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
+		t.Fatal("missing or exposed owner record")
+	}
+	// Exact allowlist: no credential, signature, salt or raw submission.
+	want, _ := json.Marshal(orderBinding{f.worker.id, "00000000000000000000000000000001", *f.orderID.Load(),
+		passiveTerms{"position", "123", "BUY", "0.2", "5", "0.01", true}, 1000000, 5000000})
+	if string(stored) != string(want) {
+		t.Fatal("wrong durable identity, terms or order hash")
+	}
+	restart := SessionControl{id: f.worker.id}
+	if restart.PrepareBindings(filepath.Dir(f.bindings)) == nil {
+		t.Fatal("reopened a possibly dispatched session")
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != string(want) {
+		t.Fatal("lost pre-dispatch record after restart")
+	}
+}
+
+func TestDublinBindingUnavailable(t *testing.T) {
+	for _, fault := range []string{"torn", "missing", "insecure", "late"} {
+		t.Run(fault, func(t *testing.T) {
+			f := syntheticSession(t)
+			path := filepath.Join(f.bindings, "00000000000000000000000000000001.json")
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var err error
+			switch fault {
+			case "torn":
+				err = os.WriteFile(path, []byte("{"), 0600)
+			case "missing":
+				err = os.Remove(f.bindings)
+			case "insecure":
+				err = os.Chmod(f.bindings, 0755)
+			case "late":
+				save := f.control.record
+				f.control.record = func(b orderBinding) error {
+					// The original request expires while the owner is writing.
+					cancel()
+					return save(b)
+				}
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.enable(t)
+			if code, _ := f.worker.place(ctx, strings.NewReader(f.body(1))); code != 502 {
+				t.Fatalf("unsafe write result: %d", code)
+			}
+			if code, _ := f.worker.place(t.Context(), strings.NewReader(f.body(2))); code != 502 || f.orders.Load() != 0 {
+				t.Fatal("new submission after binding failure")
+			}
+			if fault == "late" {
+				<-f.control.done
+				if _, err := os.Stat(path); err != nil {
+					t.Fatal("late record did not survive")
+				}
+			}
+			if fault == "torn" {
+				if data, err := os.ReadFile(path); err != nil || string(data) != "{" {
+					t.Fatal("overwrote a crash remnant")
+				}
+			}
+		})
+	}
 }
 
 func TestDublinMakerInterop(t *testing.T) {
@@ -182,7 +304,7 @@ func TestDublinMakerInterop(t *testing.T) {
 			t.Fatalf("wrong receipt for %d", want)
 		}
 		if want == 200 {
-			if len(result) != 3 || result["order_id"] != syntheticOrderID {
+			if len(result) != 3 || result["order_id"] != *f.orderID.Load() {
 				t.Fatal("wrong acceptance")
 			}
 		} else if len(result) != 2 {
@@ -197,8 +319,8 @@ func TestDublinMakerInterop(t *testing.T) {
 	post("order", f.body(1), 200)
 	post("order", f.body(1), 502)
 	post("order", f.body(2), 403)
-	ack := fmt.Sprintf(`{"session_id":%q,"request_id":"%032x","order_id":%q}`, f.worker.id.ID, 1, syntheticOrderID)
-	post("ack", strings.Replace(ack, "0xdd", "0xde", 1), 403)
+	ack := fmt.Sprintf(`{"session_id":%q,"request_id":"%032x","order_id":%q}`, f.worker.id.ID, 1, *f.orderID.Load())
+	post("ack", strings.Replace(ack, *f.orderID.Load(), unrelatedID, 1), 403)
 	post("order", f.body(2), 403)
 	post("ack", ack, 204)
 	post("order", f.body(1), 502)

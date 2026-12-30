@@ -30,6 +30,7 @@ func TestRestingReaderLoss(t *testing.T) {
 				return raw
 			}
 			post("order", requestBody, 200)
+			cancelBody := strings.Replace(cancelBody, acceptedID, v.orderID, 1)
 			post("ack", cancelBody, 204)
 			v.fault = fault
 			post("order", strings.Replace(requestBody, requestRef, strings.Repeat("2", 32), 1), 502)
@@ -105,7 +106,7 @@ func TestDublinReaderFence(t *testing.T) {
 							t.Fatal("missing acceptance")
 						}
 						breakReaders()
-						ack := fmt.Sprintf(`{"session_id":%q,"request_id":"%032x","order_id":%q}`, f.worker.id.ID, 1, syntheticOrderID)
+						ack := fmt.Sprintf(`{"session_id":%q,"request_id":"%032x","order_id":%q}`, f.worker.id.ID, 1, *f.orderID.Load())
 						if f.worker.ack(t.Context(), strings.NewReader(ack)) {
 							t.Fatal("returned maker to ready")
 						}
@@ -137,7 +138,7 @@ func TestDublinReaderFence(t *testing.T) {
 							r.Header.Set("Content-Type", "application/json")
 							out := httptest.NewRecorder()
 							f.worker.ServeHTTP(out, r)
-							if path == "receipt" && (out.Code != 200 || !strings.Contains(out.Body.String(), syntheticOrderID)) {
+							if path == "receipt" && (out.Code != 200 || !strings.Contains(out.Body.String(), *f.orderID.Load())) {
 								t.Fatal("lost exact receipt on reader failure")
 							}
 						}
@@ -164,7 +165,7 @@ func TestDublinTipCatchup(t *testing.T) {
 		}
 		return tr.RoundTrip(r)
 	})
-	if code, id := w.place(t.Context(), strings.NewReader(requestBody)); code != 200 || id != acceptedID || v.posts != 1 || lag {
+	if code, id := w.place(t.Context(), strings.NewReader(requestBody)); code != 200 || id != v.orderID || v.posts != 1 || lag {
 		t.Fatalf("brief tip lag blocked healthy order: %d posts=%d", code, v.posts)
 	}
 }
@@ -187,7 +188,7 @@ func TestDublinDelayedReceipt(t *testing.T) {
 	if code, _ := w.place(t.Context(), strings.NewReader(requestBody)); code != 502 || v.posts != 1 {
 		t.Fatal("monitor loss did not fence the order")
 	}
-	for _, q := range []struct{ path, body, want string }{{"recovery", fenceBody, `"status":"open"`}, {"receipt", proofBody, acceptedID}} {
+	for _, q := range []struct{ path, body, want string }{{"recovery", fenceBody, `"status":"open"`}, {"receipt", proofBody, v.orderID}} {
 		r := httptest.NewRequest("POST", "/v1/"+q.path, strings.NewReader(q.body))
 		r.Header.Set("Content-Type", "application/json")
 		out := httptest.NewRecorder()
@@ -201,7 +202,7 @@ func TestDublinDelayedReceipt(t *testing.T) {
 func TestDublinRecoveryBeforeDispatch(t *testing.T) {
 	v := &inventedVenue{t: t}
 	w := v.worker()
-	if code, _ := w.place(t.Context(), strings.NewReader(requestBody)); code != 200 || !w.ack(t.Context(), strings.NewReader(cancelBody)) {
+	if code, _ := w.place(t.Context(), strings.NewReader(requestBody)); code != 200 || !w.ack(t.Context(), strings.NewReader(strings.Replace(cancelBody, acceptedID, v.orderID, 1))) {
 		t.Fatal("initial order")
 	}
 	recoverNow := func() *httptest.ResponseRecorder {
@@ -225,7 +226,7 @@ func TestDublinRecoveryBeforeDispatch(t *testing.T) {
 	if code, _ := w.place(t.Context(), strings.NewReader(strings.Replace(requestBody, requestRef, strings.Repeat("2", 32), 1))); code != 502 || v.posts != 1 {
 		t.Fatal("order not fenced")
 	}
-	if out := recoverNow(); out.Code != 200 || !strings.Contains(out.Body.String(), acceptedID) {
+	if out := recoverNow(); out.Code != 200 || !strings.Contains(out.Body.String(), v.orderID) {
 		t.Fatalf("unsent order hid known receipt: %d %s", out.Code, out.Body.String())
 	}
 }
@@ -236,7 +237,7 @@ func TestDublinStopDuringEvidence(t *testing.T) {
 			f := syntheticSession(t)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			if f.control.monitor(ctx, f.ownerReader) != nil || f.control.refresh(ctx, f.owner, f.lease.Policy, f.lease.Expiry) != nil {
+			if f.control.monitor(ctx, f.ownerReader, f.lease.Policy) != nil || f.control.refresh(ctx, f.owner, f.lease.Policy, f.lease.Expiry) != nil {
 				t.Fatal("startup")
 			}
 			started := make(chan struct{})
@@ -284,7 +285,7 @@ func TestDublinStopDuringEvidence(t *testing.T) {
 			case <-time.After(time.Second):
 				t.Fatal("reader check blocked stop")
 			}
-			if f.control.monitor(t.Context(), f.ownerReader) == nil {
+			if f.control.monitor(t.Context(), f.ownerReader, f.lease.Policy) == nil {
 				t.Fatal("monitor reconnected")
 			}
 		})

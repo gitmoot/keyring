@@ -88,6 +88,7 @@ func ownerSession(ctx context.Context, fs *flag.FlagSet, args []string, stdin io
 	wallet := fs.String("wallet", "", "existing Polygon Deposit Wallet")
 	signer := fs.String("signer", "", "independently verified Dublin session address")
 	socket := fs.String("control", "", "private SSH-forwarded control socket (required for authorize, optional for revoke)")
+	bindings := fs.String("bindings", "", "private durable owner directory for pre-dispatch records (authorize only)")
 	var p evm.SessionPolicy
 	fs.StringVar(&p.Exchange, "exchange", "", "position, standard or neg-risk")
 	fs.StringVar(&p.TokenID, "token", "", "outcome token ID")
@@ -100,6 +101,9 @@ func ownerSession(ctx context.Context, fs *flag.FlagSet, args []string, stdin io
 	}
 	revoke := *action == "revoke"
 	recovery := *action == "inspect" || *action == "withdraw"
+	if (*action == "authorize") != (*bindings != "") {
+		return errors.New("specify --bindings only for authorize; required before delegation")
+	}
 	if !revoke && !recovery && (*action != "authorize" || !p.Valid() || *socket == "") || (revoke || recovery) && p != (evm.SessionPolicy{}) || recovery && *socket != "" || *config == "" || *path == "" || *service == "" {
 		return errors.New("specify authorize with policy and control, revoke without policy, or inspect/withdraw without policy or control")
 	}
@@ -189,6 +193,9 @@ func ownerSession(ctx context.Context, fs *flag.FlagSet, args []string, stdin io
 		reader, err = polygon()
 		if err != nil || reader.Verify(ctx, address) != *wallet {
 			return errors.New("Deposit Wallet ownership unknown; authorization refused")
+		}
+		if err := control.PrepareBindings(*bindings); err != nil {
+			return err
 		}
 		expiry = time.Now().Add(evm.SessionDuration).Unix()
 	}

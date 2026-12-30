@@ -32,6 +32,7 @@ type inventedVenue struct {
 	timestamp      int64
 	fault          string
 	posts, deletes int
+	orderID        string
 	terminal       bool
 }
 
@@ -155,7 +156,7 @@ func (v *inventedVenue) answer(q fixtureRead) string {
 		if v.fault == "fee missing" {
 			data = data[:258]
 		}
-		event := map[string]any{"address": polygonExchanges["position"].contract, "topics": []string{filledTopic, acceptedID, addressWord(wallet), addressWord(owner)}, "data": data}
+		event := map[string]any{"address": polygonExchanges["position"].contract, "topics": []string{filledTopic, v.orderID, addressWord(wallet), addressWord(owner)}, "data": data}
 		block := "0x10"
 		if v.fault == "unfinalized" {
 			block = "0x30"
@@ -194,6 +195,19 @@ func (v *inventedVenue) clob(r *http.Request) (*http.Response, error) {
 	if r.URL.Host != "clob.polymarket.com" || r.URL.Scheme != "https" || r.Header.Get("POLY_API_KEY") != "invented" || r.Header.Get("POLY_ADDRESS") == "" || r.Header.Get("POLY_SIGNATURE") != computeL2HMAC([]byte("four"), ts, r.Method, r.URL.Path, body) {
 		v.t.Fatal("unauthenticated or misrouted recovery")
 	}
+	if r.Method == "POST" && r.URL.Path == "/order" {
+		v.posts++
+		if v.posts > 1 || v.fault == "lost" {
+			return nil, errors.New("private transport error")
+		}
+		var payload struct{ Order wireOrder }
+		if json.Unmarshal(body, &payload) != nil {
+			v.t.Fatal("invalid synthetic order")
+		}
+		v.orderID = fixtureOrderID(v.t, r.Header.Get("POLY_ADDRESS"), payload.Order)
+		return jsonResponse(200, `{"success":true,"orderID":"`+v.orderID+`"}`), nil
+	}
+	acceptedID := v.orderID
 	status, matched, ids := "LIVE", "2.0", `["one"]`
 	if v.terminal {
 		status, matched, ids = "CANCELED", "4", `["one","two"]`
@@ -227,12 +241,6 @@ func (v *inventedVenue) clob(r *http.Request) (*http.Response, error) {
 		return fmt.Sprintf(`{"id":%q,"trader_side":"MAKER","status":"CONFIRMED","transaction_hash":"0x%064x","maker_orders":[{"order_id":%q,"maker_address":%q,"owner":"invented","asset_id":"23","side":"BUY","price":"0.41","matched_amount":"2"}]}`, id, tx, acceptedID, wallet)
 	}
 	switch r.Method + " " + r.URL.Path {
-	case "POST /order":
-		v.posts++
-		if v.posts > 1 || v.fault == "lost" {
-			return nil, errors.New("private transport error")
-		}
-		return jsonResponse(200, `{"success":true,"orderID":"`+acceptedID+`"}`), nil
 	case "GET /data/order/" + acceptedID:
 		return jsonResponse(200, order), nil
 	case "GET /data/orders":
@@ -302,11 +310,15 @@ func (v *inventedVenue) worker() *SessionWorker {
 	// Separate the monitor's immutable reader from faults injected on the
 	// worker and venue. The two transports run on different goroutines.
 	ownerReader := &inventedVenue{t: v.t, wallet: v.wallet, timestamp: v.timestamp}
-	if err != nil || c.monitor(v.t.Context(), &Polygon{client: newHTTPClient(roundTripFunc(ownerReader.rpc))}) != nil {
-		v.t.Fatal("private monitor unavailable")
+	if err != nil {
+		v.t.Fatal(err)
 	}
+	fixtureBindings(v.t, c)
 	now := time.Now()
 	w.lease = sessionLease{w.id, SessionPolicy{"position", "23", "BUY", "0.01", "0.41", "5.25"}, "CLOB", now.Unix() + 600, now.Unix()}
+	if c.monitor(v.t.Context(), &Polygon{client: newHTTPClient(roundTripFunc(ownerReader.rpc))}, w.lease.Policy) != nil {
+		v.t.Fatal("private monitor unavailable")
+	}
 	w.deadline = now.Add(leaseLife)
 	w.auth = sessionCredentials{creds: apiCreds{APIKey: "invented", Passphrase: "secret-pass"}, secret: []byte("four")}
 	return w
@@ -344,6 +356,7 @@ func TestRestrictedRecovery(t *testing.T) {
 				return
 			}
 			post("order", requestBody, 200)
+			cancelBody := strings.Replace(cancelBody, acceptedID, v.orderID, 1)
 			post("receipt", proofBody, 403)
 			post("cancel", cancelBody, 403)
 			second := strings.Replace(requestBody, requestRef, strings.Repeat("2", 32), 1)
@@ -365,10 +378,10 @@ func TestRestrictedRecovery(t *testing.T) {
 			}
 			post("order", second, 502)
 			post("ack", cancelBody, 403)
-			if !strings.Contains(post("receipt", proofBody, 200), acceptedID) {
+			if !strings.Contains(post("receipt", proofBody, 200), v.orderID) {
 				t.Fatal("missing orphan proof")
 			}
-			post("cancel", strings.Replace(cancelBody, acceptedID, unrelatedID, 1), 403)
+			post("cancel", strings.Replace(cancelBody, v.orderID, unrelatedID, 1), 403)
 			if scenario == "accepted" {
 				for _, v.fault = range []string{"cycle", "conflict", "inconsistent", "fee missing", "unfinalized", "different wallet", "different terms"} {
 					post("recovery", fenceBody, 502)
@@ -461,7 +474,7 @@ func TestSettlementRounding(t *testing.T) {
 		{"rounded up", "SELL", "0.413", 2421300, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			v := &inventedVenue{t: t, fault: tc.name}
+			v := &inventedVenue{t: t, fault: tc.name, orderID: acceptedID}
 			w := v.worker()
 			e := orderEvidence{ID: acceptedID, Terms: passiveTerms{"position", "23", tc.side, tc.price, "5.25", "0.001", true}}
 			f, ok := w.polygon.settlement(t.Context(), w.id.Wallet, &e, match{unrelatedID, tc.shares})

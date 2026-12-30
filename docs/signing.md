@@ -92,14 +92,26 @@ execution, including for latency tests.
   `DIR/orders.sock`, which checks its Linux peer UID before parsing HTTP.
 - On the owner's Mac, in a private terminal with access to the owner's store,
   use `keyring session-owner --action authorize --config RULES --store STORE
-  --service NAME --wallet WALLET --signer SIGNER --control SOCKET --exchange
-  EXCHANGE --token TOKEN --side SIDE --tick TICK --limit PRICE --max-size SIZE`.
+  --service NAME --wallet WALLET --signer SIGNER --control SOCKET --bindings DIR
+  --exchange EXCHANGE --token TOKEN --side SIDE --tick TICK --limit PRICE --max-size SIZE`.
+  Use an absolute, owner-only (0700) directory on durable local storage,
+  not a temporary socket directory. Authorization creates a new directory
+  named for the session and refuses to reuse it, even after a crash.
   Addresses must be checksummed. Check the actual outcome, exchange and tick
   independently. Limit is a maximum bid or minimum ask; size is per order.
   Enter the dashboard password, check the exact policy and type the requested
   confirmation. Enter the owner's Relayer API key only at the hidden prompt,
   never as a flag or environment variable. Missing nonce-zero CLOB credentials
   may be created for the owner and session; neither is sent to the maker.
+- Before signing each order, the owner monitor saves
+  `DIR/SESSION_ID/REQUEST_ID.json` (0600) with the public identities, terms,
+  exact amounts and candidate exchange order hash. No signature, raw order or
+  credentials are stored. Keep these records private through reconciliation.
+  A write failure, lost confirmation or different returned ID stops placement.
+  **A record is not a receipt.** It may exist even if no order was sent.
+  Never resubmit or release a reservation based on a record or its absence.
+  An independent authenticated status and final fill and fee evidence are
+  still required. Use matching owner and worker versions.
 - Keep the owner process and tunnel running. The Mac signs only the fixed
   Deposit Wallet call and checks the confirmed transaction and the owner's
   authenticated signer list. Use matching versions on both hosts. A lease
