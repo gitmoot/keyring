@@ -41,7 +41,7 @@ func (l sessionListener) Accept() (net.Conn, error) {
 	}
 }
 
-func serveSession(ctx context.Context, dir string, uid int, owner, wallet string, out io.Writer) error {
+func serveSession(ctx context.Context, dir string, uid int, owner, wallet string, polygon *evm.Polygon, out io.Writer) error {
 	self := os.Geteuid()
 	if self == 0 || uid <= 0 || uid == self || int(uint32(uid)) != uid {
 		return errors.New("use distinct non-root signer and maker accounts")
@@ -53,7 +53,7 @@ func serveSession(ctx context.Context, dir string, uid int, owner, wallet string
 	if syscall.Setrlimit(syscall.RLIMIT_CORE, &syscall.Rlimit{}) != nil {
 		return errors.New("cannot disable core dumps")
 	}
-	worker, err := evm.NewSessionWorker(sessionTransport(), owner, wallet)
+	worker, err := evm.NewRecoveryWorker(sessionTransport(), owner, wallet, polygon)
 	if err != nil {
 		return err
 	}

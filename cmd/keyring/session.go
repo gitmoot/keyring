@@ -25,8 +25,31 @@ func runSession(cmd string, args []string, stdin io.Reader, stdout, stderr io.Wr
 	defer stop()
 	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	socket := fs.String("polygon-socket", "", "private HTTP Unix socket to a trusted Polygon node")
+	impl := fs.String("implementation", "", "independently verified implementation address for upgraded wallets")
+	hash := fs.String("implementation-hash", "", "independently pinned Keccak-256 of implementation runtime")
+	polygon := func() (*evm.Polygon, error) {
+		if privateControlSocket(*socket) != nil || (*impl != "" && (!evm.ValidAddress(*impl) || !evm.ValidOrderID(*hash))) || (*hash != "" && !evm.ValidOrderID(*hash)) {
+			return nil, errors.New("private Polygon socket and valid implementation pins required")
+		}
+		return evm.NewPolygon(*socket, *impl, *hash), nil
+	}
 	var err error
-	if cmd == "session-worker" {
+	if cmd == "session-verify" {
+		if fs.Parse(args) != nil || fs.NArg() != 0 {
+			return 2
+		}
+		p, e := polygon()
+		owner, readErr := bufio.NewReader(io.LimitReader(stdin, 44)).ReadString('\n')
+		if e == nil && readErr == nil && len(owner) == 43 {
+			if wallet := p.Verify(ctx, owner[:42]); wallet != "" {
+				fmt.Fprintln(stdout, "verified", wallet)
+				return 0
+			}
+		}
+		fmt.Fprintln(stdout, "unknown")
+		return 1
+	} else if cmd == "session-worker" {
 		dir := fs.String("dir", "", "dedicated signer-owned Unix socket directory")
 		uid := fs.Int("maker-uid", -1, "separate unprivileged maker UID")
 		owner := fs.String("owner", "", "expected owner EOA")
@@ -34,9 +57,12 @@ func runSession(cmd string, args []string, stdin io.Reader, stdout, stderr io.Wr
 		if fs.Parse(args) != nil || fs.NArg() != 0 {
 			return 2
 		}
-		err = serveSession(ctx, *dir, *uid, *owner, *wallet, stdout)
+		var p *evm.Polygon
+		if p, err = polygon(); err == nil {
+			err = serveSession(ctx, *dir, *uid, *owner, *wallet, p, stdout)
+		}
 	} else {
-		err = ownerSession(ctx, fs, args, stdin, stdout, stderr)
+		err = ownerSession(ctx, fs, args, stdin, stdout, stderr, polygon)
 	}
 	if err != nil {
 		fmt.Fprintf(stderr, "keyring %s: %v\n", cmd, err)
@@ -53,7 +79,7 @@ func sessionTransport() *http.Transport {
 	return &http.Transport{Protocols: protocols, ResponseHeaderTimeout: 8 * time.Second, MaxResponseHeaderBytes: 32768, IdleConnTimeout: 60 * time.Second}
 }
 
-func ownerSession(ctx context.Context, fs *flag.FlagSet, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+func ownerSession(ctx context.Context, fs *flag.FlagSet, args []string, stdin io.Reader, stdout, stderr io.Writer, polygon func() (*evm.Polygon, error)) error {
 	action := fs.String("action", "", "authorize (then monitor) or revoke")
 	config := fs.String("config", "", "owner rules file")
 	path := fs.String("store", "", "owner key store")
@@ -129,6 +155,12 @@ func ownerSession(ctx context.Context, fs *flag.FlagSet, args []string, stdin io
 	line, err := in.ReadString('\n')
 	if err != nil || line != *action+" "+*signer+"\n" {
 		return errors.New("confirmation did not match; no change submitted")
+	}
+	if !revoke {
+		p, e := polygon()
+		if e != nil || p.Verify(ctx, address) != *wallet {
+			return errors.New("Deposit Wallet ownership unknown; authorization refused")
+		}
 	}
 	if revoke && (control == nil || control.Stop() != nil) {
 		fmt.Fprintln(stderr, "Local stop unconfirmed; proceeding with remote revocation.")

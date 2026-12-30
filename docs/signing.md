@@ -55,8 +55,23 @@ exchange. Local order limits apply
 only to this process. Do not place orders with an intent to cancel before
 execution, including for latency tests.
 
+- Before authorizing, run `keyring session-verify --polygon-socket SOCKET`
+  locally and enter the independently verified checksummed public owner
+  address on one line. No store, signing key or enrollment is involved.
+  `verified ADDRESS` means exactly one of the SDK's UUPS and beacon candidates
+  has the expected proxy code, implementation and owner at both finalized
+  and current Polygon heads. `unknown` is not proof of absence. Do not proceed.
+  The derivations follow [the pinned SDK](https://github.com/Polymarket/ts-sdk/blob/4e6c363532876956054865efe5648f4b5e4e2f93/packages/client/src/wallet.ts).
+- Supply `--polygon-socket SOCKET` on **each** host for verification,
+  authorization and the worker (not required to revoke). This must be an
+  independently trusted HTTP JSON-RPC endpoint on a private Unix socket in a
+  private directory, both owned by the caller. It must support canonical
+  block hash reads and finalized blocks. There is no public fallback.
+  For an upgraded implementation, also pin both `--implementation ADDRESS`
+  and `--implementation-hash 0xHEX` (Keccak-256 of runtime bytecode) from
+  an independent trustworthy release, **not** from the lookup being checked.
 - On Linux, run `keyring session-worker --dir DIR --maker-uid UID --owner EOA
-  --wallet WALLET` under a dedicated non-root signer account with no agent
+  --wallet WALLET --polygon-socket SOCKET` under a dedicated non-root signer account with no agent
   login, tracing, core dumps or shared writable paths. Use a signer-owned
   directory (0711) in a trusted parent. Keep the signer and maker in distinct
   accounts. The signer prints only its public identity and a new session ID.
@@ -109,7 +124,36 @@ contain only `status` and `elapsed_us`. Stop on uncertainty, lost response,
 failed storage or failed acknowledgement. Never replay. An ambiguous exchange
 result locks the worker. After 65,536 attempts a fresh session is required.
 
-Offline contract test: `go test ./internal/evm -run '^TestDublinMakerInterop$'`.
+Recovery on the same maker socket (JSON POSTs, no query):
+- `/v1/recovery` with `session_id` permanently fences placement for that
+  session. A 200 snapshot contains `sessionId`, `walletVerified`,
+  `placementsFenced`, `complete` and `orders`. Each order has `orderId`,
+  original passive `terms`, `status` (`open`, `filled`, `cancelled`),
+  `matchedMicros` and `fills` (`id`, `sharesMicros`, `quoteMicros`,
+  `feeMicros`, `final`). Amounts are exact integer millionths. Only IDs
+  accepted by this worker appear. Final fills require authenticated trade
+  evidence and finalized exchange events; incomplete pages, uncertain
+  placement, ownership or fees block a complete snapshot.
+- After fencing, `/v1/receipt` with `session_id` and the original `request_id`
+  returns only the exact accepted `session_id`, `request_id`, `order_id` (200).
+  This works after loss of the local response or acknowledgement, not loss
+  of the exchange response. Never infer identity from price, size or time.
+- `/v1/cancel` with that exact triple may withdraw **one** independently
+  rechecked open order, once, even when another placement is unresolved.
+  A 200 is a refreshed snapshot, **not** proof the order was cancelled.
+  Re-read `/v1/recovery` until terminal and reconcile all final fills.
+  Never repeat a withdrawal on uncertainty. Even a rejected withdrawal uses
+  the worker's single attempt. If the order remains open, the worker is
+  unavailable, or chain verification fails, the owner must independently
+  check the exact order at the venue and use its targeted order controls.
+  Do not cancel the whole wallet. A fenced 502 returns
+  `{"status":"uncertain","placementsFenced":true}`. A 403 is not a fence.
+  Keep unresolved exposure reserved, including after disconnection, expiry
+  or worker restart: the worker's receipt history is memory-only. Save the
+  original intent and receipts durably on the client. Never restart trading
+  as part of recovery.
+
+Offline contract tests: `go test ./internal/evm -run 'TestDublinMakerInterop|TestRestrictedRecovery|TestDepositIdentity'`.
 It uses temporary Unix sockets, synthetic accounts and no external network.
 
 ## Ed25519 signing (not an API proxy)

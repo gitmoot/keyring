@@ -71,6 +71,12 @@ func TestDublinPeerIsolation(t *testing.T) {
 }
 
 func TestDublinOwnerRequiresTerminal(t *testing.T) {
+	t.Run("no fallback when private verifier is unavailable", func(t *testing.T) {
+		var out, diag bytes.Buffer
+		if run([]string{"session-verify"}, strings.NewReader("0x0000000000000000000000000000000000000001\n"), &out, &diag) != 1 || out.String() != "unknown\n" || diag.Len() != 0 {
+			t.Fatalf("unexpected verification response %q %q", out.String(), diag.String())
+		}
+	})
 	var out bytes.Buffer
 	args := []string{"session-owner", "--action", "revoke", "--config", "unused", "--store", "unused", "--service", "wallet"}
 	if code := run(args, strings.NewReader("untrusted\n"), &out, &out); code == 0 || !strings.Contains(out.String(), "owner terminal required") || strings.Contains(out.String(), "untrusted") {
