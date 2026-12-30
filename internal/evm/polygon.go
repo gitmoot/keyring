@@ -202,17 +202,15 @@ func quantity(s string) (uint64, bool) {
 }
 func (p *Polygon) head(ctx context.Context, tag string) (chainBlock, bool) {
 	var b chainBlock
-	if !p.call(ctx, "eth_getBlockByNumber", &b, tag, false) || !ValidOrderID(b.Hash) {
-		return b, false
-	}
-	return b, b.fresh()
+	ok := p.call(ctx, "eth_getBlockByNumber", &b, tag, false)
+	return b, ok && b.fresh()
 }
 
 func (b chainBlock) fresh() bool {
 	ts, ok := quantity(b.Timestamp)
 	n, valid := quantity(b.Number)
 	now := uint64(time.Now().Unix())
-	return ok && valid && n > 0 && ts <= now+10 && ts >= now-300
+	return ok && valid && n > 0 && ts <= now+10 && ts >= now-300 && ValidOrderID(b.Hash)
 }
 
 type walletProof struct {

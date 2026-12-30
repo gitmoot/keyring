@@ -96,6 +96,26 @@ func TestPolygonProofTrips(t *testing.T) {
 	}
 }
 
+func TestPolygonInvalidHeadHash(t *testing.T) {
+	for tag, height := range map[string]int{"finalized": 32, "latest": 33} {
+		valid := fmt.Sprintf(`"hash":"0x%064x",`, height)
+		for _, bad := range []string{"", `"hash":null,`, `"hash":"",`, `"hash":"0x0",`, fmt.Sprintf(`"hash":"0x%064x",`, 0)} {
+			t.Run(tag+"/"+bad, func(t *testing.T) {
+				p, id, _, trips := proofReader(t, false, func(_ int, reads []fixtureRead, answers []string) {
+					for i, q := range reads {
+						if q.Method == "eth_getBlockByNumber" && q.Params[0] == tag {
+							answers[i] = strings.Replace(answers[i], valid, bad, 1)
+						}
+					}
+				})
+				if got := p.Verify(t.Context(), id.Owner); got != "" || *trips != 1 {
+					t.Fatalf("invalid %s hash: wallet %q, %d trips", tag, got, *trips)
+				}
+			})
+		}
+	}
+}
+
 func TestPolygonBatchEvidence(t *testing.T) {
 	rng := rand.New(rand.NewPCG(333, 37))
 	for trial := 0; trial < 300; trial++ {
