@@ -44,6 +44,74 @@ one unit of collateral per UTC day. Keep the private `.evm-orders.json`
 file beside the store across upgrades. Missing or damaged tracking state
 blocks order use under a live grant. Never reset it to retry a submission.
 
+## Dublin: owner-controlled Deposit Wallet sessions
+
+Off by default. This is separate from dashboard EVM grants. Installing the
+binary does not start either process, enroll credentials, or authorize a
+wallet. Use only with a provisioned Polygon Deposit Wallet, a verified owner,
+and permission to use the venue. **CLOB-only is not a spending or loss cap.**
+The session can trade for 4,315 hours (the SDK's roughly 180 days) at the
+exchange. Local order limits apply
+only to this process. Do not place orders with an intent to cancel before
+execution, including for latency tests.
+
+- On Linux, run `keyring session-worker --dir DIR --maker-uid UID --owner EOA
+  --wallet WALLET` under a dedicated non-root signer account with no agent
+  login, tracing, core dumps or shared writable paths. Use a signer-owned
+  directory (0711) in a trusted parent. Keep the signer and maker in distinct
+  accounts. The signer prints only its public identity and a new session ID.
+  It generates a fresh key in memory and starts **locked**. A restart loses
+  the key; revoke the old delegation and reconcile orders before replacing it.
+- Forward **only** `DIR/control.sock` to an owner-private Unix socket over
+  host-key-verified SSH, with the remote connection as the signer UID. The
+  forwarded socket (0600) and its directory (0700) must belong to the owner
+  command's account. This is a privileged channel: keep it inaccessible to
+  the maker, agents and other users. Independently compare the signer and
+  wallet addresses. The maker only receives the session ID and the path to
+  `DIR/orders.sock`, which checks its Linux peer UID before parsing HTTP.
+- On the owner's Mac, in a private terminal with access to the owner's store,
+  use `keyring session-owner --action authorize --config RULES --store STORE
+  --service NAME --wallet WALLET --signer SIGNER --control SOCKET --exchange
+  EXCHANGE --token TOKEN --side SIDE --tick TICK --limit PRICE --max-size SIZE`.
+  Addresses must be checksummed. Check the actual outcome, exchange and tick
+  independently. Limit is a maximum bid or minimum ask; size is per order.
+  Enter the dashboard password, check the exact policy and type the requested
+  confirmation. Enter the owner's Relayer API key only at the hidden prompt,
+  never as a flag or environment variable. Missing nonce-zero CLOB credentials
+  may be created for the owner and session; neither is sent to the maker.
+- Keep the owner process and tunnel running. The Mac signs only the fixed
+  Deposit Wallet call and checks the confirmed transaction and the owner's
+  authenticated signer list. Each successful check permits local submissions
+  for at most 15 seconds, never past expiry. A stale connection stops new
+  orders, **not** resting orders or the exchange delegation. Failure after
+  submission is indeterminate: check the exchange before doing anything else.
+- To revoke, use the same owner command with `--action revoke` and omit the
+  six market flags. Include `--control SOCKET` to stop local submissions first;
+  if unavailable, stop the worker separately. Remote revocation still works
+  without the local key. Do not assume revocation until relayer confirmation
+  and removal from the owner's list. Check open orders and fills separately.
+
+Maker protocol: Unix HTTP `POST /v1/order`, `Content-Type: application/json`,
+no query. Exact fields: `session_id` and fresh `request_id` (32 lowercase hex
+digits each), `exchange` (`position`, `standard`, `neg-risk`), `token_id`
+(decimal string), `side` (`BUY`, `SELL`), `post_only: true`, and `price`,
+`size`, `tick` as shortest plain decimal strings. Price must be between zero
+and one, aligned to `0.1`, `0.01`, `0.001` or `0.0001`. Size is positive with
+at most two fractional digits. Orders are post-only GTC, never auto-canceled.
+
+`200` returns `status: accepted`, `order_id` (nonzero 32-byte lowercase
+hex with `0x`), and `elapsed_us`. Save the receipt durably, then acknowledge
+exactly `session_id`, `request_id`, `order_id` at `POST /v1/ack` (204 empty).
+No next placement until acknowledgement. `403` means `refused` locally or
+definitively rejected by the exchange; no order was placed by this attempt.
+`502` means `uncertain`, including a replayed request ID. Both
+contain only `status` and `elapsed_us`. Stop on uncertainty, lost response,
+failed storage or failed acknowledgement. Never replay. An ambiguous exchange
+result locks the worker. After 65,536 attempts a fresh session is required.
+
+Offline contract test: `go test ./internal/evm -run '^TestDublinMakerInterop$'`.
+It uses temporary Unix sockets, synthetic accounts and no external network.
+
 ## Ed25519 signing (not an API proxy)
 
 For artifacts that need a signature without the key leaving this process — the

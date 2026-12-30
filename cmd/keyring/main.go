@@ -37,6 +37,10 @@ import (
 const usage = `Usage:
   keyring cloudflare-import-client --relay-base URL --account ID --worker NAME --keyring-id ID
                                              preflight with --check-only; initial opaque pipe import with --exclusive-writer
+  keyring session-worker --dir DIR --maker-uid UID --owner ADDRESS --wallet ADDRESS
+                                             start an inactive Linux CLOB signer with a fresh memory-only key
+  keyring session-owner --action authorize|revoke --config FILE --store FILE --service NAME --wallet ADDRESS --signer ADDRESS ...
+                                             owner-only Deposit Wallet session control (see docs/signing.md)
   keyring serve --config FILE --store FILE   run the keyring
   keyring instance --admin-listen ADDR --admin-token-sha256 HEX [--state FILE] [--audit FILE] [--container]
                                              run one person's keyring, configured only through its admin
@@ -106,6 +110,9 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 0
 	}
 	cmd, rest := args[0], args[1:]
+	if cmd == "session-worker" || cmd == "session-owner" {
+		return runSession(cmd, rest, stdin, stdout, stderr)
+	}
 	if cmd == "cloudflare-import-client" {
 		return runCloudflareClientImport(rest, stdin, stdout, stderr)
 	}
