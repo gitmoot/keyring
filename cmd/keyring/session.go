@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -80,13 +81,13 @@ func sessionTransport() *http.Transport {
 }
 
 func ownerSession(ctx context.Context, fs *flag.FlagSet, args []string, stdin io.Reader, stdout, stderr io.Writer, polygon func() (*evm.Polygon, error)) error {
-	action := fs.String("action", "", "authorize (then monitor) or revoke")
+	action := fs.String("action", "", "authorize (then monitor), revoke, inspect or withdraw")
 	config := fs.String("config", "", "owner rules file")
 	path := fs.String("store", "", "owner key store")
 	service := fs.String("service", "", "existing EVM owner service")
 	wallet := fs.String("wallet", "", "existing Polygon Deposit Wallet")
 	signer := fs.String("signer", "", "independently verified Dublin session address")
-	socket := fs.String("control", "", "private SSH-forwarded control socket (optional only for revoke)")
+	socket := fs.String("control", "", "private SSH-forwarded control socket (required for authorize, optional for revoke)")
 	var p evm.SessionPolicy
 	fs.StringVar(&p.Exchange, "exchange", "", "position, standard or neg-risk")
 	fs.StringVar(&p.TokenID, "token", "", "outcome token ID")
@@ -98,8 +99,9 @@ func ownerSession(ctx context.Context, fs *flag.FlagSet, args []string, stdin io
 		return errors.New("invalid owner arguments")
 	}
 	revoke := *action == "revoke"
-	if !revoke && (*action != "authorize" || !p.Valid() || *socket == "") || (revoke && p != (evm.SessionPolicy{})) || *config == "" || *path == "" || *service == "" {
-		return errors.New("specify authorize with an exact market policy and control socket, or revoke without market flags")
+	recovery := *action == "inspect" || *action == "withdraw"
+	if !revoke && !recovery && (*action != "authorize" || !p.Valid() || *socket == "") || (revoke || recovery) && p != (evm.SessionPolicy{}) || recovery && *socket != "" || *config == "" || *path == "" || *service == "" {
+		return errors.New("specify authorize with policy and control, revoke without policy, or inspect/withdraw without policy or control")
 	}
 	input, ok := stdin.(*os.File)
 	if !ok {
@@ -136,6 +138,24 @@ func ownerSession(ctx context.Context, fs *flag.FlagSet, args []string, stdin io
 		return err
 	}
 	address, _ := evm.Address(key)
+	if recovery {
+		fmt.Fprintf(stderr, "Polygon 137 | owner %s | Deposit Wallet %s | session %s\n", address, *wallet, *signer)
+		return owner.ReviewOpen(ctx, *action == "withdraw", func(orders []evm.OpenSessionOrder) (string, error) {
+			for _, o := range orders {
+				fmt.Fprintf(stderr, "%s | token %s | %s %s at %s | matched %s\n", o.ID, o.Token, o.Side, o.Size, o.Price, o.Matched)
+			}
+			fmt.Fprintln(stderr, "Open orders only. Absence is not settlement. Keep exposure reserved until fills and fees reconcile.")
+			if *action == "inspect" || len(orders) == 0 {
+				return "", nil
+			}
+			fmt.Fprint(stderr, "Type withdraw followed by a space and one full listed order ID: ")
+			line, err := in.ReadString('\n')
+			if err != nil || !strings.HasPrefix(line, "withdraw ") {
+				return "", errors.New("withdrawal not confirmed")
+			}
+			return strings.TrimSuffix(strings.TrimPrefix(line, "withdraw "), "\n"), nil
+		})
+	}
 	var control *evm.SessionControl
 	if *socket != "" {
 		if err = privateControlSocket(*socket); err == nil {
@@ -156,12 +176,6 @@ func ownerSession(ctx context.Context, fs *flag.FlagSet, args []string, stdin io
 	if err != nil || line != *action+" "+*signer+"\n" {
 		return errors.New("confirmation did not match; no change submitted")
 	}
-	if !revoke {
-		p, e := polygon()
-		if e != nil || p.Verify(ctx, address) != *wallet {
-			return errors.New("Deposit Wallet ownership unknown; authorization refused")
-		}
-	}
 	if revoke && (control == nil || control.Stop() != nil) {
 		fmt.Fprintln(stderr, "Local stop unconfirmed; proceeding with remote revocation.")
 	}
@@ -170,7 +184,12 @@ func ownerSession(ctx context.Context, fs *flag.FlagSet, args []string, stdin io
 		return err
 	}
 	var expiry int64
+	var reader *evm.Polygon
 	if !revoke {
+		reader, err = polygon()
+		if err != nil || reader.Verify(ctx, address) != *wallet {
+			return errors.New("Deposit Wallet ownership unknown; authorization refused")
+		}
 		expiry = time.Now().Add(evm.SessionDuration).Unix()
 	}
 	changeCtx, cancel := context.WithTimeout(ctx, 6*time.Minute)
@@ -184,7 +203,7 @@ func ownerSession(ctx context.Context, fs *flag.FlagSet, args []string, stdin io
 		return nil
 	}
 	fmt.Fprintf(stdout, "CLOB authority confirmed through %d. Monitoring now. Keep this running. Stopping is NOT revocation.\n", expiry)
-	err = control.Maintain(ctx, owner, p, expiry)
+	err = control.Maintain(ctx, owner, p, expiry, reader)
 	return fmt.Errorf("session monitor stopped; revoke at the relayer and reconcile open orders: %w", err)
 }
 

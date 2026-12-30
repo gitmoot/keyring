@@ -158,13 +158,22 @@ func (p *Polygon) head(ctx context.Context, tag string) (chainBlock, bool) {
 	if !p.call(ctx, "eth_getBlockByNumber", &b, tag, false) || !ValidOrderID(b.Hash) {
 		return b, false
 	}
+	return b, b.fresh()
+}
+
+func (b chainBlock) fresh() bool {
 	ts, ok := quantity(b.Timestamp)
 	n, valid := quantity(b.Number)
 	now := uint64(time.Now().Unix())
-	return b, ok && valid && n > 0 && ts <= now+10 && ts >= now-300
+	return ok && valid && n > 0 && ts <= now+10 && ts >= now-300
 }
 
-func (p *Polygon) ownerAt(ctx context.Context, owner [20]byte, candidates [2]walletProxy, block chainBlock) string {
+type walletProof struct {
+	Wallet, Runtime string
+	Final, Latest   chainBlock
+}
+
+func (p *Polygon) ownerAt(ctx context.Context, owner [20]byte, candidates [2]walletProxy, block chainBlock, proof *walletProof) string {
 	ref := map[string]any{"blockHash": block.Hash, "requireCanonical": true}
 	var found string
 	for _, candidate := range candidates {
@@ -196,9 +205,11 @@ func (p *Polygon) ownerAt(ctx context.Context, owner [20]byte, candidates [2]wal
 			return ""
 		}
 		runtime, err := hex.DecodeString(code[2:])
-		if err != nil || len(runtime) == 0 || (trusted != depositImplementation || p.codeHash != "") && digestHex(runtime) != p.codeHash {
+		hash := digestHex(runtime)
+		if err != nil || len(runtime) == 0 || (trusted != depositImplementation || p.codeHash != "") && hash != p.codeHash || proof.Runtime != "" && proof.Runtime != hash {
 			return ""
 		}
+		proof.Runtime = hash
 		if !p.call(ctx, "eth_call", &actual, map[string]string{"to": candidate.address, "data": "0x8da5cb5b"}, ref) || actual != addressWord(owner) {
 			return ""
 		}
@@ -210,30 +221,69 @@ func (p *Polygon) ownerAt(ctx context.Context, owner [20]byte, candidates [2]wal
 // Verify returns no candidate on missing, stale or conflicting evidence. The
 // caller supplies an independently verified public signer, never a secret.
 func (p *Polygon) Verify(ctx context.Context, signer string) string {
+	return p.proof(ctx, signer).Wallet
+}
+
+func (p *Polygon) proof(ctx context.Context, signer string) walletProof {
 	owner, err := parseAddress(signer)
-	if err != nil {
-		return ""
+	if p == nil || err != nil {
+		return walletProof{}
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	var chain string
 	if !p.call(ctx, "eth_chainId", &chain) || chain != "0x89" {
-		return ""
+		return walletProof{}
 	}
 	candidates := [2]walletProxy{depositProxy(owner, false), depositProxy(owner, true)}
-	final, ok := p.head(ctx, "finalized")
+	var proof walletProof
+	var ok bool
+	proof.Final, ok = p.head(ctx, "finalized")
 	if !ok {
-		return ""
+		return walletProof{}
 	}
-	wallet := p.ownerAt(ctx, owner, candidates, final)
-	if wallet == "" {
-		return ""
+	proof.Wallet = p.ownerAt(ctx, owner, candidates, proof.Final, &proof)
+	if proof.Wallet == "" {
+		return walletProof{}
 	}
-	latest, ok := p.head(ctx, "latest")
-	f, _ := quantity(final.Number)
-	l, _ := quantity(latest.Number)
-	if !ok || l < f || l == f && final.Hash != latest.Hash || p.ownerAt(ctx, owner, candidates, latest) != wallet {
-		return ""
+	proof.Latest, ok = p.head(ctx, "latest")
+	if !ok || !proof.fresh() || p.ownerAt(ctx, owner, candidates, proof.Latest, &proof) != proof.Wallet || ctx.Err() != nil {
+		return walletProof{}
 	}
-	return wallet
+	return proof
+}
+
+func (p walletProof) fresh() bool {
+	f, _ := quantity(p.Final.Number)
+	l, _ := quantity(p.Latest.Number)
+	ft, _ := quantity(p.Final.Timestamp)
+	lt, _ := quantity(p.Latest.Timestamp)
+	return p.Final.fresh() && p.Latest.fresh() && ft <= lt && (l > f || l == f && p.Final == p.Latest)
+}
+
+// A slightly newer local tip is normal. Require both remote blocks to
+// still be canonical locally, never just matching heights or wallet names.
+func (p *Polygon) agrees(ctx context.Context, id SessionIdentity, remote walletProof) bool {
+	if remote.Wallet != id.Wallet || !remote.fresh() {
+		return false
+	}
+	local := p.proof(ctx, id.Owner)
+	if local.Wallet != id.Wallet || local.Runtime != remote.Runtime {
+		return false
+	}
+	for _, pair := range [][2]chainBlock{{remote.Final, local.Final}, {remote.Latest, local.Latest}} {
+		a, b := pair[0], pair[1]
+		if a == b {
+			continue
+		}
+		n, _ := quantity(a.Number)
+		m, _ := quantity(b.Number)
+		if n >= m {
+			return false
+		}
+		if canonical, ok := p.head(ctx, a.Number); !ok || canonical != a {
+			return false
+		}
+	}
+	return local.fresh() && remote.fresh() && ctx.Err() == nil
 }

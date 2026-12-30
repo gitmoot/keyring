@@ -28,6 +28,8 @@ const (
 type inventedVenue struct {
 	t              *testing.T
 	wallet         walletProxy
+	owner          [20]byte
+	timestamp      int64
 	fault          string
 	posts, deletes int
 	terminal       bool
@@ -42,6 +44,9 @@ func (v *inventedVenue) rpc(r *http.Request) (*http.Response, error) {
 		v.t.Fatal("private RPC boundary")
 	}
 	owner, _ := parseAddress(publicSigner)
+	if v.owner != ([20]byte{}) {
+		owner = v.owner
+	}
 	impl, _ := parseAddress(depositImplementation)
 	var result any
 	switch q.Method {
@@ -59,10 +64,16 @@ func (v *inventedVenue) rpc(r *http.Request) (*http.Response, error) {
 			n = "0x10"
 		}
 		ts := time.Now().Unix()
+		if v.timestamp != 0 {
+			ts = v.timestamp
+		}
 		if v.fault == "stale" {
 			ts -= 600
 		}
 		result = map[string]string{"hash": fmt.Sprintf("0x%064s", n[2:]), "number": n, "timestamp": fmt.Sprintf("0x%x", ts)}
+		if v.fault == "fork" {
+			result.(map[string]string)["hash"] = unrelatedID
+		}
 	case "eth_getCode":
 		result = "0x"
 		switch q.Params[0] {
@@ -263,6 +274,15 @@ func (v *inventedVenue) worker() *SessionWorker {
 		v.t.Fatal(err)
 	}
 	w.id.ID = sessionRef
+	v.timestamp = time.Now().Unix()
+	path := sessionSocket(v.t, "control.sock", http.HandlerFunc(w.Control))
+	c, err := ConnectSession(v.t.Context(), path, &SessionOwner{ownerAddr: w.id.Owner, walletAddr: w.id.Wallet, signerAddr: w.id.Signer})
+	// Separate the monitor's immutable reader from faults injected on the
+	// worker and venue. The two transports run on different goroutines.
+	ownerReader := &inventedVenue{t: v.t, wallet: v.wallet, timestamp: v.timestamp}
+	if err != nil || c.monitor(v.t.Context(), &Polygon{client: newHTTPClient(roundTripFunc(ownerReader.rpc))}) != nil {
+		v.t.Fatal("private monitor unavailable")
+	}
 	now := time.Now()
 	w.lease = sessionLease{w.id, SessionPolicy{"position", "23", "BUY", "0.01", "0.41", "5.25"}, "CLOB", now.Unix() + 600, now.Unix()}
 	w.deadline = now.Add(leaseLife)
@@ -321,7 +341,7 @@ func TestRestrictedRecovery(t *testing.T) {
 			if !strings.Contains(before, `"matchedMicros":2000000`) || strings.Count(before, `"feeMicros":10000`) != 1 || !strings.Contains(before, `"quoteMicros":820000`) {
 				t.Fatal("duplicate or inaccurate fill")
 			}
-			post("order", second, 403)
+			post("order", second, 502)
 			post("ack", cancelBody, 403)
 			if !strings.Contains(post("receipt", proofBody, 200), acceptedID) {
 				t.Fatal("missing orphan proof")

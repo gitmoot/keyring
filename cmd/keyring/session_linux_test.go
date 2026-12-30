@@ -78,8 +78,11 @@ func TestDublinOwnerRequiresTerminal(t *testing.T) {
 		}
 	})
 	var out bytes.Buffer
-	args := []string{"session-owner", "--action", "revoke", "--config", "unused", "--store", "unused", "--service", "wallet"}
-	if code := run(args, strings.NewReader("untrusted\n"), &out, &out); code == 0 || !strings.Contains(out.String(), "owner terminal required") || strings.Contains(out.String(), "untrusted") {
-		t.Fatal("piped owner input was not rejected before opening store")
+	for _, action := range []string{"revoke", "inspect", "withdraw"} {
+		out.Reset()
+		args := []string{"session-owner", "--action", action, "--config", "unused", "--store", "unused", "--service", "wallet"}
+		if code := run(args, strings.NewReader("untrusted\n"), &out, &out); code == 0 || !strings.Contains(out.String(), "owner terminal required") || strings.Contains(out.String(), "untrusted") {
+			t.Fatalf("%s: piped owner input was not rejected before opening store: %s", action, out.String())
+		}
 	}
 }

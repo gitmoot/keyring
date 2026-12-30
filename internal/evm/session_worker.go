@@ -47,6 +47,11 @@ type SessionWorker struct {
 	key       string
 	client    *http.Client
 	mu        sync.Mutex
+	watching  bool
+	checks    chan readerCheck
+	answers   chan readerAnswer
+	done      chan struct{}
+	renewing  sync.Mutex
 	lease     sessionLease
 	deadline  time.Time
 	auth      sessionCredentials
@@ -76,7 +81,7 @@ func NewSessionWorker(tr http.RoundTripper, owner, wallet string) (*SessionWorke
 	}
 	var id [16]byte
 	rand.Read(id[:])
-	return &SessionWorker{id: SessionIdentity{hex.EncodeToString(id[:]), owner, wallet, signer}, key: key, client: newHTTPClient(tr), seen: make(map[string]bool)}, nil
+	return &SessionWorker{id: SessionIdentity{hex.EncodeToString(id[:]), owner, wallet, signer}, key: key, client: newHTTPClient(tr), seen: make(map[string]bool), checks: make(chan readerCheck), answers: make(chan readerAnswer), done: make(chan struct{})}, nil
 }
 
 func NewRecoveryWorker(tr http.RoundTripper, owner, wallet string, polygon *Polygon) (*SessionWorker, error) {
@@ -94,6 +99,11 @@ func (s *SessionWorker) stop() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.stopped = true
+	select {
+	case <-s.done:
+	default:
+		close(s.done)
+	}
 	if s.cancel != nil {
 		s.cancel()
 	}
@@ -102,34 +112,57 @@ func (s *SessionWorker) stop() {
 // Only reachable on the owner-only control socket. Bind the first lease to
 // the exact keypair, venue, expiry and order policy; never expand it in place.
 func (s *SessionWorker) renew(ctx context.Context, l sessionLease) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	if !s.renewing.TryLock() {
+		return false
+	}
+	defer s.renewing.Unlock()
 	now := time.Now()
 	until := time.Unix(l.Checked, 0).Add(leaseLife)
-	if s.stopped || s.uncertain || l.SessionIdentity != s.id || l.Scope != sessionScopeCLOB || !l.Policy.Valid() ||
-		l.Checked <= s.lease.Checked || l.Checked > now.Unix() || !now.Before(until) || l.Expiry <= now.Unix() || l.Expiry > now.Add(SessionDuration).Unix() {
-		return false
-	}
-	if s.lease.Checked != 0 && (!s.active(now) || l.Policy != s.lease.Policy || l.Expiry != s.lease.Expiry) {
-		return false
-	}
-	if len(s.auth.secret) == 0 {
-		// No signer enrollment on startup, discovery or an invalid lease.
-		ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
-		defer cancel()
-		auth, err := provision(ctx, s.client, s.key, s.id.Signer, now)
-		if err != nil {
-			return false
-		}
-		s.auth = auth
-	}
 	if expiry := time.Unix(l.Expiry, 0); expiry.Before(until) {
 		until = expiry
 	}
-	s.lease = l
-	// Retain a monotonic deadline as well as the wall-clock expiry.
-	s.deadline = now.Add(until.Sub(now))
-	return s.active(time.Now())
+	s.mu.Lock()
+	initial := s.lease.Checked == 0
+	eligible := func(t time.Time) bool {
+		return !s.stopped && !s.uncertain && l.SessionIdentity == s.id && l.Scope == sessionScopeCLOB && l.Policy.Valid() &&
+			l.Checked > s.lease.Checked && l.Checked <= t.Unix() && t.Before(until) && l.Expiry <= t.Add(SessionDuration).Unix() &&
+			(initial || s.active(t) && l.Policy == s.lease.Policy && l.Expiry == s.lease.Expiry)
+	}
+	ok := eligible(now)
+	deadline := now.Add(until.Sub(now))
+	limit := deadline
+	if !initial && s.deadline.Before(limit) {
+		limit = s.deadline
+	}
+	s.mu.Unlock()
+	if !ok {
+		return false
+	}
+	ctx, cancel := context.WithDeadline(ctx, limit)
+	defer cancel()
+	if !s.readers(ctx) {
+		return false
+	}
+	var auth sessionCredentials
+	if initial {
+		enroll, end := context.WithTimeout(ctx, 6*time.Second)
+		var err error
+		auth, err = provision(enroll, s.client, s.key, s.id.Signer, time.Now())
+		end()
+		if err != nil || !s.readers(ctx) {
+			return false
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ctx.Err() != nil || !eligible(time.Now()) {
+		return false
+	}
+	if initial {
+		s.auth = auth
+	}
+	s.lease, s.deadline = l, deadline
+	return true
 }
 
 func (s *SessionWorker) active(now time.Time) bool {
@@ -144,7 +177,13 @@ func (s *SessionWorker) Control(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(s.id)
 		return
-	case r.Method == "POST" && r.RequestURI == "/lease":
+	case r.Method == "GET" && r.RequestURI == "/watch/"+s.id.ID:
+		s.watch(w, r)
+		return
+	case r.Method == "POST" && r.RequestURI == "/confirm/"+s.id.ID:
+		s.confirm(w, r)
+		return
+	case r.Method == "POST" && r.RequestURI == "/v2/lease":
 		var l sessionLease
 		d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048))
 		d.DisallowUnknownFields()
@@ -152,6 +191,7 @@ func (s *SessionWorker) Control(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(204)
 			return
 		}
+		s.stop()
 	case r.Method == "DELETE" && r.RequestURI == "/lease/"+s.id.ID:
 		s.stop()
 		w.WriteHeader(204)
@@ -178,7 +218,7 @@ func (s *SessionWorker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case "/v1/order":
 			code, id = s.place(r.Context(), r.Body)
 		case "/v1/ack":
-			if s.ack(r.Body) {
+			if s.ack(r.Context(), r.Body) {
 				w.WriteHeader(204)
 				return
 			}
@@ -195,15 +235,26 @@ func (s *SessionWorker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(makerResult{status, id, time.Since(start).Microseconds()})
 }
 
-func (s *SessionWorker) ack(body io.Reader) bool {
+func (s *SessionWorker) ack(ctx context.Context, body io.Reader) bool {
 	var id string
 	var got receipt
 	if !makerFields(body, map[string]*string{"session_id": &id, "request_id": &got.request, "order_id": &got.order}) || id != s.id.ID || !ValidOrderID(got.order) {
 		return false
 	}
 	s.mu.Lock()
+	if got != s.pending || !s.active(time.Now()) {
+		s.mu.Unlock()
+		return false
+	}
+	ctx, cancel := context.WithDeadline(ctx, s.deadline)
+	s.mu.Unlock()
+	defer cancel()
+	if !s.readers(ctx) {
+		return false
+	}
+	s.mu.Lock()
 	defer s.mu.Unlock()
-	if got != s.pending || s.uncertain || s.stopped {
+	if got != s.pending || !s.active(time.Now()) || ctx.Err() != nil {
 		return false
 	}
 	s.pending = receipt{}
@@ -216,14 +267,13 @@ func (s *SessionWorker) place(ctx context.Context, body io.Reader) (int, string)
 		return 403, ""
 	}
 	s.mu.Lock()
-	if s.uncertain || s.seen[request] {
+	if s.stopped || s.uncertain || s.seen[request] || s.lease.Checked != 0 && !s.active(time.Now()) {
 		s.mu.Unlock()
 		return 502, ""
 	}
 	p := s.lease.Policy
 	maker, taker, ok := p.amounts(price, size)
-	now := time.Now()
-	if ctx.Err() != nil || !s.active(now) || !ok || p.Exchange != exchange || p.TokenID != token || p.Tick != tick || p.Side != side || len(s.seen) >= maxRequests || s.pending.request != "" {
+	if ctx.Err() != nil || s.lease.Checked == 0 || !ok || p.Exchange != exchange || p.TokenID != token || p.Tick != tick || p.Side != side || len(s.seen) >= maxRequests || s.pending.request != "" {
 		s.mu.Unlock()
 		return 403, ""
 	}
@@ -237,11 +287,25 @@ func (s *SessionWorker) place(ctx context.Context, body io.Reader) (int, string)
 	s.mu.Unlock()
 	defer cancel()
 	order := Grant{Signer: s.id.Signer, Deposit: s.id.Wallet, Exchange: exchange, TokenID: token, Side: side, MakerAmount: maker, TakerAmount: taker}
-	id, err := submitSession(out, s.client, s.key, auth, order, now)
+	if !s.readers(out) {
+		s.mu.Lock()
+		s.cancel = nil
+		s.mu.Unlock()
+		return 502, ""
+	}
+	id, err := submitSession(out, s.client, s.key, auth, order, time.Now(), s.dispatchAllowed)
+	// Keep definitive receipts even if monitoring failed during the POST.
+	verified := (err == nil || errors.Is(err, errDefiniteRefusal)) && s.readers(out)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.cancel = nil
+	if !verified || !s.active(time.Now()) || out.Err() != nil {
+		s.stopped = true
+	}
 	if errors.Is(err, errDefiniteRefusal) {
+		if s.stopped {
+			return 502, ""
+		}
 		// The exchange positively refused this order. The request ID stays spent.
 		s.pending = receipt{}
 		return 403, ""
@@ -261,5 +325,14 @@ func (s *SessionWorker) place(ctx context.Context, body io.Reader) (int, string)
 	a := &acceptedOrder{id: id, terms: passiveTerms{exchange, token, side, price, size, tick, true}}
 	s.accepted[request], s.byID[id] = a, a
 	s.pending.order = id
+	if s.stopped {
+		return 502, ""
+	}
 	return 200, id
+}
+
+func (s *SessionWorker) dispatchAllowed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.active(time.Now())
 }

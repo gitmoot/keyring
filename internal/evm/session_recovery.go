@@ -144,18 +144,22 @@ func (s *SessionWorker) recoverSession(w http.ResponseWriter, r *http.Request) {
 // Only fixed paths below, authenticated as the original session signer. The
 // query is not part of the L2 signature. Never pass through provider JSON.
 func (s *SessionWorker) authenticated(ctx context.Context, method, path, query string, body []byte, dst any) bool {
+	return s.auth.request(ctx, s.client, s.id.Signer, method, path, query, body, dst)
+}
+
+func (auth sessionCredentials) request(ctx context.Context, client *http.Client, address, method, path, query string, body []byte, dst any) bool {
 	ts := strconv.FormatInt(time.Now().Unix(), 10)
-	sig := computeL2HMAC(s.auth.secret, ts, method, path, body)
+	sig := computeL2HMAC(auth.secret, ts, method, path, body)
 	req, err := http.NewRequestWithContext(ctx, method, clobOrigin+path+query, bytes.NewReader(body))
 	if err != nil {
 		return false
 	}
-	setL2Headers(req.Header, s.id.Signer, ts, sig, s.auth.creds)
+	setL2Headers(req.Header, address, ts, sig, auth.creds)
 	req.Header.Set("Accept", "application/json")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := s.client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return false
 	}

@@ -151,7 +151,7 @@ func sessionOrderResult(status int, body []byte) (placeOrderResponse, error) {
 // post-only GTC order (deferExec=false, expiration="0") authenticated with
 // auth's L2 HMAC headers under POLY_ADDRESS=session EOA, and returns only the
 // validated canonical 0x order ID.
-func submitSession(ctx context.Context, client *http.Client, key string, auth sessionCredentials, order Grant, now time.Time) (string, error) {
+func submitSession(ctx context.Context, client *http.Client, key string, auth sessionCredentials, order Grant, now time.Time, allowed func() bool) (string, error) {
 	if ctx == nil {
 		return "", errors.New("evm: context required")
 	}
@@ -198,6 +198,9 @@ func submitSession(ctx context.Context, client *http.Client, key string, auth se
 	httpClient := newHTTPClient(client.Transport)
 	httpClient.Timeout = client.Timeout
 
+	if ctx.Err() != nil || !allowed() {
+		return "", errors.New("session authority expired before dispatch")
+	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
 		return "", errors.New("evm: session order unconfirmed")
