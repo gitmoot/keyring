@@ -119,6 +119,21 @@ func TestHostedOwnerAdmission(t *testing.T) {
 	}
 }
 
+func TestHostedRecoveryGuidance(t *testing.T) {
+	for _, action := range []string{"revoke", "inspect", "withdraw"} {
+		args := []string{"session-owner", "--action", action, "--config", "unused", "--store", "unused", "--service", "wallet",
+			"--wallet", "0x0000000000000000000000000000000000000001", "--signer", "0x0000000000000000000000000000000000000002"}
+		var out bytes.Buffer
+		if run(append(args, "--polygon-quicknode"), strings.NewReader(""), &out, &out) == 0 || !strings.Contains(out.String(), "remove --polygon-quicknode") {
+			t.Fatalf("%s: missing recovery guidance: %s", action, out.String())
+		}
+		out.Reset()
+		if run(args, strings.NewReader(""), &out, &out) == 0 || !strings.Contains(out.String(), "owner terminal required") {
+			t.Fatalf("%s: failed to reach terminal check without a reader: %s", action, out.String())
+		}
+	}
+}
+
 func TestDublinOwnerRequiresTerminal(t *testing.T) {
 	t.Run("no fallback when private verifier is unavailable", func(t *testing.T) {
 		var out, diag bytes.Buffer

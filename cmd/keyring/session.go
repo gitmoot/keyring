@@ -122,7 +122,7 @@ func ownerSession(ctx context.Context, fs *flag.FlagSet, args []string, stdin io
 	var reader *evm.Polygon
 	if *hosted {
 		if !budgetSpecified {
-			return errors.New("hosted Polygon requires a one-buy authorization")
+			return errors.New("hosted Polygon requires a one-buy authorization; remove --polygon-quicknode for revoke, inspect or withdraw")
 		}
 		var err error
 		if reader, err = polygon(); err != nil {

@@ -2,6 +2,7 @@ package evm
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -66,8 +67,6 @@ func simulatedQuickNode(t *testing.T, venue inventedVenue) (*Polygon, *simulated
 			out = strings.ReplaceAll(out, fmt.Sprintf(`"hash":"0x%064x"`, 32), fmt.Sprintf(`"hash":"0x%064x"`, 30))
 		case "wrong fee":
 			out = strings.ReplaceAll(out, fmt.Sprintf("%064x", 10000), fmt.Sprintf("%064x", 9999))
-		case "missing removed":
-			out = strings.ReplaceAll(out, `"removed":false,`, "")
 		case "block conflict":
 			out = strings.ReplaceAll(out, fmt.Sprintf(`"hash":"0x%064x"`, 16), `"hash":"`+unrelatedID+`"`)
 		case "timeout":
@@ -85,13 +84,38 @@ func simulatedQuickNode(t *testing.T, venue inventedVenue) (*Polygon, *simulated
 	}))
 	t.Cleanup(srv.Close)
 	tr := p.client.Transport.(*http.Transport)
-	tr.TLSClientConfig = srv.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	tr.TLSClientConfig.RootCAs = srv.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
 	tr.TLSClientConfig.ServerName = "example.com"
 	dial := tr.DialContext
 	tr.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return dial(ctx, "tcp", srv.Listener.Addr().String())
 	}
 	return p, n
+}
+
+func TestHostedRejectsUntrustedTLS(t *testing.T) {
+	owner, _ := parseAddress(publicSigner)
+	v := inventedVenue{t: t, wallet: depositProxy(owner, false), timestamp: time.Now().Unix()}
+	for _, scenario := range []string{"trusted", "unknown authority", "wrong hostname"} {
+		t.Run(scenario, func(t *testing.T) {
+			p, node := simulatedQuickNode(t, v)
+			cfg := p.client.Transport.(*http.Transport).TLSClientConfig
+			switch scenario {
+			case "unknown authority":
+				cfg.RootCAs = x509.NewCertPool()
+			case "wrong hostname":
+				cfg.ServerName = "wrong.invalid"
+			}
+			got := p.Verify(t.Context(), publicSigner)
+			if scenario == "trusted" {
+				if got != v.wallet.address {
+					t.Fatal("trusted loopback proof refused")
+				}
+			} else if got != "" || node.calls.Load() != 0 {
+				t.Fatal("wallet query reached an unverified server")
+			}
+		})
+	}
 }
 
 func TestHostedProof(t *testing.T) {
@@ -149,7 +173,7 @@ func TestHostedProof(t *testing.T) {
 }
 
 func TestHostedWorkerRecovery(t *testing.T) {
-	for _, scenario := range []string{"healthy", "ordinary lease", "lost placement", "stale", "fee missing", "missing removed", "block conflict", "wrong fee"} {
+	for _, scenario := range []string{"healthy", "ordinary lease", "lost placement", "stale", "fee missing", "removed", "missing removed", "null removed", "block conflict", "wrong fee"} {
 		t.Run(scenario, func(t *testing.T) {
 			f := syntheticSession(t)
 			w := f.worker
