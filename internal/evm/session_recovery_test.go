@@ -156,7 +156,7 @@ func (v *inventedVenue) answer(q fixtureRead) string {
 		if v.fault == "fee missing" {
 			data = data[:258]
 		}
-		event := map[string]any{"address": polygonExchanges["position"].contract, "topics": []string{filledTopic, v.orderID, addressWord(wallet), addressWord(owner)}, "data": data}
+		event := map[string]any{"address": polygonExchanges["position"].contract, "topics": []string{filledTopic, v.orderID, addressWord(wallet), addressWord(owner)}, "data": data, "removed": false}
 		block := "0x10"
 		if v.fault == "unfinalized" {
 			block = "0x30"

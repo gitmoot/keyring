@@ -115,6 +115,9 @@ func (s *SessionWorker) stop() {
 // Only reachable on the owner-only control socket. Bind the first lease to
 // the exact keypair, venue, expiry and order policy; never expand it in place.
 func (s *SessionWorker) renew(ctx context.Context, l sessionLease) bool {
+	if s.polygon != nil && s.polygon.quickNode && l.Policy.OneBuy == (BuyBudget{}) {
+		return false
+	}
 	if !s.renewing.TryLock() {
 		return false
 	}
