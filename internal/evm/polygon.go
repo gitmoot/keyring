@@ -15,10 +15,12 @@ import (
 	"unicode/utf8"
 )
 
-// Polygon is a read-only view over a trusted, owner-provided HTTP Unix socket.
-// Never fall back to a public chain service or use the CLOB transport here.
+// Polygon defaults to a trusted private reader. QuickNode is explicit,
+// never a fallback. Neither path uses the CLOB client.
 type Polygon struct {
 	client                   *http.Client
+	quickNode                bool
+	failed                   atomic.Bool
 	implementation, codeHash string
 	single                   bool
 }
@@ -42,17 +44,21 @@ func (p *Polygon) BindSession(policy SessionPolicy) {
 	}
 	p.single = true
 	if tr, ok := p.client.Transport.(*http.Transport); ok {
-		tr.DisableKeepAlives = false
-		tr.MaxConnsPerHost = 1
-		dial := tr.DialContext
-		var attempted atomic.Bool
-		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-			// Even the same Unix path could now name a different server.
-			if attempted.Swap(true) {
-				return nil, net.ErrClosed
-			}
-			return dial(ctx, network, addr)
+		singleConnection(tr)
+	}
+}
+
+func singleConnection(tr *http.Transport) {
+	tr.DisableKeepAlives = false
+	tr.MaxConnsPerHost = 1
+	dial := tr.DialContext
+	var attempted atomic.Bool
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		// Even the same socket path or hostname could now name a different server.
+		if attempted.Swap(true) {
+			return nil, net.ErrClosed
 		}
+		return dial(ctx, network, addr)
 	}
 }
 
@@ -134,20 +140,34 @@ func (p *Polygon) exchange(ctx context.Context, request, dst any) bool {
 	if err != nil {
 		return false
 	}
-	req, err := http.NewRequestWithContext(ctx, "POST", "http://polygon/", bytes.NewReader(body))
+	if !p.quickNode {
+		return readRPC(ctx, p.client, "http://polygon/", p.single, body, dst)
+	}
+	if p.failed.Load() {
+		return false
+	}
+	if !readRPC(ctx, p.client, quickNodeURL, true, body, dst) {
+		p.failed.Store(true)
+		return false
+	}
+	return !p.failed.Load()
+}
+
+func readRPC(ctx context.Context, client *http.Client, url string, single bool, body []byte, dst any) bool {
+	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(body))
 	if err != nil {
 		return false
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if p.single {
+	if single {
 		req.GetBody = nil // Never replay a failed write on a reused connection.
 	}
-	resp, err := p.client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return false
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != 200 || p.single && resp.Close {
+	if resp.StatusCode != 200 || single && resp.Close {
 		return false
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, evidenceLimit+1))
@@ -279,7 +299,7 @@ func (p *Polygon) proofHeads(ctx context.Context, remote *walletProof) (walletPr
 		if !lag {
 			return heads, true
 		}
-		if attempt == 1 || sleepContext(ctx, 100*time.Millisecond) != nil {
+		if p.quickNode || attempt == 1 || sleepContext(ctx, 100*time.Millisecond) != nil {
 			break
 		}
 	}

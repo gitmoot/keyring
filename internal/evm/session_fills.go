@@ -122,7 +122,7 @@ var filledTopic = digestHex([]byte("OrderFilled(bytes32,address,address,uint8,ui
 type settlementLog struct {
 	Address, Data string
 	Topics        []string
-	Removed       bool
+	Removed       *bool
 }
 
 func (p *Polygon) settlement(ctx context.Context, wallet string, e *orderEvidence, m match) (finalFill, bool) {
@@ -154,7 +154,10 @@ func (p *Polygon) settlement(ctx context.Context, wallet string, e *orderEvidenc
 		if len(event.Topics) < 2 || event.Topics[0] != filledTopic || event.Topics[1] != e.ID {
 			continue
 		}
-		if result.Final || event.Removed || len(event.Topics) != 4 || event.Topics[2] != addressWord(maker) || !strings.EqualFold(event.Address, polygonExchanges[e.Terms.Exchange].contract) || len(event.Data) != 450 || !strings.HasPrefix(event.Data, "0x") {
+		if event.Removed == nil && p.quickNode || event.Removed != nil && *event.Removed {
+			return unknown, false
+		}
+		if result.Final || len(event.Topics) != 4 || event.Topics[2] != addressWord(maker) || !strings.EqualFold(event.Address, polygonExchanges[e.Terms.Exchange].contract) || len(event.Data) != 450 || !strings.HasPrefix(event.Data, "0x") {
 			return unknown, false
 		}
 		data, err := hex.DecodeString(event.Data[2:])

@@ -27,9 +27,16 @@ func runSession(cmd string, args []string, stdin io.Reader, stdout, stderr io.Wr
 	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	socket := fs.String("polygon-socket", "", "private HTTP Unix socket to a trusted Polygon node")
+	hosted := fs.Bool("polygon-quicknode", false, "experimental one-buy reads: disclose wallet and transaction lookups to QuickNode")
 	impl := fs.String("implementation", "", "independently verified implementation address for upgraded wallets")
 	hash := fs.String("implementation-hash", "", "independently pinned Keccak-256 of implementation runtime")
 	polygon := func() (*evm.Polygon, error) {
+		if *hosted {
+			if *socket != "" {
+				return nil, errors.New("select exactly one Polygon source")
+			}
+			return evm.NewQuickNodePolygon(*impl, *hash)
+		}
 		if privateControlSocket(*socket) != nil || (*impl != "" && (!evm.ValidAddress(*impl) || !evm.ValidOrderID(*hash))) || (*hash != "" && !evm.ValidOrderID(*hash)) {
 			return nil, errors.New("private Polygon socket and valid implementation pins required")
 		}
@@ -63,7 +70,7 @@ func runSession(cmd string, args []string, stdin io.Reader, stdout, stderr io.Wr
 			err = serveSession(ctx, *dir, *uid, *owner, *wallet, p, stdout)
 		}
 	} else {
-		err = ownerSession(ctx, fs, args, stdin, stdout, stderr, polygon)
+		err = ownerSession(ctx, fs, args, stdin, stdout, stderr, polygon, hosted)
 	}
 	if err != nil {
 		fmt.Fprintf(stderr, "keyring %s: %v\n", cmd, err)
@@ -80,7 +87,7 @@ func sessionTransport() *http.Transport {
 	return &http.Transport{Protocols: protocols, ResponseHeaderTimeout: 8 * time.Second, MaxResponseHeaderBytes: 32768, IdleConnTimeout: 60 * time.Second}
 }
 
-func ownerSession(ctx context.Context, fs *flag.FlagSet, args []string, stdin io.Reader, stdout, stderr io.Writer, polygon func() (*evm.Polygon, error)) error {
+func ownerSession(ctx context.Context, fs *flag.FlagSet, args []string, stdin io.Reader, stdout, stderr io.Writer, polygon func() (*evm.Polygon, error), hosted *bool) error {
 	action := fs.String("action", "", "authorize (then monitor), revoke, inspect or withdraw")
 	config := fs.String("config", "", "owner rules file")
 	path := fs.String("store", "", "owner key store")
@@ -111,6 +118,16 @@ func ownerSession(ctx context.Context, fs *flag.FlagSet, args []string, stdin io
 	})
 	if budgetSpecified && (*action != "authorize" || p.OneBuy == (evm.BuyBudget{}) || !p.Valid()) {
 		return errors.New("one BUY requires exact price and size, --one-buy-cents (1-500), --fixed-costs-cents and --max-fee-cents within the total; specify zero costs explicitly")
+	}
+	var reader *evm.Polygon
+	if *hosted {
+		if !budgetSpecified {
+			return errors.New("hosted Polygon requires a one-buy authorization; remove --polygon-quicknode for revoke, inspect or withdraw")
+		}
+		var err error
+		if reader, err = polygon(); err != nil {
+			return err
+		}
 	}
 	revoke := *action == "revoke"
 	recovery := *action == "inspect" || *action == "withdraw"
@@ -207,14 +224,15 @@ func ownerSession(ctx context.Context, fs *flag.FlagSet, args []string, stdin io
 		return err
 	}
 	var expiry int64
-	var reader *evm.Polygon
 	if !revoke {
 		if err := evm.ValidateRelayerKey(relayerKey); err != nil {
 			return err
 		}
-		reader, err = polygon()
-		if err != nil {
-			return err
+		if reader == nil {
+			reader, err = polygon()
+			if err != nil {
+				return err
+			}
 		}
 		reader.BindSession(p)
 		if reader.Verify(ctx, address) != *wallet {

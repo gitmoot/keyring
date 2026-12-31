@@ -62,8 +62,9 @@ execution, including for latency tests.
   has the expected proxy code, implementation and owner at both finalized
   and current Polygon heads. `unknown` is not proof of absence. Do not proceed.
   The derivations follow [the pinned SDK](https://github.com/Polymarket/ts-sdk/blob/4e6c363532876956054865efe5648f4b5e4e2f93/packages/client/src/wallet.ts).
-- Supply `--polygon-socket SOCKET` on **each** host for verification,
-  authorization and the worker (not required to revoke). This must be an
+- By default supply `--polygon-socket SOCKET` on **each** host for verification,
+  authorization and the worker. For the one-buy alternative see **Hosted
+  Polygon reads** below. The private socket must serve an
   independently trusted HTTP JSON-RPC endpoint on a private Unix socket in a
   private directory, both owned by the caller. It must support canonical
   block hash reads, finalized blocks and JSON-RPC batches of up to eight
@@ -125,11 +126,16 @@ execution, including for latency tests.
   the monitor, a failed check or a lapse permanently stops new orders,
   **not** resting orders or the exchange delegation. Do not reconnect or
   retry a write. Revoke and reconcile first.
-- To revoke, use the same owner command with `--action revoke` and omit the
-  six market flags. Include `--control SOCKET` to stop local submissions first;
+- To revoke, start with `session-owner --action revoke` and only `--config`,
+  `--store`, `--service`, `--wallet` and `--signer`. Do not copy authorization
+  flags. Optionally add `--control SOCKET` to stop local submissions first;
   if unavailable, stop the worker separately. Remote revocation still works
   without the local key. Do not assume revocation until relayer confirmation
   and removal from the owner's list. Check open orders and fills separately.
+
+**Remove `--polygon-quicknode` for `revoke`, `inspect` and `withdraw`.** All
+three refuse that flag before taking action. None needs a Polygon reader.
+Omit the socket, implementation pins, bindings, market and budget options too.
 
 If the worker, tunnel or reader fails, use the owner's private terminal and
 the same owner, wallet and independently checked session address. Use
@@ -145,6 +151,46 @@ status after an attempt: even disappearance is not proof of settlement.
 Do not repeat it or release exposure. Reconcile all fills and fees against
 verified exchange and finalized chain evidence when available.
 
+### Hosted Polygon reads
+
+For a supervised single buy only, replace `--polygon-socket SOCKET` with
+`--polygon-quicknode --implementation ADDRESS --implementation-hash HASH`
+on `session-verify`, `session-worker` and `session-owner --action authorize`.
+Never supply both sources. Verify the implementation address and Keccak-256
+runtime hash independently, even for the original implementation. Verification
+alone needs no budget; authorization and the worker require a one-buy policy.
+
+This is an explicit choice, not a fallback. Get permission for the disclosure
+**before verification**: the fixed QuickNode endpoint can see wallet candidates,
+owner lookups, transaction hashes, source IPs and timing. The owner and worker
+use separate persistent HTTPS connections to the **same trusted source**.
+TLS checks its identity, not chain truth. A consistent false fee can be accepted;
+a changed fee stops reconciliation. There is no lag retry or reconnection.
+Both reader loss after acceptance and a disconnect during the pre-withdrawal
+check can consume the local attempt **without sending a venue cancellation**.
+Keep full exposure reserved. Never replay the order or cancellation. Use
+independent owner controls to revoke and check the exact order, remainder,
+fills, fees, balances and finality. Revocation alone proves no settlement.
+
+Synthetic argument checks only (Bash). These invented inputs and empty pipes
+stop at `owner terminal required`, before store access or network activity.
+They do not authorize, inspect, withdraw or revoke anything.
+
+```bash
+owner=(--config unused --store unused --service wallet
+  --wallet 0x0000000000000000000000000000000000000001
+  --signer 0x0000000000000000000000000000000000000002)
+printf '' | keyring session-owner --action authorize "${owner[@]}" \
+  --control unused --bindings unused --exchange position --token 23 \
+  --side BUY --tick 0.001 --limit 0.495 --max-size 10 \
+  --one-buy-cents 500 --fixed-costs-cents 2 --max-fee-cents 3 \
+  --polygon-quicknode --implementation 0x0000000000000000000000000000000000000001 \
+  --implementation-hash 0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+printf '' | keyring session-owner --action revoke "${owner[@]}"
+printf '' | keyring session-owner --action inspect "${owner[@]}"
+printf '' | keyring session-owner --action withdraw "${owner[@]}"
+```
+
 ### One supervised buy
 
 For one order only, add **all three** flags to `session-owner --action authorize`:
@@ -158,7 +204,7 @@ must fit `TOTAL` (1–500 cents). For a buy this also bounds capital below $20.
 These are local limits, not an exchange guarantee. Use the same terms and
 costs for the maker's reservation.
 
-Each private Polygon endpoint must keep one HTTP/1.1 connection open for
+Each Polygon reader must keep one HTTP/1.1 connection open for
 the entire session, including idle periods. The owner reuses the connection
 from authorization; the worker reuses its first lease connection through
 recovery. Neither will reconnect. If a reader disconnects, stop; cancellation

@@ -97,6 +97,43 @@ func TestDublinOneBuyOwnerInput(t *testing.T) {
 	}
 }
 
+func TestHostedOwnerAdmission(t *testing.T) {
+	base := []string{"session-owner", "--action", "authorize", "--config", "unused", "--store", "unused", "--service", "wallet",
+		"--control", "unused", "--bindings", "unused", "--side", "BUY", "--token", "23", "--exchange", "position",
+		"--tick", "0.001", "--limit", "0.495", "--max-size", "10", "--polygon-quicknode"}
+	budget := []string{"--one-buy-cents", "500", "--fixed-costs-cents", "2", "--max-fee-cents", "3"}
+	pinned := append(budget, "--implementation", "0x0000000000000000000000000000000000000001", "--implementation-hash", "0x"+strings.Repeat("a", 64))
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{nil, "one-buy authorization"},
+		{budget, "runtime pins"},
+		{append(pinned, "--polygon-socket", "/tmp/rpc"), "exactly one Polygon source"},
+		{pinned, "owner terminal required"},
+	} {
+		var out bytes.Buffer
+		if run(append(base, tc.args...), strings.NewReader(""), &out, &out) == 0 || !strings.Contains(out.String(), tc.want) {
+			t.Errorf("want %q before store access, got %q", tc.want, out.String())
+		}
+	}
+}
+
+func TestHostedRecoveryGuidance(t *testing.T) {
+	for _, action := range []string{"revoke", "inspect", "withdraw"} {
+		args := []string{"session-owner", "--action", action, "--config", "unused", "--store", "unused", "--service", "wallet",
+			"--wallet", "0x0000000000000000000000000000000000000001", "--signer", "0x0000000000000000000000000000000000000002"}
+		var out bytes.Buffer
+		if run(append(args, "--polygon-quicknode"), strings.NewReader(""), &out, &out) == 0 || !strings.Contains(out.String(), "remove --polygon-quicknode") {
+			t.Fatalf("%s: missing recovery guidance: %s", action, out.String())
+		}
+		out.Reset()
+		if run(args, strings.NewReader(""), &out, &out) == 0 || !strings.Contains(out.String(), "owner terminal required") {
+			t.Fatalf("%s: failed to reach terminal check without a reader: %s", action, out.String())
+		}
+	}
+}
+
 func TestDublinOwnerRequiresTerminal(t *testing.T) {
 	t.Run("no fallback when private verifier is unavailable", func(t *testing.T) {
 		var out, diag bytes.Buffer

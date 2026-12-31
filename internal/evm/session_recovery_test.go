@@ -156,7 +156,15 @@ func (v *inventedVenue) answer(q fixtureRead) string {
 		if v.fault == "fee missing" {
 			data = data[:258]
 		}
-		event := map[string]any{"address": polygonExchanges["position"].contract, "topics": []string{filledTopic, v.orderID, addressWord(wallet), addressWord(owner)}, "data": data}
+		event := map[string]any{"address": polygonExchanges["position"].contract, "topics": []string{filledTopic, v.orderID, addressWord(wallet), addressWord(owner)}, "data": data, "removed": false}
+		switch v.fault {
+		case "removed":
+			event["removed"] = true
+		case "missing removed":
+			delete(event, "removed")
+		case "null removed":
+			event["removed"] = nil
+		}
 		block := "0x10"
 		if v.fault == "unfinalized" {
 			block = "0x30"
@@ -472,6 +480,9 @@ func TestSettlementRounding(t *testing.T) {
 		{"rounded buy", "BUY", "0.41", 2439024, 1000000},
 		{"rounded sell", "SELL", "0.413", 2421300, 999996},
 		{"rounded up", "SELL", "0.413", 2421300, 0},
+		{"removed", "BUY", "0.41", 2000000, 0},
+		{"missing removed", "BUY", "0.41", 2000000, 820000},
+		{"null removed", "BUY", "0.41", 2000000, 820000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			v := &inventedVenue{t: t, fault: tc.name, orderID: acceptedID}
