@@ -158,6 +158,12 @@ must fit `TOTAL` (1–500 cents). For a buy this also bounds capital below $20.
 These are local limits, not an exchange guarantee. Use the same terms and
 costs for the maker's reservation.
 
+Each private Polygon endpoint must keep one HTTP/1.1 connection open for
+the entire session, including idle periods. The owner reuses the connection
+from authorization; the worker reuses its first lease connection through
+recovery. Neither will reconnect. If a reader disconnects, stop; cancellation
+and verification may no longer be possible. Keep the full amount reserved.
+
 Use `POST /v1/order-once` with the order fields below. The signer also caps
 the placement request at three seconds; keep the maker's original cutoff.
 Do not fall back to `/v1/order`. This grant rejects ordinary orders and

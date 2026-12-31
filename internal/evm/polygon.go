@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -19,12 +20,40 @@ import (
 type Polygon struct {
 	client                   *http.Client
 	implementation, codeHash string
+	single                   bool
 }
 
 func NewPolygon(socket, implementation, codeHash string) *Polygon {
-	return &Polygon{newHTTPClient(&http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
-	}, DisableKeepAlives: true, MaxResponseHeaderBytes: 32768}), implementation, codeHash}
+	tr := &http.Transport{
+		DisableKeepAlives:      true,
+		MaxResponseHeaderBytes: 32768,
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+		},
+	}
+	return &Polygon{client: newHTTPClient(tr), implementation: implementation, codeHash: codeHash}
+}
+
+// BindSession runs before the first wallet proof. The owner's preflight and
+// monitor share a reader; starting the monitor must never reset the dial guard.
+func (p *Polygon) BindSession(policy SessionPolicy) {
+	if p == nil || p.single || policy.OneBuy == (BuyBudget{}) {
+		return
+	}
+	p.single = true
+	if tr, ok := p.client.Transport.(*http.Transport); ok {
+		tr.DisableKeepAlives = false
+		tr.MaxConnsPerHost = 1
+		dial := tr.DialContext
+		var attempted atomic.Bool
+		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			// Even the same Unix path could now name a different server.
+			if attempted.Swap(true) {
+				return nil, net.ErrClosed
+			}
+			return dial(ctx, network, addr)
+		}
+	}
 }
 
 // Reject ambiguous upstream JSON, including case aliases accepted by encoding/json.
@@ -110,12 +139,15 @@ func (p *Polygon) exchange(ctx context.Context, request, dst any) bool {
 		return false
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if p.single {
+		req.GetBody = nil // Never replay a failed write on a reused connection.
+	}
 	resp, err := p.client.Do(req)
 	if err != nil {
 		return false
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
+	if resp.StatusCode != 200 || p.single && resp.Close {
 		return false
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, evidenceLimit+1))

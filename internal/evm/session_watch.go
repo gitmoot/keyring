@@ -134,6 +134,7 @@ func (c *SessionControl) monitor(parent context.Context, p *Polygon, policy Sess
 	if p == nil || c.record == nil || !policy.Valid() {
 		return errReader
 	}
+	p.BindSession(policy)
 	ctx, cancel := context.WithCancel(parent)
 	req, _ := http.NewRequestWithContext(ctx, "GET", "http://session/watch/"+c.id.ID, nil)
 	stream := *c.client

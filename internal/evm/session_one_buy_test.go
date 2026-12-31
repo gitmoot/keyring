@@ -3,10 +3,12 @@ package evm
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -70,6 +72,78 @@ func buyRequest(w *SessionWorker, path, body string) (int, string) {
 	out := httptest.NewRecorder()
 	w.ServeHTTP(out, r)
 	return out.Code, out.Body.String()
+}
+
+func TestDublinOneBuyConnection(t *testing.T) {
+	for _, scenario := range []string{"ordinary", "healthy", "owner lost", "worker lost", "close", "truncated"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := syntheticSession(t)
+			pilot := scenario != "ordinary"
+			if pilot {
+				f.lease.Policy.OneBuy = BuyBudget{"100", "0", "0"}
+			}
+			var broken atomic.Bool
+			var requests [2]atomic.Int32
+			reader := func(i int, rpc http.RoundTripper) *Polygon {
+				path := sessionSocket(t, "rpc", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					requests[i].Add(1)
+					if r.Close == pilot {
+						t.Error("wrong connection lifetime")
+					}
+					r.URL.Host = r.Host
+					resp, err := rpc.RoundTrip(r)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					defer resp.Body.Close()
+					if i == 1 && broken.Load() {
+						switch scenario {
+						case "close":
+							w.Header().Set("Connection", "close")
+						case "truncated":
+							w.Header().Set("Content-Length", "100")
+							io.WriteString(w, "[")
+							return
+						}
+					}
+					io.Copy(w, resp.Body)
+				}))
+				return NewPolygon(path, "", "")
+			}
+			w := f.worker
+			f.ownerReader = reader(0, f.ownerReader.client.Transport)
+			w.polygon = reader(1, w.polygon.client.Transport)
+			f.enable(t)
+			if f.ownerReader.Verify(t.Context(), w.id.Owner) != w.id.Wallet || w.polygon.Verify(t.Context(), w.id.Owner) != w.id.Wallet {
+				t.Fatal("wallet check failed on healthy reader")
+			}
+			if scenario == "healthy" {
+				return
+			}
+			i, target := 1, w.polygon
+			if scenario == "owner lost" {
+				i, target = 0, f.ownerReader
+			}
+			want := requests[i].Load()
+			broken.Store(true)
+			switch scenario {
+			case "close", "truncated":
+				want++ // Only the request that finds the failure may reach the peer.
+			default:
+				target.client.CloseIdleConnections()
+			}
+			for range 2 {
+				got := target.Verify(t.Context(), w.id.Owner)
+				if pilot && got != "" || !pilot && got != w.id.Wallet {
+					t.Fatalf("unexpected wallet proof after connection loss: %q", got)
+				}
+			}
+			if pilot && requests[i].Load() != want {
+				t.Fatal("reader replayed or reconnected")
+			}
+		})
+	}
 }
 
 func TestDublinOneBuyRecovery(t *testing.T) {

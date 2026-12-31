@@ -213,7 +213,11 @@ func ownerSession(ctx context.Context, fs *flag.FlagSet, args []string, stdin io
 			return err
 		}
 		reader, err = polygon()
-		if err != nil || reader.Verify(ctx, address) != *wallet {
+		if err != nil {
+			return err
+		}
+		reader.BindSession(p)
+		if reader.Verify(ctx, address) != *wallet {
 			return errors.New("Deposit Wallet ownership unknown; authorization refused")
 		}
 		if err := control.PrepareBindings(*bindings); err != nil {

@@ -143,6 +143,9 @@ func (s *SessionWorker) renew(ctx context.Context, l sessionLease) bool {
 	}
 	ctx, cancel := context.WithDeadline(ctx, limit)
 	defer cancel()
+	if initial {
+		s.polygon.BindSession(l.Policy)
+	}
 	if !s.readers(ctx) {
 		return false
 	}
