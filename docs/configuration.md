@@ -11,6 +11,10 @@ keyring serve --config rules.json --store keys.json
 kill -HUP <pid>                                    # re-read access file and keys, no restart
 ```
 
+`keyring check --config rules.json` validates the rules and access file without
+reading any keys. Add `--store keys.json` to check the stored keys too,
+including whether an EVM signer matches its grants.
+
 There are two settings files.
 
 **`rules.json`**: who may connect. It is owned by root, and the service can only read it:

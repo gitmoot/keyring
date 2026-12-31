@@ -387,9 +387,12 @@ func check(configPath, storePath string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	// A check refuses what serve only warns about (bitcoinKeyWarnings).
-	if err := cfg.CheckStoredKeys(keys, cfg.NotifyTokenKey()); err != nil {
-		return err
+	// An omitted store is not an empty store. Only a store-backed check
+	// can reject the key mismatches that serve warns about at startup.
+	if storePath != "" {
+		if err := cfg.CheckStoredKeys(keys, cfg.NotifyTokenKey()); err != nil {
+			return err
+		}
 	}
 	fmt.Fprintf(stdout, "rules ok: %d services, %d roles\n", len(cfg.Services), len(cfg.Roles))
 	if cfg.AdminListen != "" {

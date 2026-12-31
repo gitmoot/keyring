@@ -106,6 +106,44 @@ func TestCheckWarnsOnMissingKeyAndFailsOnInvalidRule(t *testing.T) {
 	}
 }
 
+func TestCheckEVMWithoutStore(t *testing.T) {
+	dir := t.TempDir()
+	rules := filepath.Join(dir, "rules.json")
+	access := filepath.Join(dir, "access.json")
+	if err := os.WriteFile(rules, fmt.Appendf(nil, `{
+		"listen":"127.0.0.1:7701", "allow_sources":["127.0.0.1"],
+		"audit_log":%q, "access_file":%q
+	}`, filepath.Join(dir, "audit.log"), access), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeService := func(key string) {
+		t.Helper()
+		if err := os.WriteFile(access, fmt.Appendf(nil, `{
+			"services":{"wallet":{"auth":"evm-polymarket","key":%q}}, "roles":{}
+		}`, key), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeService("WALLET")
+	var out bytes.Buffer
+	if err := check(rules, "", &out); err != nil || !strings.Contains(out.String(), "rules ok:") || strings.Contains(out.String(), "in the store") {
+		t.Fatalf("rules only: %v, output %q", err, out.String())
+	}
+
+	empty := filepath.Join(dir, "keys.json")
+	if err := store.SetAll(empty, map[string]string{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(rules, empty, io.Discard); err == nil || !strings.Contains(err.Error(), "owner-generated EVM key") {
+		t.Fatalf("empty store must fail the signer check, got %v", err)
+	}
+
+	writeService("WALLET.1")
+	if err := check(rules, "", io.Discard); err == nil || !strings.Contains(err.Error(), "unnumbered") {
+		t.Fatalf("rules alone must reject a numbered EVM key, got %v", err)
+	}
+}
+
 func TestReloadTokensKeepsOldTokensOnBadDirAndLogsChanges(t *testing.T) {
 	const (
 		tokenAlpha = "alpha-token-0123456789abcdef"
