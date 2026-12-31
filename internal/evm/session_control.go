@@ -11,11 +11,12 @@ import (
 )
 
 // SessionControl uses an owner-private Unix socket forwarded over authenticated
-// SSH. Only the public identity, locally approved policy and freshness cross it.
+// SSH. Order bindings contain no signatures or CLOB credentials.
 type SessionControl struct {
 	client *http.Client
 	id     SessionIdentity
 	done   chan struct{}
+	record func(orderBinding) error
 }
 
 func ConnectSession(ctx context.Context, socket string, owner *SessionOwner) (*SessionControl, error) {
@@ -77,7 +78,7 @@ func (c *SessionControl) Maintain(ctx context.Context, o *SessionOwner, p Sessio
 			err = errors.Join(err, errors.New("local stop unconfirmed; last lease may remain usable for up to 15 seconds"))
 		}
 	}()
-	if err := c.monitor(ctx, polygon); err != nil {
+	if err := c.monitor(ctx, polygon, p); err != nil {
 		return err
 	}
 	for {

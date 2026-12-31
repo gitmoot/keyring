@@ -47,7 +47,7 @@ func wrapSessionSignature(sessionEOA [20]byte, depositSig []byte) []byte {
 	return out
 }
 
-func signedSessionOrder(key string, order Grant, now time.Time) (json.RawMessage, string, error) {
+func signedSessionOrder(key string, order Grant, now time.Time, bind func(string) bool) (json.RawMessage, string, error) {
 	if now.IsZero() || now.Unix() <= 0 {
 		return nil, "", errInvalidTime
 	}
@@ -73,15 +73,15 @@ func signedSessionOrder(key string, order Grant, now time.Time) (json.RawMessage
 	if err != nil {
 		return nil, "", err
 	}
-	raw, err := signedSessionOrderWithSalt(priv, eoa, order, now, salt)
+	raw, err := signedSessionOrderWithSalt(priv, eoa, order, now, salt, bind)
 	if err != nil {
 		return nil, "", err
 	}
 	return raw, sessionAddr, nil
 }
 
-func signedSessionOrderWithSalt(priv *btcec.PrivateKey, eoa [20]byte, order Grant, now time.Time, salt int64) (json.RawMessage, error) {
-	return buildSignedOrder(priv, eoa, order, now, salt, "0", true)
+func signedSessionOrderWithSalt(priv *btcec.PrivateKey, eoa [20]byte, order Grant, now time.Time, salt int64, bind func(string) bool) (json.RawMessage, error) {
+	return buildSignedOrder(priv, eoa, order, now, salt, "0", true, bind)
 }
 
 var errDefiniteRefusal = errors.New("evm: session order refused")
@@ -151,7 +151,7 @@ func sessionOrderResult(status int, body []byte) (placeOrderResponse, error) {
 // post-only GTC order (deferExec=false, expiration="0") authenticated with
 // auth's L2 HMAC headers under POLY_ADDRESS=session EOA, and returns only the
 // validated canonical 0x order ID.
-func submitSession(ctx context.Context, client *http.Client, key string, auth sessionCredentials, order Grant, now time.Time) (string, error) {
+func submitSession(ctx context.Context, client *http.Client, key string, auth sessionCredentials, order Grant, now time.Time, bind func(string) bool) (string, error) {
 	if ctx == nil {
 		return "", errors.New("evm: context required")
 	}
@@ -167,7 +167,11 @@ func submitSession(ctx context.Context, client *http.Client, key string, auth se
 		return "", errors.New("evm: invalid session credentials")
 	}
 
-	orderJSON, sessionAddr, err := signedSessionOrder(key, order, now)
+	var candidate string
+	orderJSON, sessionAddr, err := signedSessionOrder(key, order, now, func(id string) bool {
+		candidate = id
+		return bind != nil && bind(id) && ctx.Err() == nil
+	})
 	if err != nil {
 		return "", err
 	}
@@ -184,7 +188,9 @@ func submitSession(ctx context.Context, client *http.Client, key string, auth se
 		return "", errors.New("evm: failed to encode order request")
 	}
 
-	ts := strconv.FormatInt(now.Unix(), 10)
+	// The order timestamp is committed to its hash. L2 authentication
+	// instead dates the request after the monitor and durable write.
+	ts := strconv.FormatInt(time.Now().Unix(), 10)
 	l2Sig := computeL2HMAC(auth.secret, ts, http.MethodPost, orderPath, bodyBytes)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, clobOrigin+orderPath, bytes.NewReader(bodyBytes))
@@ -211,7 +217,7 @@ func submitSession(ctx context.Context, client *http.Client, key string, auth se
 	if err != nil {
 		return "", err
 	}
-	if !ValidOrderID(parsed.OrderID) {
+	if !ValidOrderID(parsed.OrderID) || parsed.OrderID != candidate {
 		return "", errors.New("evm: invalid order ID in response")
 	}
 	if reflectsCredential(parsed.OrderID, auth.creds, auth.secret, key, auth.l1, l2Sig, orderJSON) {

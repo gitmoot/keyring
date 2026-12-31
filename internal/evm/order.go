@@ -164,10 +164,10 @@ func signedOrderWithSalt(priv *btcec.PrivateKey, eoa [20]byte, grant Grant, now 
 	if expSec <= 0 {
 		return nil, errInvalidTime
 	}
-	return buildSignedOrder(priv, eoa, grant, now, salt, strconv.FormatInt(expSec, 10), false)
+	return buildSignedOrder(priv, eoa, grant, now, salt, strconv.FormatInt(expSec, 10), false, nil)
 }
 
-func buildSignedOrder(priv *btcec.PrivateKey, eoa [20]byte, grant Grant, now time.Time, salt int64, expiration string, sessionEnvelope bool) (json.RawMessage, error) {
+func buildSignedOrder(priv *btcec.PrivateKey, eoa [20]byte, grant Grant, now time.Time, salt int64, expiration string, sessionEnvelope bool, bindSession func(string) bool) (json.RawMessage, error) {
 	if salt <= 0 || salt > maxSafeSalt {
 		return nil, errors.New("salt must be a positive safe JSON integer")
 	}
@@ -247,6 +247,14 @@ func buildSignedOrder(priv *btcec.PrivateKey, eoa [20]byte, grant Grant, now tim
 	digest, domainSep, structHash, err := orderSigningDigest(fields, dom.version, verifyingContract)
 	if err != nil {
 		return nil, err
+	}
+	if sessionEnvelope {
+		// Exchange.hashOrder uses the plain Order struct, not the nested
+		// POLY_1271 signing digest or the ERC-6492 signature envelope.
+		hash := eip712Digest(domainSep, structHash)
+		if bindSession == nil || !bindSession(hexData(hash[:])) {
+			return nil, errors.New("session order binding unconfirmed")
+		}
 	}
 	rawSig, err := signDigest(priv, digest)
 	if err != nil {

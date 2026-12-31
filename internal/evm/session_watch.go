@@ -1,6 +1,7 @@
 package evm
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -15,15 +16,27 @@ import (
 const readerTimeout = 5 * time.Second
 
 // One response stream per worker lifetime. A nonce names exactly one waiting
-// operation, not a time window or a reusable grant. No maker data crosses it.
+// operation, not a time window or a reusable grant. Only the pre-signing
+// challenge includes an order binding. Both sides require the exact echo.
 type readerCheck struct {
-	ctx    context.Context
-	answer chan walletProof
+	ctx     context.Context
+	answer  chan walletProof
+	binding *orderBinding
+}
+
+type readerChallenge struct {
+	Nonce   string
+	Binding *orderBinding
 }
 
 type readerAnswer struct {
-	Nonce string
+	readerChallenge
 	Proof walletProof
+}
+
+func (a readerChallenge) matches(b readerChallenge) bool {
+	return a.Nonce == b.Nonce && (a.Binding == nil && b.Binding == nil ||
+		a.Binding != nil && b.Binding != nil && *a.Binding == *b.Binding)
 }
 
 func (s *SessionWorker) watch(w http.ResponseWriter, r *http.Request) {
@@ -50,8 +63,8 @@ func (s *SessionWorker) watch(w http.ResponseWriter, r *http.Request) {
 		case check := <-s.checks:
 			var id [16]byte
 			rand.Read(id[:])
-			nonce := hex.EncodeToString(id[:])
-			if rc.SetWriteDeadline(time.Now().Add(readerTimeout)) != nil || json.NewEncoder(w).Encode(nonce) != nil || rc.Flush() != nil || rc.SetWriteDeadline(time.Time{}) != nil {
+			challenge := readerChallenge{hex.EncodeToString(id[:]), check.binding}
+			if rc.SetWriteDeadline(time.Now().Add(readerTimeout)) != nil || json.NewEncoder(w).Encode(challenge) != nil || rc.Flush() != nil || rc.SetWriteDeadline(time.Time{}) != nil {
 				return
 			}
 			select {
@@ -62,7 +75,7 @@ func (s *SessionWorker) watch(w http.ResponseWriter, r *http.Request) {
 			case <-check.ctx.Done():
 				return
 			case a := <-s.answers:
-				if a.Nonce != nonce || a.Proof.Wallet != s.id.Wallet {
+				if !challenge.matches(a.readerChallenge) || a.Proof.Wallet != s.id.Wallet {
 					return
 				}
 				check.answer <- a.Proof
@@ -89,9 +102,13 @@ func (s *SessionWorker) confirm(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *SessionWorker) readers(ctx context.Context) bool {
+	return s.checkReaders(ctx, nil)
+}
+
+func (s *SessionWorker) checkReaders(ctx context.Context, binding *orderBinding) bool {
 	ctx, cancel := context.WithTimeout(ctx, readerTimeout)
 	defer cancel()
-	check := readerCheck{ctx, make(chan walletProof, 1)}
+	check := readerCheck{ctx, make(chan walletProof, 1), binding}
 	select {
 	case s.checks <- check:
 		select {
@@ -113,8 +130,8 @@ var errReader = errors.New("session reader or private monitor unavailable")
 
 // Keep the response body open; EOF, malformed challenges and failed reads
 // end the session. Never reconnect, even if the socket comes back.
-func (c *SessionControl) monitor(parent context.Context, p *Polygon) error {
-	if p == nil {
+func (c *SessionControl) monitor(parent context.Context, p *Polygon, policy SessionPolicy) error {
+	if p == nil || c.record == nil || !policy.Valid() {
 		return errReader
 	}
 	ctx, cancel := context.WithCancel(parent)
@@ -138,19 +155,23 @@ func (c *SessionControl) monitor(parent context.Context, p *Polygon) error {
 		defer close(c.done)
 		defer resp.Body.Close()
 		defer cancel()
-		d := json.NewDecoder(resp.Body)
+		stream := bufio.NewReaderSize(resp.Body, 2048)
 		for {
-			var nonce string
-			if d.Decode(&nonce) != nil || !validReference(nonce) {
+			line, err := stream.ReadSlice('\n')
+			var challenge readerChallenge
+			if err != nil || !evidenceJSON(line, &challenge) || !validReference(challenge.Nonce) {
 				return
 			}
 			read, end := context.WithTimeout(ctx, readerTimeout)
 			proof := p.proof(read, c.id.Owner, nil)
+			b := challenge.Binding
+			ok := proof.Wallet == c.id.Wallet && (b == nil || b.valid(c.id, policy) && c.record(*b) == nil)
+			expired := read.Err() != nil
 			end()
-			if proof.Wallet != c.id.Wallet {
+			if !ok || expired {
 				return
 			}
-			data, _ := json.Marshal(readerAnswer{nonce, proof})
+			data, _ := json.Marshal(readerAnswer{challenge, proof})
 			req, _ := http.NewRequestWithContext(ctx, "POST", "http://session/confirm/"+c.id.ID, bytes.NewReader(data))
 			if _, err := doRequest(ctx, c.client, req, "answer private challenge", 204); err != nil {
 				return

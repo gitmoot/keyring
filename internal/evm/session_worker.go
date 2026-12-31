@@ -290,14 +290,11 @@ func (s *SessionWorker) place(ctx context.Context, body io.Reader) (int, string)
 	s.mu.Unlock()
 	defer cancel()
 	order := Grant{Signer: s.id.Signer, Deposit: s.id.Wallet, Exchange: exchange, TokenID: token, Side: side, MakerAmount: maker, TakerAmount: taker}
-	if !s.readers(out) {
-		s.mu.Lock()
-		s.cancel = nil
-		s.mu.Unlock()
-		return 502, ""
-	}
+	terms := passiveTerms{exchange, token, side, price, size, tick, true}
 	client := newHTTPClient(orderTransport{s})
-	id, err := submitSession(out, client, s.key, auth, order, time.Now())
+	id, err := submitSession(out, client, s.key, auth, order, time.Now(), func(candidate string) bool {
+		return s.checkReaders(out, &orderBinding{s.id, request, candidate, terms, maker, taker})
+	})
 	// Keep definitive receipts even if monitoring failed during the POST.
 	verified := (err == nil || errors.Is(err, errDefiniteRefusal)) && s.readers(out)
 	s.mu.Lock()
@@ -331,7 +328,7 @@ func (s *SessionWorker) place(ctx context.Context, body io.Reader) (int, string)
 		s.accepted = make(map[string]*acceptedOrder)
 		s.byID = make(map[string]*acceptedOrder)
 	}
-	a := &acceptedOrder{id: id, terms: passiveTerms{exchange, token, side, price, size, tick, true}}
+	a := &acceptedOrder{id: id, terms: terms}
 	s.accepted[request], s.byID[id] = a, a
 	s.pending.order = id
 	if s.stopped {
