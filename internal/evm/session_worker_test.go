@@ -137,7 +137,7 @@ func syntheticSession(t *testing.T) *offlineSession {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.lease = sessionLease{f.worker.id, SessionPolicy{"position", "123", "BUY", "0.01", "0.2", "5"}, "CLOB", expiry, time.Now().Unix()}
+	f.lease = sessionLease{f.worker.id, SessionPolicy{Exchange: "position", TokenID: "123", Side: "BUY", Tick: "0.01", Limit: "0.2", MaxSize: "5"}, "CLOB", expiry, time.Now().Unix()}
 	path := sessionSocket(t, "control.sock", http.HandlerFunc(f.worker.Control))
 	f.control, err = ConnectSession(t.Context(), path, f.owner)
 	if err != nil {

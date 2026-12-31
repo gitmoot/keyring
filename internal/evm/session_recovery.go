@@ -62,15 +62,28 @@ func (s *SessionWorker) recoverSession(w http.ResponseWriter, r *http.Request) {
 	if r.RequestURI != "/v1/recovery" {
 		fields["request_id"] = &request
 	}
-	if r.RequestURI == "/v1/cancel" {
+	terminal := r.RequestURI == "/v1/fence-cancel"
+	withdraw := terminal || r.RequestURI == "/v1/cancel"
+	if withdraw {
 		fields["order_id"] = &id
 	}
-	if !makerFields(r.Body, fields) || session != s.id.ID || r.RequestURI != "/v1/recovery" && !validReference(request) || r.RequestURI == "/v1/cancel" && !ValidOrderID(id) {
+	if !makerFields(r.Body, fields) || session != s.id.ID || r.RequestURI != "/v1/recovery" && !validReference(request) || withdraw && !ValidOrderID(id) {
 		w.WriteHeader(403)
 		return
 	}
 	s.mu.Lock()
-	if r.RequestURI == "/v1/recovery" && s.lease.Checked != 0 {
+	// Never treat an owner-side candidate as an accepted order. Fence and
+	// acquire recovery under the same lock, without unlocking another POST.
+	oneBuy := s.lease.Policy.OneBuy != (BuyBudget{})
+	if terminal {
+		a := s.accepted[request]
+		if !oneBuy || s.cancel != nil || s.uncertain || len(s.accepted) != 1 || a == nil || a.id != id || s.byID[id] != a {
+			s.mu.Unlock()
+			w.WriteHeader(403)
+			return
+		}
+	}
+	if (r.RequestURI == "/v1/recovery" || terminal) && s.lease.Checked != 0 {
 		s.fenced = true
 		s.stopped = true
 	}
@@ -106,6 +119,11 @@ func (s *SessionWorker) recoverSession(w http.ResponseWriter, r *http.Request) {
 	if id != "" && (a == nil || a.id != id || a.cancelSent || a.previous != nil && a.previous.Status != "open") {
 		w.WriteHeader(403)
 		return
+	}
+	// A one-buy withdrawal consumes the only attempt even if its proof
+	// fails. Neither endpoint may try it again. Reads remain available.
+	if withdraw && oneBuy {
+		a.cancelSent = true
 	}
 	if s.polygon.Verify(ctx, s.id.Owner) != s.id.Wallet {
 		unknown()
