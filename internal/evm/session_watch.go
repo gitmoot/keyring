@@ -156,6 +156,7 @@ func (c *SessionControl) monitor(parent context.Context, p *Polygon, policy Sess
 		defer resp.Body.Close()
 		defer cancel()
 		stream := bufio.NewReaderSize(resp.Body, 2048)
+		recorded := false
 		for {
 			line, err := stream.ReadSlice('\n')
 			var challenge readerChallenge
@@ -165,7 +166,11 @@ func (c *SessionControl) monitor(parent context.Context, p *Polygon, policy Sess
 			read, end := context.WithTimeout(ctx, readerTimeout)
 			proof := p.proof(read, c.id.Owner, nil)
 			b := challenge.Binding
-			ok := proof.Wallet == c.id.Wallet && (b == nil || b.valid(c.id, policy) && c.record(*b) == nil)
+			ok := proof.Wallet == c.id.Wallet
+			if b != nil {
+				ok = ok && (!recorded || policy.OneBuy == (BuyBudget{})) && b.valid(c.id, policy) && c.record(*b) == nil
+				recorded = true
+			}
 			expired := read.Err() != nil
 			end()
 			if !ok || expired {

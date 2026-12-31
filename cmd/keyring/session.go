@@ -96,8 +96,21 @@ func ownerSession(ctx context.Context, fs *flag.FlagSet, args []string, stdin io
 	fs.StringVar(&p.Tick, "tick", "", "exact market tick")
 	fs.StringVar(&p.Limit, "limit", "", "maximum bid or minimum ask")
 	fs.StringVar(&p.MaxSize, "max-size", "", "maximum shares per order")
+	fs.StringVar(&p.OneBuy.LimitCents, "one-buy-cents", "", "one exact passive BUY only, total loss ceiling in cents (1-500)")
+	fs.StringVar(&p.OneBuy.FixedCostsCents, "fixed-costs-cents", "", "verified total non-trading costs including setup, in cents")
+	fs.StringVar(&p.OneBuy.MaxFeeCents, "max-fee-cents", "", "verified fee ceiling across all fills, in cents")
 	if fs.Parse(args) != nil || fs.NArg() != 0 {
 		return errors.New("invalid owner arguments")
+	}
+	budgetSpecified := false
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "one-buy-cents", "fixed-costs-cents", "max-fee-cents":
+			budgetSpecified = true
+		}
+	})
+	if budgetSpecified && (*action != "authorize" || p.OneBuy == (evm.BuyBudget{}) || !p.Valid()) {
+		return errors.New("one BUY requires exact price and size, --one-buy-cents (1-500), --fixed-costs-cents and --max-fee-cents within the total; specify zero costs explicitly")
 	}
 	revoke := *action == "revoke"
 	recovery := *action == "inspect" || *action == "withdraw"
@@ -173,7 +186,13 @@ func ownerSession(ctx context.Context, fs *flag.FlagSet, args []string, stdin io
 	if revoke {
 		fmt.Fprintln(stderr, "Revoke this session at the relayer and confirm removal. Open orders may fill before cancellation.")
 	} else {
-		fmt.Fprintf(stderr, "Authorize CLOB ONLY for 4315 hours (about 180 days). Creates missing CLOB credentials. No exchange loss cap.\nLocal policy: %s %s token %s tick %s limit %s up to %s shares per post-only GTC order. Orders can fill and outlive this process.\n", p.Exchange, p.Side, p.TokenID, p.Tick, p.Limit, p.MaxSize)
+		fmt.Fprintln(stderr, "Authorize CLOB ONLY for 4315 hours (about 180 days). Creates missing CLOB credentials. No exchange loss cap.")
+		if budgetSpecified {
+			fmt.Fprintf(stderr, "Local policy: ONE post-only GTC BUY on %s token %s tick %s, exactly %s shares at %s. Total limit %s cents including %s fixed and up to %s fees. Cancellation is best effort. If uncertain, count the full loss and never retry.\n", p.Exchange, p.TokenID, p.Tick, p.MaxSize, p.Limit, p.OneBuy.LimitCents, p.OneBuy.FixedCostsCents, p.OneBuy.MaxFeeCents)
+		} else {
+			fmt.Fprintf(stderr, "Local policy: %s %s token %s tick %s limit %s up to %s shares per post-only GTC order.\n", p.Exchange, p.Side, p.TokenID, p.Tick, p.Limit, p.MaxSize)
+		}
+		fmt.Fprintln(stderr, "Orders can fill and outlive this process.")
 	}
 	fmt.Fprintf(stderr, "Type %s followed by a space and the full session address to continue: ", *action)
 	line, err := in.ReadString('\n')

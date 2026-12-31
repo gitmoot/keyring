@@ -145,6 +145,36 @@ status after an attempt: even disappearance is not proof of settlement.
 Do not repeat it or release exposure. Reconcile all fills and fees against
 verified exchange and finalized chain evidence when available.
 
+### One supervised buy
+
+For one order only, add **all three** flags to `session-owner --action authorize`:
+`--one-buy-cents TOTAL --fixed-costs-cents FIXED --max-fee-cents FEES`.
+Use `--side BUY`; `--limit` and `--max-size` now mean the **exact** price
+and size. Supply whole cents, including explicit zeros. Independently verify
+the upper bound on setup and all other fixed expenses and the maximum fee
+across **all** partial fills. Do not count rebates. If any cost is unknown,
+do not authorize. The price times size rounded up to cents plus both costs
+must fit `TOTAL` (1–500 cents). For a buy this also bounds capital below $20.
+These are local limits, not an exchange guarantee. Use the same terms and
+costs for the maker's reservation.
+
+Use `POST /v1/order-once` with the order fields below. The signer also caps
+the placement request at three seconds; keep the maker's original cutoff.
+Do not fall back to `/v1/order`. This grant rejects ordinary orders and
+`/v1/ack`. Even a rejected venue submission consumes the one attempt.
+
+After durably saving the accepted receipt, immediately send its exact
+`session_id`, `request_id`, `order_id` to `POST /v1/fence-cancel`. This
+permanently stops placement, rechecks the wallet and the live order and
+attempts one targeted withdrawal. It returns the same snapshot or uncertainty
+as `/v1/cancel`. Never repeat the attempt through either endpoint, even if
+the response was lost. Always read fresh `/v1/recovery` evidence; a lost
+placement response requires the fenced receipt procedure below, not a guessed ID.
+Cancellation is best effort. A late fill is possible. If uncertain, count the
+full possible loss, stop, revoke and reconcile; never restart or retry.
+
+### General maker protocol
+
 Maker protocol: Unix HTTP `POST /v1/order`, `Content-Type: application/json`,
 no query. Exact fields: `session_id` and fresh `request_id` (32 lowercase hex
 digits each), `exchange` (`position`, `standard`, `neg-risk`), `token_id`

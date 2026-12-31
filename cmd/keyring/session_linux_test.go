@@ -70,6 +70,33 @@ func TestDublinPeerIsolation(t *testing.T) {
 	}
 }
 
+func TestDublinOneBuyOwnerInput(t *testing.T) {
+	base := []string{"session-owner", "--action", "authorize", "--config", "unused", "--store", "unused", "--service", "wallet",
+		"--control", "unused", "--bindings", "unused", "--side", "BUY", "--token", "23", "--exchange", "position",
+		"--tick", "0.001", "--limit", "0.495", "--max-size", "10"}
+	for _, tc := range []struct {
+		args  []string
+		valid bool
+	}{
+		{[]string{"--one-buy-cents", "500", "--fixed-costs-cents", "2", "--max-fee-cents", "3"}, true},
+		{[]string{"--one-buy-cents", "495", "--fixed-costs-cents", "0", "--max-fee-cents", "0"}, true},
+		{[]string{"--one-buy-cents", "500"}, false},
+		{[]string{"--one-buy-cents", ""}, false},
+		{[]string{"--fixed-costs-cents", "2", "--max-fee-cents", "3"}, false},
+		{[]string{"--one-buy-cents", "500", "--fixed-costs-cents", "2", "--max-fee-cents", "4"}, false},
+	} {
+		var out bytes.Buffer
+		code := run(append(base, tc.args...), strings.NewReader("untrusted\n"), &out, &out)
+		want := "one BUY requires"
+		if tc.valid {
+			want = "owner terminal required"
+		}
+		if code == 0 || !strings.Contains(out.String(), want) {
+			t.Fatalf("%v: %s", tc.args, out.String())
+		}
+	}
+}
+
 func TestDublinOwnerRequiresTerminal(t *testing.T) {
 	t.Run("no fallback when private verifier is unavailable", func(t *testing.T) {
 		var out, diag bytes.Buffer

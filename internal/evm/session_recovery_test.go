@@ -315,7 +315,7 @@ func (v *inventedVenue) worker() *SessionWorker {
 	}
 	fixtureBindings(v.t, c)
 	now := time.Now()
-	w.lease = sessionLease{w.id, SessionPolicy{"position", "23", "BUY", "0.01", "0.41", "5.25"}, "CLOB", now.Unix() + 600, now.Unix()}
+	w.lease = sessionLease{w.id, SessionPolicy{Exchange: "position", TokenID: "23", Side: "BUY", Tick: "0.01", Limit: "0.41", MaxSize: "5.25"}, "CLOB", now.Unix() + 600, now.Unix()}
 	if c.monitor(v.t.Context(), &Polygon{client: newHTTPClient(roundTripFunc(ownerReader.rpc))}, w.lease.Policy) != nil {
 		v.t.Fatal("private monitor unavailable")
 	}

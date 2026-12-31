@@ -215,11 +215,15 @@ func (s *SessionWorker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if r.Method == "POST" && r.Header.Get("Content-Type") == "application/json" && r.Header.Get("Content-Encoding") == "" {
 		switch r.RequestURI {
-		case "/v1/recovery", "/v1/receipt", "/v1/cancel":
+		case "/v1/recovery", "/v1/receipt", "/v1/cancel", "/v1/fence-cancel":
 			s.recoverSession(w, r)
 			return
 		case "/v1/order":
 			code, id = s.place(r.Context(), r.Body)
+		case "/v1/order-once":
+			ctx, cancel := context.WithDeadline(r.Context(), start.Add(3*time.Second))
+			defer cancel()
+			code, id = s.placeMode(ctx, r.Body, true)
 		case "/v1/ack":
 			if s.ack(r.Context(), r.Body) {
 				w.WriteHeader(204)
@@ -245,7 +249,7 @@ func (s *SessionWorker) ack(ctx context.Context, body io.Reader) bool {
 		return false
 	}
 	s.mu.Lock()
-	if got != s.pending || !s.active(time.Now()) {
+	if s.lease.Policy.OneBuy != (BuyBudget{}) || got != s.pending || !s.active(time.Now()) {
 		s.mu.Unlock()
 		return false
 	}
@@ -265,6 +269,10 @@ func (s *SessionWorker) ack(ctx context.Context, body io.Reader) bool {
 }
 
 func (s *SessionWorker) place(ctx context.Context, body io.Reader) (int, string) {
+	return s.placeMode(ctx, body, false)
+}
+
+func (s *SessionWorker) placeMode(ctx context.Context, body io.Reader, once bool) (int, string) {
 	var session, request, exchange, token, side, tick, price, size string
 	if !makerFields(body, map[string]*string{"session_id": &session, "request_id": &request, "exchange": &exchange, "token_id": &token, "side": &side, "tick": &tick, "price": &price, "size": &size, "post_only": nil}) || session != s.id.ID || !validReference(request) {
 		return 403, ""
@@ -275,13 +283,21 @@ func (s *SessionWorker) place(ctx context.Context, body io.Reader) (int, string)
 		return 502, ""
 	}
 	p := s.lease.Policy
+	if p.OneBuy != (BuyBudget{}) && len(s.seen) != 0 {
+		s.mu.Unlock()
+		return 502, ""
+	}
+	if once != (p.OneBuy != (BuyBudget{})) {
+		s.mu.Unlock()
+		return 403, ""
+	}
 	maker, taker, ok := p.amounts(price, size)
 	if ctx.Err() != nil || s.lease.Checked == 0 || !ok || p.Exchange != exchange || p.TokenID != token || p.Tick != tick || p.Side != side || len(s.seen) >= maxRequests || s.pending.request != "" {
 		s.mu.Unlock()
 		return 403, ""
 	}
-	// Consume the request ID before I/O. Only a definite refusal or a separate
-	// acknowledgement of the exact accepted receipt unlocks another order.
+	// Consume before I/O. In one-buy mode even a definite venue refusal
+	// leaves the worker spent; neither ACK nor lease refresh resets seen.
 	s.seen[request] = true
 	s.pending = receipt{request: request}
 	out, cancel := context.WithDeadline(ctx, s.deadline)
