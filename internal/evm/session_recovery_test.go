@@ -35,14 +35,36 @@ type inventedVenue struct {
 	terminal       bool
 }
 
+type fixtureRead struct {
+	ID     int
+	Method string
+	Params []any
+}
+
 func (v *inventedVenue) rpc(r *http.Request) (*http.Response, error) {
-	var q struct {
-		Method string
-		Params []any
-	}
-	if r.URL.Host != "polygon" || r.Method != "POST" || r.Header.Get("POLY_ADDRESS") != "" || json.NewDecoder(r.Body).Decode(&q) != nil {
+	body, err := io.ReadAll(r.Body)
+	if r.URL.Host != "polygon" || r.Method != "POST" || r.Header.Get("POLY_ADDRESS") != "" || err != nil || len(body) == 0 {
 		v.t.Fatal("private RPC boundary")
 	}
+	if body[0] == '[' {
+		var requests []fixtureRead
+		if json.Unmarshal(body, &requests) != nil {
+			v.t.Fatal("invalid batch")
+		}
+		var replies []string
+		for i := len(requests) - 1; i >= 0; i-- {
+			replies = append(replies, v.answer(requests[i]))
+		}
+		return jsonResponse(200, "["+strings.Join(replies, ",")+"]"), nil
+	}
+	var q fixtureRead
+	if json.Unmarshal(body, &q) != nil {
+		v.t.Fatal("invalid request")
+	}
+	return jsonResponse(200, v.answer(q)), nil
+}
+
+func (v *inventedVenue) answer(q fixtureRead) string {
 	owner, _ := parseAddress(publicSigner)
 	if v.owner != ([20]byte{}) {
 		owner = v.owner
@@ -144,9 +166,9 @@ func (v *inventedVenue) rpc(r *http.Request) (*http.Response, error) {
 	}
 	raw, _ := json.Marshal(result)
 	if v.fault == "alias" {
-		return jsonResponse(200, `{"jsonrpc":"2.0","id":1,"result":"0x1","Result":"0x89"}`), nil
+		return fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"result":"0x1","Result":"0x89"}`, q.ID)
 	}
-	return jsonResponse(200, `{"jsonrpc":"2.0","id":1,"result":`+string(raw)+`}`), nil
+	return fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"result":%s}`, q.ID, raw)
 }
 
 func TestDepositIdentity(t *testing.T) {

@@ -66,7 +66,13 @@ execution, including for latency tests.
   authorization and the worker (not required to revoke). This must be an
   independently trusted HTTP JSON-RPC endpoint on a private Unix socket in a
   private directory, both owned by the caller. It must support canonical
-  block hash reads and finalized blocks. There is no public fallback.
+  block hash reads, finalized blocks and JSON-RPC batches of up to eight
+  reads. A wallet check uses three requests, or four if the local node
+  trails the owner's node. The worker waits 100 ms before that single
+  retry to limit delays on time-sensitive orders. If either head is still
+  behind, the session stops permanently, even for ordinary node lag.
+  Each state read is pinned to its canonical block hash. Missing, duplicate
+  or failed results stop the check. There is no public or sequential fallback.
   For an upgraded implementation, also pin both `--implementation ADDRESS`
   and `--implementation-hash 0xHEX` (Keccak-256 of runtime bytecode) from
   an independent trustworthy release, **not** from the lookup being checked.
